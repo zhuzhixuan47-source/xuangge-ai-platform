@@ -21,7 +21,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
@@ -313,6 +313,65 @@ class GoalStore:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM goal_audit WHERE goal_id=? ORDER BY id",
                 (goal_id,))]
+
+    def recover_interrupted(
+            self, *, stale_after_seconds: int = 3600,
+            now: datetime | None = None) -> list[dict]:
+        """回收进程中断遗留的 running 目标（结果未知，绝不自动重放）。
+
+        仅回收 updated_at 超过 stale_after_seconds 未更新的 running
+        目标：标记 failed + 审计事件 + 告警，之后可人工调整后重跑。
+        调用方须确认无活跃 runner 正在推进这些目标（阈值即护栏，
+        新鲜 running 一律不动）。返回被回收目标摘要列表。
+        """
+        if type(stale_after_seconds) is not int \
+                or not 60 <= stale_after_seconds <= 7 * 86400:
+            raise GoalError(
+                "stale_after_seconds must be within [60, 604800]")
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            raise GoalError("now must be timezone-aware")
+        cutoff = (moment.astimezone(timezone.utc)
+                  - timedelta(seconds=stale_after_seconds)).isoformat()
+        stamp = moment.astimezone(timezone.utc).isoformat()
+        recovered: list[dict] = []
+        with closing(sqlite3.connect(
+                self.db_path, isolation_level=None, timeout=30)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT goal_id, title, steps_used FROM agent_goals "
+                "WHERE status=? AND updated_at<=?",
+                (GOAL_RUNNING, cutoff)).fetchall()
+            for goal_id, title, steps_used in rows:
+                summary = ("进程中断回收：目标停留在 running 且超过 "
+                           f"{stale_after_seconds}s 未更新，结果未知，"
+                           "未自动重放；确认无活跃运行后可重跑。")
+                db.execute(
+                    "UPDATE agent_goals SET status=?, summary=?, "
+                    "updated_at=? WHERE goal_id=? AND status=?",
+                    (GOAL_FAILED, summary, stamp, goal_id,
+                     GOAL_RUNNING))
+                db.execute(
+                    "INSERT INTO goal_audit(goal_id,at,event,detail) "
+                    "VALUES (?,?,?,?)",
+                    (goal_id, stamp, "goal_interrupted_recovered",
+                     f"steps_used={steps_used} "
+                     f"stale_after_seconds={stale_after_seconds}"))
+                recovered.append({
+                    "goal_id": goal_id, "title": title,
+                    "steps_used": steps_used, "status": GOAL_FAILED})
+            db.commit()
+        for item in recovered:
+            try:
+                AlertStore(self.db_path).raise_alert(
+                    source="goals", category="interrupted_recovered",
+                    severity="warning",
+                    message=(f"目标「{item['title']}」进程中断已回收"
+                             "为 failed（结果未知，未自动重放）"),
+                    dedupe_key=f"goal:{item['goal_id']}:interrupted")
+            except Exception:
+                pass  # 告警失败不拖垮回收，审计仍在
+        return recovered
 
 
 class MockGoalPlanner:

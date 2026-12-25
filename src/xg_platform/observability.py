@@ -182,7 +182,7 @@ class AlertStore:
             raise ValueError(f"severity must be one of {SEVERITIES}")
         stamp = (now or _now()).isoformat()
         key = dedupe_key or f"{source}:{category}:{message[:80]}"
-        with closing(sqlite3.connect(self.db_path,
+        with closing(sqlite3.connect(self.db_path, timeout=30,
                                      isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(

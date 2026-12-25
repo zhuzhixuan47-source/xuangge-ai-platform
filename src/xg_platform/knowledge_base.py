@@ -109,7 +109,10 @@ class KnowledgeBase:
         summary = (summary or " ".join(content.split())[:1000])[:2000]
         stamp = fetched_at or datetime.now(timezone.utc).isoformat()
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        with closing(sqlite3.connect(self.db_path)) as db:
+        with closing(sqlite3.connect(
+                self.db_path, isolation_level=None, timeout=30)) as db:
+            # 写事务串行化去重检查+插入：并发同文档不撞 UNIQUE。
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT doc_id FROM knowledge_docs "
                 "WHERE source=? AND content_hash=?",

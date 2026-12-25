@@ -249,7 +249,7 @@ class CoordinationAudit:
                detail: str = "") -> None:
         stamp = _now().isoformat()
         detail = detail[:2000]
-        with closing(sqlite3.connect(self.path,
+        with closing(sqlite3.connect(self.path, timeout=30,
                                      isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
             seq, prev_hash, row_hash = chain_values(

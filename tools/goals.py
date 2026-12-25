@@ -5,6 +5,8 @@
   py tools/goals.py list
   py tools/goals.py run <goal_id>
   py tools/goals.py status <goal_id>
+  py tools/goals.py recover [--stale-seconds 3600]
+      回收进程中断遗留的 running 目标（结果未知，不自动重放）
 run 走 AgentChatService（分解/只读执行/审计/记忆），步数与成本
 预算硬上限，超限自动停并上报；不启动 Listener/SCM，不发真实请求。
 """
@@ -67,6 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     status = sub.add_parser("status")
     status.add_argument("goal_id")
     status.add_argument("--json", action="store_true")
+    recover = sub.add_parser("recover")
+    recover.add_argument("--json", action="store_true")
+    recover.add_argument("--stale-seconds", type=int, default=3600,
+                         help="running 超过该秒数未更新才回收")
     args = parser.parse_args(argv)
     data_dir = Path(args.data_dir) if args.data_dir else ROOT / "data"
     store = _store(data_dir)
@@ -116,6 +122,19 @@ def main(argv: list[str] | None = None) -> int:
                           f"决策={step['decision']} "
                           f"成本={step['cost_usd']} "
                           f"{step['task'][:60]}")
+            return 0
+        if args.command == "recover":
+            recovered = store.recover_interrupted(
+                stale_after_seconds=args.stale_seconds)
+            if args.json:
+                print(json.dumps(recovered, ensure_ascii=False))
+            elif not recovered:
+                print("无中断遗留目标（新鲜 running 不动）。")
+            else:
+                for item in recovered:
+                    print(f"已回收 {item['goal_id']}\t{item['title']}"
+                          " → failed（结果未知，未自动重放，"
+                          "确认后可 run 重跑）")
             return 0
         # run
         goal = store.get(args.goal_id)

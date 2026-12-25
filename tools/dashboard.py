@@ -291,6 +291,16 @@ def collect_backups_section(data_dir: Path) -> dict:
                 "error": type(exc).__name__}
 
 
+def collect_benchmark_section(data_dir: Path) -> dict:
+    """Latest saved benchmark; missing/corrupt degrades gracefully."""
+    try:
+        from xg_platform.benchmark import collect_benchmark
+        return collect_benchmark(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "results": [],
+                "error": type(exc).__name__}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -307,6 +317,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "evaluation": collect_evaluation(data_dir),
         "reports": collect_reports(data_dir),
         "backups": collect_backups_section(data_dir),
+        "benchmark": collect_benchmark_section(data_dir),
         "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -860,6 +871,35 @@ def _backups_section(backups_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _benchmark_section(benchmark_data: dict) -> str:
+    head = '<section class="card"><h2>性能基准 BENCHMARK</h2>'
+    benchmark_data = benchmark_data or {}
+    if benchmark_data.get("error"):
+        return (head + '<p class="note">基准结果读取失败'
+                f'（{_esc(benchmark_data["error"])}）。</p></section>')
+    intro = ('<p class="empty">隔离数据测量（不污染现网）· '
+             '<code>py tools\\benchmark.py --save</code> 更新 · '
+             '任务执行含只读子进程启动开销。</p>')
+    results = benchmark_data.get("results") or []
+    if not benchmark_data.get("available") or not results:
+        return (head + intro + '<p class="empty">尚无基准结果'
+                '（data/benchmark.json 不存在）。</p></section>')
+    rows = "".join(
+        f"<tr><td>{_esc(r.get('label'))}</td>"
+        f"<td>{r.get('iterations')}</td>"
+        f"<td>{r.get('p50_ms')}</td><td>{r.get('p95_ms')}</td>"
+        f"<td>{r.get('max_ms')}</td>"
+        f"<td>{r.get('ops_per_sec')}</td>"
+        f"<td>{r.get('errors', 0)}</td></tr>" for r in results)
+    return (head + intro
+            + f'<p class="empty">生成时间 '
+              f'{_esc(benchmark_data.get("generated_at"))}</p>'
+            + '<div class="tablewrap"><table>'
+              "<tr><th>模块</th><th>次数</th><th>p50 ms</th>"
+              "<th>p95 ms</th><th>max ms</th><th>ops/s</th>"
+              "<th>错误</th></tr>" + rows + "</table></div></section>")
+
+
 def _health_section(health: dict) -> str:
     head = '<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>'
     health = health or {}
@@ -1051,6 +1091,7 @@ def render_html(dashboard: dict) -> str:
         + _evaluation_section(dashboard.get("evaluation") or {})
         + _reports_section(dashboard.get("reports") or {})
         + _backups_section(dashboard.get("backups") or {})
+        + _benchmark_section(dashboard.get("benchmark") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])

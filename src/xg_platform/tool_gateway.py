@@ -153,7 +153,11 @@ class ToolGateway:
                 worker_refs, import_root=root, max_workers=max_workers
             ) if worker_refs else None
         )
-        with closing(sqlite3.connect(self.audit_database, isolation_level=None)) as db:
+        with closing(sqlite3.connect(
+                self.audit_database, isolation_level=None,
+                timeout=30)) as db:
+            # 写事务串行化建表/加链列：多实例并发首次打开不竞态。
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS tool_audit (
                     audit_id TEXT PRIMARY KEY,
@@ -172,6 +176,7 @@ class ToolGateway:
                 db.execute("ALTER TABLE tool_audit ADD COLUMN finished_at TEXT")
             ensure_chain_columns(db, "tool_audit",
                                  AUDIT_CHAINS["tool_audit"][1])
+            db.commit()
 
     @staticmethod
     def _validated_agent_snapshot(agents: Mapping[str, Agent]) -> Mapping[str, Agent]:
@@ -288,8 +293,11 @@ class ToolGateway:
         started_at = stamp.isoformat()
         try:
             with self._lock, closing(sqlite3.connect(
-                self.audit_database, isolation_level=None
+                self.audit_database, isolation_level=None, timeout=30
             )) as db:
+                # BEGIN IMMEDIATE 串行化链尾读取+插入：跨实例/跨进程
+                # 并发不产生重复 chain_seq 或 prev_hash 分叉。
+                db.execute("BEGIN IMMEDIATE")
                 seq, prev_hash, row_hash = chain_values(db, "tool_audit", {
                     "audit_id": audit_id, "at": started_at,
                     "agent_id": agent_id, "tool_id": spec.tool_id,
@@ -305,6 +313,7 @@ class ToolGateway:
                      spec.capability, approval.arguments_digest,
                      seq, prev_hash, row_hash),
                 )
+                db.commit()
         except sqlite3.Error as exc:
             raise ToolAuditError("audit start write failed; Worker was not started") from exc
 
@@ -327,7 +336,7 @@ class ToolGateway:
         finished_at = datetime.now(timezone.utc).isoformat()
         try:
             with self._lock, closing(sqlite3.connect(
-                self.audit_database, isolation_level=None
+                self.audit_database, isolation_level=None, timeout=30
             )) as db:
                 updated = db.execute(
                     """UPDATE tool_audit
@@ -356,7 +365,7 @@ class ToolGateway:
         finished = stamp.astimezone(timezone.utc).isoformat()
         try:
             with self._lock, closing(sqlite3.connect(
-                self.audit_database, isolation_level=None
+                self.audit_database, isolation_level=None, timeout=30
             )) as db:
                 db.execute("BEGIN IMMEDIATE")
                 count = db.execute(
