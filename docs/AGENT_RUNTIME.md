@@ -38,3 +38,7 @@
 - `candle_data` + `tools/fetch_candles.py`：从 OKX 公开端点 `GET /api/v5/market/candles` 拉 BTC/ETH 永续历史 K 线（免 Key、不碰账户），`after` 游标分页、页间限速、未确认 K 线丢弃防重绘；落 `data/candles/<INST>_<BAR>.json` 并标注来源/抓取时间。instrument/bar 白名单校验，transport 可注入做离线 Mock 测试。
 - `strategies`：均线交叉（paper_trading）、RSI 均值回归（Wilder RSI，超卖买入/恢复退出）、Donchian 突破（通道突破买入/跌破退出），均只做多、走同一模拟账户与风控；`compare_strategies` 同数据集对比（含 buy-and-hold 参考行），`parameter_sensitivity` 输出 11 组参数敏感性小表。
 - `tools/backtest_report.py --file data/candles/BTC-USDT-SWAP_1H.json`（或 `--sample` 合成数据）输出对比表，`--json` 机读。历史模拟不代表未来收益；真实数据回测在 Cameron 电脑运行。
+
+## 本地仪表盘（2026-12-25，零成本）
+- `tools/dashboard.py`：生成自包含静态 HTML 到 `data/dashboard.html`（内联 CSS/SVG，无 CDN/字体/脚本，不启动服务器，离线双击可开）。内容：平台状态（复用 `platform_status.collect_status`）、模拟账户（`data/paper_trading/*.json` 的权益/持仓/盈亏）、三策略回测对比表 + 纯 SVG 价格曲线（`data/candles/*.json`，单笔名义约 5,000）、最近审计摘要；中文深色界面，标注生成时间与“模拟非实盘”。
+- 缺数据/文件损坏时优雅降级为“未启用/暂无数据/已跳过”提示，不崩溃；凭据只报环境变量存在性，不显示值。`--data-dir/--output/--audit-db` 可调。
