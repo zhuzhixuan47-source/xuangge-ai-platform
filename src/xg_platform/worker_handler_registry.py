@@ -15,6 +15,8 @@ STATIC_HANDLER_REGISTRY = MappingProxyType({
     "xg_platform.web_fetch:web_fetch": ("xg_platform.web_fetch", "web_fetch"),
     "xg_platform.code_sandbox:code_run": ("xg_platform.code_sandbox", "code_run"),
     "xg_platform.code_sandbox:test_run": ("xg_platform.code_sandbox", "test_run"),
+    "xg_platform.document_tools:doc_parse": ("xg_platform.document_tools", "doc_parse"),
+    "xg_platform.document_tools:data_analyze": ("xg_platform.document_tools", "data_analyze"),
     "tests.worker_handlers:return_text": ("tests.worker_handlers", "return_text"),
     "tests.worker_handlers:write_stdout_noise": ("tests.worker_handlers", "write_stdout_noise"),
     "tests.worker_handlers:too_slow": ("tests.worker_handlers", "too_slow"),

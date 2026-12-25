@@ -95,3 +95,8 @@
 - 策略调整：规划前按工具分类查历史复盘失败率，同类任务 ≥2 次且失败率 ≥50% 时 MockPlanner 增加审计员验证节点（verify，产出非空+审计记录齐全）并允许 execute 重试（失败率 ≥75% 且 ≥4 次时 2 次，否则 1 次）。调整只收紧（加验证/重试），绝不放宽审批或能力边界；复盘建议永不构成授权。
 - 技能成功率统计：评估聚合 agent_tasks 中 `skill:*` 运行，运行 ≥2 次且成功率 <60% 标记「待优化」。
 - 评估报告：`agent_improvement.collect_evaluation` 聚合任务成功率、审计通过率（任务+目标 verdict）、目标平均步数、技能表现、记忆利用率（被召回条数/总条数与总召回次数）、复盘数与最近复盘；缺失/损坏数据源降级不崩溃。CLI `py tools\evaluate.py [--json|--reviews]`（UTF-8 stdio）；对话命令 `/evaluate`、`/reviews`；仪表盘新增「自我改进评估 EVALUATION」区与任务成功率 KPI 卡。
+
+## 多模态与文档处理（2026-12-25，零成本、智能体主线）
+- `document_tools` + 工具 `doc.parse`/`data.analyze`（能力 `project.read`，只读 allowlist）：doc.parse 结构化解析 Markdown（标题大纲/代码块/链接/表格数/首段）、CSV（行列/类型/唯一值/数值统计）、JSON（根类型/深度/节点与类型计数/形状摘要）、日志（级别计数/错误聚合/时间范围），限定项目目录、512KB 上限、隐藏/forbidden/符号链接/越界拒绝；data.analyze 对 CSV 数值列做均值/中位数/标准差/极值、线性趋势（方向/斜率/涨跌幅）与异常检测（zscore>3 或 IQR 离群，映射回数据行），纯标准库。走一次性 ticket + 审计，静态注册表与离线 worker 入口各加一行；技能/调度只读 allowlist 自动包含。
+- 报告生成 `document_tools.build_platform_report/submit_report`：汇总能力评估、最近任务、自主目标与策略回测（模拟）为 Markdown（60KB 截断），写入一律走写审批门——始终允许范围内（项目内文本 ≤64KB、非 config/）自动批准执行，范围外保持 pending 等人工审批，绝不绕过。CLI `py tools\documents.py parse <path>|analyze <csv> [--column 列]|report [--output data/reports/platform_report.md]`（UTF-8 stdio）。
+- 对话路由：「解析 <path>」→ doc.parse、「分析 <csv> 的 <列> 列」→ data.analyze、「生成报告」→ 审批门报告生成（显式意图优先于写意图拦截，但落盘仍经审批门）。仪表盘新增「文档与报告 DOCUMENTS」区（data/reports/ 报告清单，缺失降级）。

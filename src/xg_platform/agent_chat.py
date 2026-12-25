@@ -59,7 +59,7 @@ _ENGINEERING_WORDS = ("代码", "文件", "目录", "项目", "测试", "git",
 _GREETINGS = {"你好", "您好", "hi", "hello", "在吗", "兄弟"}
 _PATH_RE = re.compile(
     r"(?<![\w.-])((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+"
-    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg))(?![\w.-])")
+    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))(?![\w.-])")
 _DIR_RE = re.compile(
     r"(?<![\w.-])((?:src|tests|docs|config|tools|data)"
     r"(?:/[A-Za-z0-9_-]+)*/?)(?![\w.-])")
@@ -138,6 +138,33 @@ def route_task(text: str) -> RoutedTask:
             "test.run", {"path": test_match.group(1)}, "execute",
             "沙箱运行项目测试（白名单 tests/，需显式开启）"
             "→ 审计员复核")
+    if any(w in lowered for w in ("生成报告", "出报告", "写报告",
+                                  "汇总报告", "platform report")):
+        return RoutedTask(
+            goal, "engineering", "commander", "engineering",
+            "report.generate", {}, "report",
+            "汇总任务/评估/回测生成 Markdown 报告，"
+            "写入经写审批门（始终允许范围内自动执行）")
+    doc_path = _extract_path(goal)
+    if doc_path and doc_path.lower().endswith(".csv") and any(
+            w in lowered for w in ("分析", "统计", "趋势", "异常",
+                                   "analyze", "数据")):
+        column_match = re.search(
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*列", goal)
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering",
+            "data.analyze",
+            {"path": doc_path,
+             "column": column_match.group(1) if column_match else ""},
+            "execute",
+            "CSV 数值分析（统计/趋势/异常，只读）→ 审计员复核")
+    if doc_path and any(
+            w in lowered for w in ("解析", "大纲", "结构", "日志错误",
+                                   "错误聚合", "parse")):
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering",
+            "doc.parse", {"path": doc_path}, "execute",
+            "文档结构化解析（只读）→ 审计员复核")
     if any(word in lowered for word in _WRITE_WORDS):
         return RoutedTask(
             goal, "engineering", "engineering", "engineering", None, {},
@@ -401,6 +428,8 @@ class AgentChatService:
                 "直接说任务（如「查看项目结构」「读取 README.md」"
                 "「搜索包含 Guardian 的文件」），或用 /help 看命令。",
                 "", None)
+        if routed.action == "report":
+            return self._report_reply(routed, task_id, source)
         if routed.action != "blocked_write" and any(
                 w in routed.goal for w in _KNOWLEDGE_WORDS):
             return self._knowledge_reply(routed, task_id, source)
@@ -449,6 +478,41 @@ class AgentChatService:
             routed.tool_id, result.verdict, summary, result.output,
             result.audit_id,
             recalled_memories=len(result.recalled_memory_ids))
+
+    def _report_reply(self, routed, task_id, source) -> ChatReply:
+        from .document_tools import submit_report
+        try:
+            result = submit_report(
+                root=self.root, data_dir=self.data_dir)
+        except Exception as exc:  # 审批门拒绝/配置损坏 fail-closed
+            summary = (f"报告生成被拒绝（{type(exc).__name__}），"
+                       "未写入任何文件。")
+            self.tasks.record(
+                task_id=task_id, source=source, goal=routed.goal,
+                routed_agent="commander", executor_agent=None,
+                tool_id="report.generate", status="failed",
+                verdict=None, summary=summary)
+            return ChatReply(
+                task_id, "report", "failed", "commander",
+                "report.generate", None, summary, "", None)
+        if result["executed"]:
+            summary = (f"报告已生成并经审批门写入 {result['path']}"
+                       f"（{result['bytes']} 字节，"
+                       f"decided_by={result['decided_by']}）。")
+            status = "completed"
+        else:
+            summary = (f"报告已提交写审批队列（{result['status']}），"
+                       "超出始终允许范围，需人工批准："
+                       "py tools\\approvals.py list")
+            status = "pending_approval"
+        self.tasks.record(
+            task_id=task_id, source=source, goal=routed.goal,
+            routed_agent="commander", executor_agent="engineering",
+            tool_id="report.generate", status=status, verdict=None,
+            summary=summary, output=json.dumps(result, ensure_ascii=False))
+        return ChatReply(
+            task_id, "report", status, "commander", "report.generate",
+            None, summary, json.dumps(result, ensure_ascii=False), None)
 
     def _ingest_fetch_output(self, output: str) -> str:
         """抓取成功则沉淀知识库；not_enabled/解析失败不入库。"""

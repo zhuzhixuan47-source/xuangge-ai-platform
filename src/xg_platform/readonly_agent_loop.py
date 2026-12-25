@@ -36,6 +36,8 @@ READONLY_TOOL_IDS = frozenset({
     "project.grep_files",
     "project.git_status",
     "project.system_info",
+    "doc.parse",
+    "data.analyze",
 })
 WEB_CAPABILITY = "web.read"
 WEB_TOOL_IDS = frozenset({"web.fetch"})
@@ -79,6 +81,9 @@ _PROJECT_HANDLERS = {
         "xg_platform.extended_readonly_handlers", "git_status"),
     "project.system_info": HandlerRef(
         "xg_platform.extended_readonly_handlers", "system_info"),
+    "doc.parse": HandlerRef("xg_platform.document_tools", "doc_parse"),
+    "data.analyze": HandlerRef(
+        "xg_platform.document_tools", "data_analyze"),
 }
 _WRITE_HANDLERS = {
     "project.write_text": HandlerRef(
@@ -115,6 +120,17 @@ _PROJECT_SPECS = (
              max_output_chars=64_000, timeout_seconds=15),
     ToolSpec("project.system_info", "Read-only system information",
              READONLY_CAPABILITY, "read_only", {},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("doc.parse",
+             "Structured read-only document parse (Markdown outline, "
+             "CSV table stats, JSON shape, log error aggregation)",
+             READONLY_CAPABILITY, "read_only", {"path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("data.analyze",
+             "CSV numeric column analysis (stats/trend/anomalies, "
+             "pure stdlib, read-only)",
+             READONLY_CAPABILITY, "read_only",
+             {"path": "string", "column": "string"},
              max_output_chars=64_000, timeout_seconds=10),
 )
 
@@ -361,7 +377,8 @@ class ReadOnlyAgentLoop:
             model_text = gateway_result.response.text
             charge = str(gateway_result.charged_usd)
 
-        if tool_id in PAPER_TOOL_IDS or tool_id in SANDBOX_TOOL_IDS:
+        if tool_id in PAPER_TOOL_IDS or tool_id in SANDBOX_TOOL_IDS \
+                or tool_id == "data.analyze":
             # Gateway requires exact-schema arguments; fill neutral
             # defaults for omitted optional paper fields.
             defaults = {"string": "", "integer": 0, "boolean": False}

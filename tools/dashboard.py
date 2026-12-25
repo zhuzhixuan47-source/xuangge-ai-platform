@@ -250,6 +250,25 @@ def collect_evaluation(data_dir: Path) -> dict:
                 "reviews": {"total": 0, "recent": []}}
 
 
+def collect_reports(data_dir: Path) -> dict:
+    """Generated Markdown reports under data/reports/; degrades."""
+    folder = data_dir / "reports"
+    reports = []
+    try:
+        if folder.is_dir():
+            for path in sorted(folder.glob("*.md"))[:20]:
+                stat = path.stat()
+                reports.append({
+                    "name": path.name, "size_bytes": stat.st_size,
+                    "modified": datetime.fromtimestamp(
+                        stat.st_mtime).astimezone().strftime(
+                            "%Y-%m-%d %H:%M:%S")})
+    except OSError as exc:
+        return {"reports": [], "error": type(exc).__name__}
+    reports.sort(key=lambda r: r["modified"], reverse=True)
+    return {"reports": reports}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -263,6 +282,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "goals": collect_goals(data_dir),
         "knowledge": collect_knowledge(data_dir),
         "evaluation": collect_evaluation(data_dir),
+        "reports": collect_reports(data_dir),
         "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -770,6 +790,28 @@ def _evaluation_section(evaluation: dict) -> str:
     return head + block + "</section>"
 
 
+def _reports_section(reports_data: dict) -> str:
+    head = '<section class="card"><h2>文档与报告 DOCUMENTS</h2>'
+    reports_data = reports_data or {}
+    if reports_data.get("error"):
+        return (head + '<p class="note">报告目录读取失败'
+                f'（{_esc(reports_data["error"])}）。</p></section>')
+    reports = reports_data.get("reports") or []
+    intro = ('<p class="empty">doc.parse 解析 Markdown/CSV/JSON/日志 · '
+             'data.analyze 分析 CSV 数值列 · 报告经写审批门生成'
+             '（<code>py tools\\documents.py report</code>）。</p>')
+    if not reports:
+        return (head + intro + '<p class="empty">暂无生成报告'
+                '（data/reports/ 为空）。</p></section>')
+    rows = "".join(
+        f"<tr><td><code>{_esc(r['name'])}</code></td>"
+        f"<td>{r['size_bytes']}</td><td>{_esc(r['modified'])}</td></tr>"
+        for r in reports)
+    return (head + intro + '<div class="tablewrap"><table>'
+            "<tr><th>报告</th><th>字节</th><th>生成时间</th></tr>"
+            + rows + "</table></div></section>")
+
+
 def _audit_section(audit: dict) -> str:
     head = '<section class="card"><h2>最近审计</h2>'
     if not audit.get("database"):
@@ -915,6 +957,7 @@ def render_html(dashboard: dict) -> str:
         + _skills_section(dashboard.get("skills") or {})
         + _knowledge_section(dashboard.get("knowledge") or {})
         + _evaluation_section(dashboard.get("evaluation") or {})
+        + _reports_section(dashboard.get("reports") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])

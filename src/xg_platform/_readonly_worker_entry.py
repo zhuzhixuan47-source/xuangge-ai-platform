@@ -39,6 +39,9 @@ _ALLOWED = {
     # Code sandbox handlers: AST-checked, isolated, default disabled.
     "xg_platform.code_sandbox:code_run",
     "xg_platform.code_sandbox:test_run",
+    # Document/data handlers: project-confined read-only parsing.
+    "xg_platform.document_tools:doc_parse",
+    "xg_platform.document_tools:data_analyze",
 }
 
 
