@@ -247,6 +247,11 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 - OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
   策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
   风险限额、熔断开关，永不开启提币权限）。
+- 策略实验室（模拟）：`py tools\strategy_lab.py grid --sample`
+  做参数网格与样本内/样本外过拟合检测；`replay --sample --save`
+  逐根回放并把持仓/权益曲线落表，仪表盘 STRATEGY LAB 区可看；
+  `risk --sample` 看最大回撤归因、连亏分析与只降不升的模拟仓位建议。
+  样本外最高参数仅供探索，不能据此选参；全部非投资建议。
 
 ## 16. 命令速查表
 
@@ -270,6 +275,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 评估/复盘 | `py tools\evaluate.py [--reviews]` |
 | 平台状态 | `py tools\platform_status.py` |
 | 模型状态 | `py tools\model.py status\|estimate\|route-test` |
+| 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
 | 跑全部测试 | `set PYTHONPATH=src&& py -m unittest discover -s tests` |
 

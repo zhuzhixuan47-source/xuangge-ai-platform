@@ -170,3 +170,10 @@
 - 历史指标快照 `metrics_history`：`metric_snapshots` 表落 `data/agent_state.sqlite3`（健康分/状态、任务成功率、审计通过率、任务/目标/记忆/告警计数），`py tools\health.py`、`py tools\evaluate.py` 与仪表盘生成时节流落表（默认 60 秒一条防刷屏，保留最近 2000 条）；只记聚合数字不记凭据/正文，数值有限性校验+钳制，采集失败不拖垮主流程，趋势只读聚合缺失/损坏降级。
 - 仪表盘新增「指标趋势 TRENDS」区（健康分/任务成功率/审计通过率统一 0-100 轴 SVG 趋线，描线动画+末端光晕+图例，无数据降级提示）与「智能体拓扑 TOPOLOGY」区（总经理居中派单、专业智能体环绕、审计员顶部独立复核，边带派单/复核/送审/裁决标签与流动虚线，未启用节点半透明，附角色表）；KPI 纯数字滚动动画（终值精确）、卡片入场动画，全部尊重 `prefers-reduced-motion`，仍无外部资源+CSP。
 - 本地控制台同步：`/api/overview` 新增 `trends`/`topology` 聚合（逐项降级），页面新增趋势/拓扑区块（前端 SVG 渲染、全转义、呼吸灯标题），token/CSRF/审计口径不变。
+
+## 交易应用层深化：策略实验室与模拟回放（2026-12-26，零成本、模拟盘）
+- `strategy_lab.run_grid_search` + CLI `py tools\strategy_lab.py grid --sample|--file <K线JSON> --family ma_cross|rsi_reversion|breakout [--grid-json ...] [--train-ratio 0.7]`：参数网格有界（单参数 ≤20 值、组合 ≤256、无效组合剔除），按时间顺序样本内/样本外分割；样本内段对样本外运行仅作指标预热（不交易、无未来数据回漏）。头条候选只按样本内评分排序，样本外最高仅标为探索结果并明确警告按样本外选参会把测试集变训练集；过拟合检测看收益/夏普衰减、回撤放大、样本外交易数与盈利候选占比/中位数。
+- 策略评分卡 `strategy_lab.build_scorecard`：收益、最大回撤、年化夏普（按 K 线周期折算）、胜率、换手率、盈亏比、期望、手续费、敞口时间、平均持仓根数、风控拒绝与 0-100 透明组件分（收益/夏普/回撤/胜率/换手/样本量）；评分仅供模拟相对比较，不是实盘许可。
+- 模拟盘逐根回放 `strategy_lab.PaperReplaySession/replay_strategy` + CLI `py tools\strategy_lab.py replay --sample|--file ... --strategy ... [--save]`：已有本地真实 K 线或合成 K 线逐根推进纸面账户，记录每根收盘、权益、现金、持仓方向/数量/均价、未实现/已实现盈亏、手续费、回撤、信号与成交；`--save` 落 `data/paper_replay.sqlite3` 的 `paper_replay_runs/paper_replay_points` 表。仪表盘新增「策略实验室与模拟回放 STRATEGY LAB」区（最近回放评分卡、权益曲线、最近持仓/权益点、连亏与模拟仓位建议，缺失/损坏降级）。
+- 风控报告 `strategy_lab.build_risk_report` + CLI `py tools\strategy_lab.py risk --sample|--file ...`：最大回撤峰/谷/恢复点与谷底持仓、未实现/已实现盈亏、累计手续费归因，连亏段与最大单笔盈亏分析；仓位建议只允许按回撤/连亏/样本量降仓（永不放大），明确仅模拟、非投资建议、不可直接用于实盘。
+- 安全边界不变：不接真实 OKX、不读凭据、不发真实交易请求、不启动 Listener/SCM；策略实验室模块无网络代码，纸面账户既有单笔/总名义、保证金、日亏熔断与 kill switch 继续生效。

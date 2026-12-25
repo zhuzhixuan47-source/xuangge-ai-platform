@@ -13,7 +13,9 @@ section (roles / recent tasks / memory / pending approvals / scheduler,
 read-only), paper-trading
 accounts from ``data/paper_trading/*.json``, multi-strategy backtest
 comparison over ``data/candles/*.json`` (``strategies.compare_strategies``
-plus a pure-SVG price curve), and the recent tool-audit summary when an
+plus a pure-SVG price curve), the latest persisted paper replay from
+``data/paper_replay.sqlite3`` (position/equity curve, scorecard and risk
+summary), and the recent tool-audit summary when an
 audit DB exists. Missing/corrupt data degrades to an explicit
 "未启用/暂无数据" note instead of failing. Everything shown is
 simulated/paper state -- never live trading, never credentials (env
@@ -166,6 +168,16 @@ def collect_backtests(data_dir: Path) -> list[dict]:
                 candles, symbol=symbol, qty=qty)
         results.append(entry)
     return results
+
+
+def collect_strategy_lab_section(data_dir: Path) -> dict:
+    """Latest persisted paper replay; missing/corrupt data degrades."""
+    try:
+        from xg_platform.strategy_lab import collect_replay
+        return collect_replay(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "runs": [], "latest": None,
+                "points": [], "error": type(exc).__name__}
 
 
 def _ro_query(db_path: Path, query: str, params: tuple = ()):
@@ -444,6 +456,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "agents": collect_agents(data_dir, registry_path),
         "paper_accounts": collect_paper_accounts(data_dir),
         "backtests": collect_backtests(data_dir),
+        "strategy_lab": collect_strategy_lab_section(data_dir),
     }
 
 
@@ -760,6 +773,98 @@ def _backtest_section(backtests: list[dict]) -> str:
             "<th>期末权益</th></tr>" + rows + "</table></div>"
             + price_curve_svg(entry["candles"]))
     return head + "".join(blocks) + "</section>"
+
+
+def _equity_curve_svg(points: list[dict], width: int = 720,
+                      height: int = 200) -> str:
+    values = [n for p in points
+              if (n := _finite_float(p.get("equity"))) is not None]
+    if len(values) < 2:
+        return ""
+    lo, hi = min(values), max(values)
+    span = (hi - lo) or 1.0
+    pad, bottom = 8, 18
+    coords = []
+    for i, value in enumerate(values):
+        x = pad + i * (width - 2 * pad) / (len(values) - 1)
+        y = pad + (hi - value) / span * (height - pad - bottom)
+        coords.append(f"{x:.1f},{y:.1f}")
+    color = "#00ffa3" if values[-1] >= values[0] else "#ff4d6d"
+    return (
+        f'<svg class="curve" viewBox="0 0 {width} {height}" '
+        'role="img" aria-label="模拟回放权益曲线">'
+        f'<polyline fill="none" stroke="{color}" stroke-opacity=".30" '
+        f'stroke-width="5" points="{" ".join(coords)}"/>'
+        f'<polyline fill="none" stroke="{color}" stroke-width="2" '
+        f'points="{" ".join(coords)}"/></svg>')
+
+
+def _strategy_lab_section(lab: dict) -> str:
+    head = ('<section class="card"><h2>策略实验室与模拟回放 '
+            'STRATEGY LAB</h2>')
+    lab = lab or {}
+    if lab.get("error"):
+        return (head + '<p class="note">模拟回放数据读取失败'
+                f'（{_esc(lab["error"])}），已跳过。</p></section>')
+    latest = lab.get("latest") or {}
+    if not lab.get("available") or not latest:
+        return (head + '<p class="empty">暂无落表回放。运行 '
+                '<code>py tools\\strategy_lab.py replay --sample '
+                '--save</code> 逐根回放并保存持仓/权益曲线；'
+                '<code>grid</code> 做参数网格与样本外验证。'
+                '全部为模拟，非实盘、非投资建议。</p></section>')
+    summary = latest.get("summary") or {}
+    card = summary.get("scorecard") or {}
+    risk = summary.get("risk_report") or {}
+    suggestion = risk.get("position_suggestion") or {}
+    streak = risk.get("losing_streak") or {}
+    cards = [
+        _kv("最近回放", f"{_esc(latest.get('strategy_name'))}<br>"
+                        f"{_esc(latest.get('symbol'))} · "
+                        f"{_count(latest.get('candles'))} 根 K 线<br>"
+                        f"{_esc(str(latest.get('created_at') or '')[:19])}"),
+        _kv("策略评分", f"{_num(card.get('score'))} / 100"
+                        f"（{_esc(card.get('grade') or '-')}）<br>"
+                        "相对比较分，非实盘许可"),
+        _kv("收益 / 最大回撤",
+            _pct_points(card.get("total_return_pct"))
+            + f"<br>回撤 {_num(card.get('max_drawdown_pct'))}%"),
+        _kv("夏普 / 胜率", f"{_num(card.get('sharpe'))} · "
+                           f"{_num(card.get('win_rate_pct'), 1)}%<br>"
+                           f"交易 {_count(card.get('trades'))} 笔"),
+        _kv("换手 / 手续费", f"{_num(card.get('turnover_ratio'))}x<br>"
+                             f"手续费 {_num(card.get('fees_paid'))}"),
+        _kv("最长连亏", f"{_count(streak.get('max_consecutive_losses'))} 笔<br>"
+                        f"{_num(streak.get('max_losing_streak_pnl'))}"),
+        _kv("模拟仓位建议",
+            f"qty {_num(suggestion.get('current_qty'), 6)} → "
+            f"{_num(suggestion.get('suggested_qty'), 6)}<br>"
+            "只降不升 · 非投资建议"),
+        _kv("落表运行", f"{_len(lab.get('runs'))} 次最近记录<br>"
+                        f"<code>{_esc(latest.get('run_id'))}</code>"),
+    ]
+    points = lab.get("points") or []
+    rows = "".join(
+        "<tr>"
+        f"<td>{_count(p.get('idx'))}</td><td>{_count(p.get('ts'))}</td>"
+        f"<td>{_num(p.get('close'))}</td><td>{_num(p.get('equity'))}</td>"
+        f"<td>{_esc(p.get('position_side'))} "
+        f"{_num(p.get('position_qty'), 6)}</td>"
+        f"<td>{_num(p.get('unrealized_pnl'))}</td>"
+        f"<td>{_num(p.get('drawdown_pct'))}%</td>"
+        f"<td>{_esc(p.get('signal') or '-')}</td></tr>"
+        for p in points[-12:])
+    table = (
+        '<div class="tablewrap"><table><tr><th>#</th><th>时间戳</th>'
+        '<th>收盘</th><th>权益</th><th>持仓</th><th>未实现盈亏</th>'
+        '<th>回撤</th><th>信号</th></tr>' + rows + '</table></div>'
+    ) if rows else '<p class="empty">回放点为空。</p>'
+    return (head
+            + '<p class="empty">逐根 K 线纸面回放 · 持仓/权益点落 '
+              '<code>data/paper_replay.sqlite3</code> · '
+              '模拟结果，非实盘、非投资建议。</p>'
+            + '<div class="grid">' + "".join(cards) + '</div>'
+            + _equity_curve_svg(points) + table + '</section>')
 
 
 def _agents_section(agents: dict) -> str:
@@ -1581,6 +1686,7 @@ def render_html(dashboard: dict) -> str:
         + _benchmark_section(dashboard.get("benchmark") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
+        + _strategy_lab_section(dashboard.get("strategy_lab") or {})
         + _audit_section(dashboard["status"]["audit"])
         + "<footer>轩哥AI智能体平台 · tools/dashboard.py 生成 · "
           "历史模拟不代表未来收益</footer>"
