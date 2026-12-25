@@ -5,6 +5,7 @@ STATIC_HANDLER_REGISTRY = MappingProxyType({
     "xg_platform.project_readonly_handlers:list_directory": ("xg_platform.project_readonly_handlers", "list_directory"),
     "xg_platform.project_readonly_handlers:read_text": ("xg_platform.project_readonly_handlers", "read_text"),
     "xg_platform.project_readonly_handlers:read_test_result": ("xg_platform.project_readonly_handlers", "read_test_result"),
+    "xg_platform.okx_readonly:okx_readonly_query": ("xg_platform.okx_readonly", "okx_readonly_query"),
     "tests.worker_handlers:return_text": ("tests.worker_handlers", "return_text"),
     "tests.worker_handlers:write_stdout_noise": ("tests.worker_handlers", "write_stdout_noise"),
     "tests.worker_handlers:too_slow": ("tests.worker_handlers", "too_slow"),

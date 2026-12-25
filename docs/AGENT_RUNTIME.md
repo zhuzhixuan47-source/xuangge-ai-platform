@@ -20,3 +20,9 @@
 - 模型输出仅为规划辅助，永不构成授权；写操作与非 allowlist 工具在发 ticket 前拒绝。
 - 生产执行仍走 Guardian-host executor；离线子进程 executor 仅限静态注册表只读 handler。
 - `openai_compatible_provider` 为真实模型接入点：默认 https://api.meta.ai/v1 + muse-spark-1.3，Key 只从环境变量 MODEL_API_KEY 读取，transport 默认禁用；开启需显式 transport_enabled=True 且环境变量已设置。
+
+## OKX 只读骨架与状态 CLI（2026-12-25，零成本）
+- `okx_readonly.OkXReadOnlyClient`：按 OKX 官方规范 HMAC-SHA256 签名（OK-ACCESS-* 头），GET-only 端点白名单（账户余额/持仓/订单查询/行情/产品信息共 8 个）；下单/撤单/改单/划转/提现等写端点在代码层硬拒绝，无构造非 GET 请求的代码路径。
+- 凭据只从环境变量 OKX_API_KEY / OKX_API_SECRET / OKX_PASSPHRASE 读取，不落盘、不进日志/错误；transport 默认禁用，未发真实请求。后续开启顺序：只读 Key（永不开提现）→ 模拟盘 → 小额实盘（单独批准+风控+kill switch）。
+- 闭环接入：工具 `okx.query`、能力 `okx.readonly`（quant_research 已授予但 agent 默认禁用）；网关注册与 loop 均需显式 enable_okx_readonly=True，handler 本身 transport 禁用、fail-closed 返回 not_enabled。
+- `tools/platform_status.py`：一条命令自查测试基线、Guardian/闭环/provider/OKX 启用状态与最近审计摘要（--json / --audit-db），只读、不联网、不打印凭据值。

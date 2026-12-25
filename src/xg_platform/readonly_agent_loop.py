@@ -34,6 +34,10 @@ READONLY_TOOL_IDS = frozenset({
     "project.read_test_result",
 })
 READONLY_CAPABILITY = "project.read"
+OKX_CAPABILITY = "okx.readonly"
+OKX_TOOL_IDS = frozenset({"okx.query"})
+_TOOL_CAPABILITIES = {tool: READONLY_CAPABILITY for tool in READONLY_TOOL_IDS}
+_TOOL_CAPABILITIES.update({tool: OKX_CAPABILITY for tool in OKX_TOOL_IDS})
 
 _PROJECT_HANDLERS = {
     "project.list_directory": HandlerRef(
@@ -89,11 +93,31 @@ class SubprocessReadOnlyExecutor:
         return WorkerResult(output=payload["output"], duration_seconds=0.0, status=payload["status"])
 
 
+_OKX_HANDLERS = {
+    "okx.query": HandlerRef("xg_platform.okx_readonly", "okx_readonly_query"),
+}
+_OKX_SPECS = (
+    ToolSpec("okx.query",
+             "OKX read-only query (allowlisted GET endpoints only; "
+             "transport disabled by default)",
+             OKX_CAPABILITY, "read_only",
+             {"endpoint": "string", "instId": "string",
+              "instType": "string", "ccy": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+)
+
+
 def create_offline_readonly_tool_gateway(
-        *, audit_database: str | Path, agents: dict[str, Agent]) -> ToolGateway:
+        *, audit_database: str | Path, agents: dict[str, Agent],
+        enable_okx_readonly: bool = False) -> ToolGateway:
+    """OKX tools register only when explicitly enabled (default off)."""
     root = Path(__file__).resolve().parents[2]
+    specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ())
+    handlers = dict(_PROJECT_HANDLERS)
+    if enable_okx_readonly:
+        handlers.update(_OKX_HANDLERS)
     return ToolGateway(
-        _PROJECT_SPECS, _PROJECT_HANDLERS, audit_database,
+        specs, handlers, audit_database,
         agents=agents, import_root=root,
         worker_executor=SubprocessReadOnlyExecutor())
 
@@ -118,10 +142,15 @@ class ReadOnlyAgentLoop:
 
     def __init__(self, *, agent_runtime: AgentRuntime,
                  tool_gateway: ToolGateway,
-                 model_gateway: OfflineModelGateway | None = None):
+                 model_gateway: OfflineModelGateway | None = None,
+                 enable_okx_readonly: bool = False):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
+        # OKX capability is opt-in at both layers: gateway registration
+        # and this loop flag; the connector transport stays disabled
+        # until a further explicit decision.
+        self.enable_okx_readonly = enable_okx_readonly is True
 
     def run(self, *, agent_id: str, task_id: str, goal: str, tool_id: str,
             arguments: dict[str, Any],
@@ -134,18 +163,22 @@ class ReadOnlyAgentLoop:
                 execution_started=False)
 
         # 1) Allowlist first: writes / unknown tools never reach a ticket.
-        if tool_id not in READONLY_TOOL_IDS:
+        if tool_id not in _TOOL_CAPABILITIES:
             return blocked("blocked_tool_not_allowlisted",
                            "工具不在只读 allowlist 内，已拒绝（写操作保持 fail-closed）。")
+        if tool_id in OKX_TOOL_IDS and not self.enable_okx_readonly:
+            return blocked("blocked_okx_not_enabled",
+                           "okx.readonly 默认禁用，需显式开启后才能查询。")
+        capability = _TOOL_CAPABILITIES[tool_id]
         spec = self.tool_gateway.specs.get(tool_id)
         if spec is None or spec.risk != "read_only" \
-                or spec.capability != READONLY_CAPABILITY:
+                or spec.capability != capability:
             return blocked("blocked_tool_not_readonly",
-                           "工具规格不是只读 project.read，已拒绝。")
+                           f"工具规格不是只读 {capability}，已拒绝。")
 
-        # 2) AgentRuntime permission + planning gate (capability project.read).
+        # 2) AgentRuntime permission + planning gate (tool capability).
         plan = self.agent_runtime.dispatch(
-            agent_id, task_id=task_id, goal=goal, capability=READONLY_CAPABILITY)
+            agent_id, task_id=task_id, goal=goal, capability=capability)
         if plan.status != "planned_only":
             return blocked(plan.status, plan.summary)
 

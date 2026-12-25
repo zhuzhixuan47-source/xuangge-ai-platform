@@ -3,7 +3,7 @@
   "agents": [
     {"id":"commander","name":"总指挥","enabled":true,"mode":"orchestrator","permissions":["task.route","task.summarize","memory.read","memory.write"]},
     {"id":"global_intelligence","name":"全球情报","enabled":false,"mode":"specialist","permissions":["research.public"]},
-    {"id":"quant_research","name":"量化研究","enabled":false,"mode":"specialist","permissions":["research.quant","backtest.offline"]},
+    {"id":"quant_research","name":"量化研究","enabled":false,"mode":"specialist","permissions":["research.quant","backtest.offline","okx.readonly"]},
     {"id":"engineering","name":"研发工程","enabled":false,"mode":"specialist","permissions":["project.read","project.write","tests.run"]},
     {"id":"computer_automation","name":"电脑自动化","enabled":false,"mode":"specialist","permissions":["computer.read","computer.write.approved"]},
     {"id":"business_operations","name":"商业运营","enabled":false,"mode":"specialist","permissions":["business.research","content.draft"]},
