@@ -1,0 +1,277 @@
+"""本地 Web 控制台测试：127.0.0.1 回环、token 鉴权、CSRF、受控操作。
+
+全部在临时目录 + 随机端口回环运行，不发外部请求，不启动
+Listener/SCM。CLI 子进程 encoding=utf-8。
+"""
+import http.client
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from xg_platform.local_console import (  # noqa: E402
+    ConsoleError, LocalConsoleServer, collect_overview)
+from xg_platform.observability import (  # noqa: E402
+    AlertStore, verify_audit_chains)
+from xg_platform.write_approval import WriteApprovalGate  # noqa: E402
+
+TOKEN = "test-token-0123456789abcdef"
+
+
+class LocalConsoleTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.data = self.root / "data"
+        (self.root / "config").mkdir(parents=True)
+        (self.root / "docs").mkdir()
+        self.data.mkdir()
+        (self.root / "config" / "agents.json").write_text(
+            (ROOT / "config" / "agents.json").read_text(
+                encoding="utf-8"), encoding="utf-8")
+        (self.root / "README.md").write_text(
+            "# 测试项目\n", encoding="utf-8")
+        self.server = LocalConsoleServer(
+            root=self.root, data_dir=self.data, port=0, token=TOKEN)
+        self.server.start()
+        self.addCleanup(self.server.shutdown)
+
+    def _request(self, method, path, *, token=TOKEN, csrf=True,
+                 body=None, headers=None, raw_body=None):
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.server.port, timeout=30)
+        all_headers = dict(headers or {})
+        if token is not None:
+            all_headers["X-XG-Token"] = token
+        if csrf:
+            all_headers["X-XG-Console"] = "1"
+        payload = raw_body
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            all_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=all_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        conn.close()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = raw.decode("utf-8", errors="replace")
+        return response.status, parsed
+
+    # ---------------------------------------------------------- 绑定
+    def test_binds_loopback_only_and_rejects_other_hosts(self):
+        self.assertEqual(
+            self.server._httpd.server_address[0], "127.0.0.1")
+        self.assertGreater(self.server.port, 0)
+        for host in ("0.0.0.0", "192.168.1.10", ""):
+            with self.assertRaises(ConsoleError):
+                LocalConsoleServer(root=self.root, data_dir=self.data,
+                                   token=TOKEN, host=host)
+        with self.assertRaises(ConsoleError):
+            LocalConsoleServer(root=self.root, data_dir=self.data,
+                               token="short")
+
+    # ---------------------------------------------------------- 鉴权
+    def test_unauthorized_rejected_without_data(self):
+        for token in (None, "wrong-token-0123456789"):
+            status, payload = self._request(
+                "GET", "/api/overview", token=token)
+            self.assertEqual(status, 401)
+            self.assertNotIn("health", payload)
+            status, page = self._request("GET", "/", token=token)
+            self.assertEqual(status, 401)
+            self.assertNotIn("COMMAND", page)
+            status, _ = self._request(
+                "POST", "/api/chat", token=token,
+                body={"text": "查看项目结构"})
+            self.assertEqual(status, 401)
+        # 带 token 的页面与接口正常
+        status, page = self._request("GET", f"/?token={TOKEN}",
+                                     token=None)
+        self.assertEqual(status, 200)
+        self.assertIn("本地控制台", page)
+        self.assertIn("COMMAND", page)
+        status, _ = self._request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        # Bearer 形式同样可用
+        status, _ = self._request(
+            "GET", "/api/overview", token=None,
+            headers={"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(status, 200)
+
+    def test_bad_host_header_rejected(self):
+        status, _ = self._request(
+            "GET", "/api/overview",
+            headers={"Host": "evil.example.com"})
+        self.assertEqual(status, 403)
+
+    # ---------------------------------------------------------- 数据
+    def test_overview_aggregates_platform_state(self):
+        AlertStore(self.data / "agent_state.sqlite3").raise_alert(
+            source="test", severity="warning", category="demo",
+            message="测试告警")
+        status, payload = self._request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        for key in ("generated_at", "health", "alerts", "evaluation",
+                    "approvals", "skills", "plugins", "tasks",
+                    "goals", "memory"):
+            self.assertIn(key, payload)
+        self.assertEqual(payload["alerts"]["unacknowledged"], 1)
+        self.assertIn("score", payload["health"])
+        # 聚合函数直调同样降级不崩
+        overview = collect_overview(self.root, self.data)
+        self.assertEqual(overview["alerts"]["unacknowledged"], 1)
+
+    # ---------------------------------------------------------- 对话
+    def test_chat_endpoint_runs_through_chat_service(self):
+        status, payload = self._request(
+            "POST", "/api/chat", body={"text": "查看项目结构"})
+        self.assertEqual(status, 200)
+        self.assertIn(payload["status"], ("completed", "planned"))
+        self.assertIn("summary", payload)
+        # 空文本拒绝
+        status, _ = self._request("POST", "/api/chat",
+                                  body={"text": "  "})
+        self.assertEqual(status, 400)
+
+    def test_write_intent_still_blocked_by_safety_gate(self):
+        status, payload = self._request(
+            "POST", "/api/chat",
+            body={"text": "删除 README.md"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "blocked_write")
+        self.assertEqual(
+            (self.root / "README.md").read_text(encoding="utf-8"),
+            "# 测试项目\n")
+
+    # ------------------------------------------------------ CSRF/上限
+    def test_csrf_and_body_limits(self):
+        # 缺自定义头 → 403（跨站表单伪造不了）
+        status, _ = self._request(
+            "POST", "/api/alerts/ack", csrf=False,
+            body={"alert_id": "x"})
+        self.assertEqual(status, 403)
+        # 跨站 Origin → 403
+        status, _ = self._request(
+            "POST", "/api/alerts/ack",
+            headers={"Origin": "http://evil.example.com"},
+            body={"alert_id": "x"})
+        self.assertEqual(status, 403)
+        # 超限请求体 → 413
+        status, _ = self._request(
+            "POST", "/api/chat",
+            raw_body=b'{"text":"' + b"a" * 70000 + b'"}',
+            headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 413)
+        # 非 JSON → 400
+        status, _ = self._request(
+            "POST", "/api/chat", raw_body=b"text=hi",
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 400)
+        # 不支持的方法 → 405
+        status, _ = self._request("DELETE", "/api/overview")
+        self.assertEqual(status, 405)
+
+    # ------------------------------------------------------ 告警确认
+    def test_alert_acknowledge(self):
+        alert = AlertStore(self.data / "agent_state.sqlite3") \
+            .raise_alert(source="test", severity="critical",
+                         category="demo", message="待确认")
+        status, payload = self._request(
+            "POST", "/api/alerts/ack",
+            body={"alert_id": alert["alert_id"]})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        # 重复确认 → 404
+        status, _ = self._request(
+            "POST", "/api/alerts/ack",
+            body={"alert_id": alert["alert_id"]})
+        self.assertEqual(status, 404)
+
+    # ---------------------------------------------------------- 审批
+    def _submit_pending(self):
+        gate = WriteApprovalGate(
+            root=self.root, db_path=self.data / "approvals.sqlite3",
+            enabled=True)
+        return gate.submit(agent_id="engineering",
+                           path="docs/note.md",
+                           content="# 控制台审批测试\n",
+                           summary="新增说明")
+
+    def test_approval_decide_requires_second_confirmation(self):
+        request = self._submit_pending()
+        # 无二次确认 → 400，请求仍 pending
+        status, _ = self._request(
+            "POST", "/api/approvals/decide",
+            body={"request_id": request["request_id"],
+                  "approve": True})
+        self.assertEqual(status, 400)
+        status, payload = self._request("GET", "/api/approvals")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["requests"]), 1)
+        self.assertIn("diff_preview", payload["requests"][0])
+        # 二次确认后批准：仅作决定，不直接落盘
+        status, payload = self._request(
+            "POST", "/api/approvals/decide",
+            body={"request_id": request["request_id"],
+                  "approve": True, "confirm": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["request"]["status"], "approved")
+        self.assertEqual(payload["request"]["decided_by"], "console")
+        self.assertFalse((self.root / "docs" / "note.md").exists())
+        # 重复决定 → 409（审批门拒绝）
+        status, _ = self._request(
+            "POST", "/api/approvals/decide",
+            body={"request_id": request["request_id"],
+                  "approve": False, "confirm": True})
+        self.assertEqual(status, 409)
+
+    def test_approval_reject(self):
+        request = self._submit_pending()
+        status, payload = self._request(
+            "POST", "/api/approvals/decide",
+            body={"request_id": request["request_id"],
+                  "approve": False, "confirm": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["request"]["status"], "rejected")
+        self.assertFalse((self.root / "docs" / "note.md").exists())
+
+    # ---------------------------------------------------------- 审计
+    def test_read_write_audit_separated_with_hash_chain(self):
+        self._request("GET", "/api/overview")
+        self._request("POST", "/api/alerts/ack",
+                      body={"alert_id": "missing"})
+        self._request("GET", "/api/overview", token=None)
+        rows = self.server.audit.recent(20)
+        kinds = {(r["kind"], r["endpoint"]) for r in rows}
+        self.assertIn(("read", "/api/overview"), kinds)
+        self.assertIn(("write", "/api/alerts/ack"), kinds)
+        self.assertIn(("auth_rejected", "/api/overview"), kinds)
+        # 审计不落 token
+        self.assertNotIn(TOKEN, json.dumps(rows, ensure_ascii=False))
+        chains = {c["table"]: c
+                  for c in verify_audit_chains(self.data)}
+        self.assertTrue(chains["console_audit"]["ok"],
+                        chains["console_audit"])
+        self.assertGreaterEqual(chains["console_audit"]["rows"], 3)
+
+    # ----------------------------------------------------------- CLI
+    def test_console_cli_help(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "console.py"),
+             "--help"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("127.0.0.1", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

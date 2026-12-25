@@ -37,6 +37,9 @@ AUDIT_CHAINS = {
     "write_audit": ("approvals.sqlite3",
                     ("audit_id", "at", "request_id", "event",
                      "actor", "detail")),
+    "console_audit": ("console_audit.sqlite3",
+                      ("audit_id", "at", "kind", "endpoint",
+                       "status", "detail")),
 }
 
 SEVERITIES = ("info", "warning", "critical")
@@ -340,7 +343,12 @@ def collect_health(root: Path | None = None,
 
     # 审计链
     for chain in verify_audit_chains(data_dir):
-        if not chain["available"]:
+        if not chain["available"] \
+                and chain["table"] == "console_audit":
+            # 控制台手动运行、默认不自启：未运行过不扣分。
+            checks.append(_check(f"审计链 {chain['table']}", "ok",
+                                 "控制台未运行（暂无审计）"))
+        elif not chain["available"]:
             checks.append(_check(f"审计链 {chain['table']}", "warn",
                                  f"{chain['database']} 不存在（暂无审计）"))
         elif chain["ok"]:

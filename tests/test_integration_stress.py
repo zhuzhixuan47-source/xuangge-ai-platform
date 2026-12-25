@@ -136,6 +136,8 @@ class EndToEndJourneyTests(unittest.TestCase):
         self.assertGreaterEqual(health["score"], 90, health["issues"])
         for chain in verify_audit_chains(self.data):
             self.assertTrue(chain["ok"], chain)
+            if chain["table"] == "console_audit":
+                continue  # 控制台手动运行，旅程中未启动
             self.assertGreater(chain["rows"], 0, chain)
         evaluation = collect_evaluation(self.data)
         self.assertGreater(evaluation["tasks"]["total"], 0)
