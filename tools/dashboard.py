@@ -232,6 +232,24 @@ def collect_knowledge(data_dir: Path) -> dict:
                 "fts_available": None, "error": type(exc).__name__}
 
 
+def collect_evaluation(data_dir: Path) -> dict:
+    """Self-improvement evaluation; missing/corrupt degrades."""
+    try:
+        from xg_platform.agent_improvement import collect_evaluation as _collect
+        return _collect(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "error": type(exc).__name__,
+                "tasks": {"total": 0, "completed": 0,
+                          "success_rate": None},
+                "audit": {"verdicts": 0, "pass": 0, "pass_rate": None},
+                "goals": {"total": 0, "completed": 0, "avg_steps": None},
+                "avg_steps": None, "skills": [],
+                "skills_needing_optimization": [],
+                "memory": {"total": 0, "accessed": 0, "recalls": 0,
+                           "utilization_rate": None},
+                "reviews": {"total": 0, "recent": []}}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -244,6 +262,7 @@ def collect_dashboard(data_dir: Path | None = None,
     return {
         "goals": collect_goals(data_dir),
         "knowledge": collect_knowledge(data_dir),
+        "evaluation": collect_evaluation(data_dir),
         "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -698,6 +717,59 @@ def _knowledge_section(knowledge: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _pct(value) -> str:
+    return "—" if value is None else f"{value:.1%}"
+
+
+def _evaluation_section(evaluation: dict) -> str:
+    head = '<section class="card"><h2>自我改进评估 EVALUATION</h2>'
+    evaluation = evaluation or {}
+    if evaluation.get("error"):
+        return (head + '<p class="note">评估数据读取失败'
+                f'（{_esc(evaluation["error"])}）。</p></section>')
+    if not evaluation.get("available"):
+        return (head + '<p class="empty">暂无评估数据。运行复合任务/'
+                '目标/技能后自动生成复盘，'
+                '<code>py tools\\evaluate.py</code> 查看评估报告。'
+                '</p></section>')
+    tasks = evaluation.get("tasks") or {}
+    audit = evaluation.get("audit") or {}
+    memory = evaluation.get("memory") or {}
+    reviews = evaluation.get("reviews") or {}
+    avg = evaluation.get("avg_steps")
+    block = (
+        f'<p class="empty">任务成功率 {_pct(tasks.get("success_rate"))}'
+        f'（{tasks.get("completed", 0)}/{tasks.get("total", 0)}） · '
+        f'审计通过率 {_pct(audit.get("pass_rate"))}'
+        f'（{audit.get("pass", 0)}/{audit.get("verdicts", 0)}） · '
+        f'目标平均步数 {avg if avg is not None else "暂无数据"} · '
+        f'记忆利用率 {_pct(memory.get("utilization_rate"))}'
+        f'（{memory.get("accessed", 0)}/{memory.get("total", 0)} 条，'
+        f'共召回 {memory.get("recalls", 0)} 次） · '
+        f'复盘 {reviews.get("total", 0)} 条</p>')
+    skills = evaluation.get("skills") or []
+    if skills:
+        rows = "".join(
+            "<tr>"
+            f"<td><code>{_esc(s['skill'])}</code></td>"
+            f"<td>{s['successes']}/{s['runs']}</td>"
+            f"<td>{_pct(s.get('success_rate'))}</td>"
+            f"<td>{'⚠ 待优化' if s.get('needs_optimization') else '正常'}"
+            "</td></tr>"
+            for s in skills)
+        block += ('<div class="tablewrap"><table><tr><th>技能</th>'
+                  "<th>成功/运行</th><th>成功率</th><th>状态</th></tr>"
+                  + rows + "</table></div>")
+    recent = reviews.get("recent") or []
+    if recent:
+        block += "<h3>最近复盘</h3>" + "".join(
+            f'<p class="empty">[{_esc(r["kind"])}/'
+            f'{_esc(r["category"])}] {_esc(r["status"])} '
+            f'{_esc((r["summary"] or "")[:140])}</p>'
+            for r in recent[:5])
+    return head + block + "</section>"
+
+
 def _audit_section(audit: dict) -> str:
     head = '<section class="card"><h2>最近审计</h2>'
     if not audit.get("database"):
@@ -793,6 +865,16 @@ def _kpi_section(dashboard: dict) -> str:
     cards.append(("知识库 KNOWLEDGE",
                   str(knowledge.get("count", 0)),
                   "条目 · 来源标注", ""))
+    evaluation = dashboard.get("evaluation") or {}
+    eval_tasks = evaluation.get("tasks") or {}
+    cards.append(("任务成功率 SUCCESS",
+                  _pct(eval_tasks.get("success_rate")),
+                  f"复盘 {(evaluation.get('reviews') or {}).get('total', 0)} 条"
+                  + (" · 待优化技能 "
+                     + str(len(evaluation.get(
+                         "skills_needing_optimization") or []))
+                     if evaluation.get("skills_needing_optimization")
+                     else ""), ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -832,6 +914,7 @@ def render_html(dashboard: dict) -> str:
         + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})
         + _knowledge_section(dashboard.get("knowledge") or {})
+        + _evaluation_section(dashboard.get("evaluation") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])

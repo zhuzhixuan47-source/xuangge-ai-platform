@@ -208,13 +208,15 @@ class SkillRunResult:
     output: str
     audit_ids: tuple[str, ...]
     recalled_memories: int = 0
+    review_id: str | None = None
 
 
 class SkillRunner:
     """技能执行：逐步走复合任务服务（分解/审计/记忆），失败即停。"""
 
-    def __init__(self, composite: Any):
+    def __init__(self, composite: Any, improvement: Any = None):
         self.composite = composite
+        self.improvement = improvement
 
     def run(self, skill: Skill, *, task_id: str, goal: str,
             params: dict[str, str] | None = None) -> SkillRunResult:
@@ -240,14 +242,32 @@ class SkillRunner:
                 f"## 步骤{index} {step.title}（{step.tool_id}）\n"
                 f"{result.output}")
             if result.status != "completed":
+                summary = (f"技能「{skill.title}」在步骤{index}"
+                           f"（{step.title}）失败：{result.summary}")
+                review_id = self._review(
+                    skill, task_id, "failed", verdict, summary, goal,
+                    recalled, index)
                 return SkillRunResult(
-                    skill.name, "failed", verdict,
-                    f"技能「{skill.title}」在步骤{index}"
-                    f"（{step.title}）失败：{result.summary}",
-                    "\n\n".join(outputs), tuple(audit_ids), recalled)
+                    skill.name, "failed", verdict, summary,
+                    "\n\n".join(outputs), tuple(audit_ids), recalled,
+                    review_id)
         acceptance = "；".join(skill.acceptance)
+        summary = (f"技能「{skill.title}」{len(skill.steps)} 步全部完成，"
+                   f"审计 {verdict}。验收标准：{acceptance}")
+        review_id = self._review(
+            skill, task_id, "completed", verdict, summary, goal,
+            recalled, len(skill.steps))
         return SkillRunResult(
-            skill.name, "completed", verdict,
-            f"技能「{skill.title}」{len(skill.steps)} 步全部完成，"
-            f"审计 {verdict}。验收标准：{acceptance}",
-            "\n\n".join(outputs), tuple(audit_ids), recalled)
+            skill.name, "completed", verdict, summary,
+            "\n\n".join(outputs), tuple(audit_ids), recalled,
+            review_id)
+
+    def _review(self, skill, task_id, status, verdict, summary,
+                goal, recalled, steps):
+        if self.improvement is None:
+            return None
+        record = self.improvement.review(
+            task_id=task_id, kind="skill", category=skill.name,
+            status=status, verdict=verdict, summary=summary,
+            goal=goal, recalled_memories=recalled, steps=steps)
+        return record.review_id

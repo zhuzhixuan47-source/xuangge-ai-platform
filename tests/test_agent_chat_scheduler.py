@@ -95,7 +95,7 @@ class ChatServiceTests(unittest.TestCase):
         tasks = self.service.tasks.recent(5)
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "completed")
-        self.assertEqual(self.service.memory.count(), 1)
+        self.assertEqual(self.service.memory.count(), 2)  # 经验+复盘
         # 配置文件未被改动：engineering 持久配置仍禁用。
         config = json.loads(self.registry.read_text(encoding="utf-8"))
         engineering = [a for a in config["agents"]
@@ -123,7 +123,7 @@ class ChatServiceTests(unittest.TestCase):
         self.assertIn("本会话只读执行已启用", status)
         self.assertIn("待审批写请求 0 条", status)
         memory = self.service.handle_command("/memory")
-        self.assertIn("长期记忆共 1 条", memory)
+        self.assertIn("长期记忆共 2 条", memory)
         recall = self.service.handle_command("/memory 项目巡检")
         self.assertIn("记忆召回", recall)
         approvals = self.service.handle_command("/approvals")

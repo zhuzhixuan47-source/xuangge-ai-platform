@@ -27,6 +27,9 @@ from .agent_core import (
     AgentMemoryStore, CompositeAgentService, CoordinationAudit,
     MultiAgentCoordinator,
 )
+from .agent_improvement import (
+    ImprovementEngine, ImprovementStore, collect_evaluation,
+    format_evaluation)
 from .agent_runtime import AgentRuntime, SafePlanningAgent
 from .agent_scheduler import AgentScheduler, ScheduledJob
 from .knowledge_base import KnowledgeBase
@@ -369,9 +372,13 @@ class AgentChatService:
             enable_code_sandbox=self.enable_code_sandbox)
         self.knowledge = KnowledgeBase(
             self.data_dir / "knowledge.sqlite3")
+        self.improvement = ImprovementEngine(
+            ImprovementStore(self.data_dir / "agent_state.sqlite3"),
+            memory=self.memory)
         self.composite = CompositeAgentService(
             runtime=self.runtime, readonly_loop=self.loop,
-            memory=self.memory, coordinator=self.coordinator)
+            memory=self.memory, coordinator=self.coordinator,
+            improvement=self.improvement)
         self.tasks = AgentTaskStore(self.data_dir / "agent_state.sqlite3")
         self.scheduler = AgentScheduler(
             self.data_dir / "agent_state.sqlite3")
@@ -379,7 +386,8 @@ class AgentChatService:
             self.skills = load_skills(self.root / "skills")
         except SkillError:
             self.skills = {}  # 坏技能包不拖垮对话入口，CLI 校验报错
-        self.skill_runner = SkillRunner(self.composite)
+        self.skill_runner = SkillRunner(
+            self.composite, improvement=self.improvement)
 
     # ------------------------------------------------------ 自然语言
     def handle_text(self, text: str, *, source: str = "chat") -> ChatReply:
@@ -554,7 +562,8 @@ class AgentChatService:
                 "/knowledge [关键词] 知识库检索 · /memory [关键词] 记忆 · "
                 "/approvals 待审批写请求（只读查看，决定用 "
                 "tools/approvals.py）· /tasks 最近任务 · "
-                "/schedule 定时任务 · /exit 退出\n"
+                "/schedule 定时任务 · /evaluate 能力评估 · "
+                "/reviews 最近复盘 · /exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
                 "做一次项目巡检")
@@ -572,9 +581,27 @@ class AgentChatService:
             return self._tasks_text()
         if command == "schedule":
             return self._schedule_text()
+        if command == "evaluate":
+            return format_evaluation(collect_evaluation(self.data_dir))
+        if command == "reviews":
+            return self._reviews_text()
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _reviews_text(self) -> str:
+        records = self.improvement.store.recent(10)
+        if not records:
+            return "暂无复盘记录（复合任务/目标/技能完成后自动生成）。"
+        lines = [f"最近复盘 {len(records)} 条："]
+        for record in records:
+            lines.append(
+                f"- [{record.kind}/{record.category}] "
+                f"{record.status} {record.summary[:120]}")
+            if record.suggestions:
+                lines.append(
+                    f"  改进建议：{record.suggestions[0]}")
+        return "\n".join(lines)
 
     def _knowledge_text(self, query: str) -> str:
         if not query:

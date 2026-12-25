@@ -89,3 +89,9 @@
 - 执行隔离：独立子进程（`-I -B`）、临时沙箱工作目录、最小环境无凭据透传、超时硬上限 10s（默认 5s）超时杀进程、输出上限 8000 字符截断、受限 builtins（无 open/eval/exec/input）、audit hook 拦截 socket/subprocess/os.system/写文件，Unix 另加 CPU/内存/文件大小资源限制。进程级隔离非虚拟机级，残余风险靠 allowlist+默认禁用收窄。
 - `test.run`：仅 `tests/test_*.py` 白名单相对路径（越界/不存在拒绝），固定 argv 跑 unittest，超时有界（默认/上限 25s），返回 Ran/OK/FAILED 摘要与失败列表，走一次性 ticket + 审计。
 - 对话入口：「运行代码：<代码>」路由 code.run、「跑测试 tests/test_x.py」路由 test.run；`py tools\agent_chat.py --enable-code-sandbox` 显式开启会话级 code.run/tests.run（handler 仍需 env/config 开启）。仪表盘平台状态新增代码沙箱卡（默认未启用）。
+
+## 自我改进循环（2026-12-25，零成本、智能体主线）
+- `agent_improvement.ImprovementEngine/ImprovementStore`：复合任务/目标/技能每次运行结束自动生成复盘（成功因素/失败原因/改进建议，规则版 Mock 分析：预算/验收/审计/安全门拦截/超时等失败模式映射建议），落 `data/agent_state.sqlite3` 的 `task_reviews` 表，并以高重要性（成功 0.85/失败 0.9，标签 review）沉淀长期记忆。接线：CompositeAgentService、GoalRunner、SkillRunner 均可选注入 improvement，对话服务与 goals CLI 默认开启；结果对象带 `review_id`。
+- 策略调整：规划前按工具分类查历史复盘失败率，同类任务 ≥2 次且失败率 ≥50% 时 MockPlanner 增加审计员验证节点（verify，产出非空+审计记录齐全）并允许 execute 重试（失败率 ≥75% 且 ≥4 次时 2 次，否则 1 次）。调整只收紧（加验证/重试），绝不放宽审批或能力边界；复盘建议永不构成授权。
+- 技能成功率统计：评估聚合 agent_tasks 中 `skill:*` 运行，运行 ≥2 次且成功率 <60% 标记「待优化」。
+- 评估报告：`agent_improvement.collect_evaluation` 聚合任务成功率、审计通过率（任务+目标 verdict）、目标平均步数、技能表现、记忆利用率（被召回条数/总条数与总召回次数）、复盘数与最近复盘；缺失/损坏数据源降级不崩溃。CLI `py tools\evaluate.py [--json|--reviews]`（UTF-8 stdio）；对话命令 `/evaluate`、`/reviews`；仪表盘新增「自我改进评估 EVALUATION」区与任务成功率 KPI 卡。

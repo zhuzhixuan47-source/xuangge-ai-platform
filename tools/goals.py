@@ -141,7 +141,8 @@ def main(argv: list[str] | None = None) -> int:
                 output=reply.output, summary=reply.summary,
                 audit_id=reply.audit_id)
 
-        runner = GoalRunner(store, executor, memory=service.memory)
+        runner = GoalRunner(store, executor, memory=service.memory,
+                            improvement=service.improvement)
         result = runner.run(args.goal_id)
         if args.json:
             print(json.dumps(result.to_dict(), ensure_ascii=False))

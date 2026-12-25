@@ -481,28 +481,46 @@ class MockPlanner:
     def decompose(self, *, goal: str, tool_id: str,
                   arguments: dict[str, Any],
                   executor_agent: str = "engineering",
-                  recalled: list[MemoryRecord] | None = None
+                  recalled: list[MemoryRecord] | None = None,
+                  adjustment: Any = None
                   ) -> tuple[NodeSpec, ...]:
         memory_note = ""
         if recalled:
             memory_note = f"（召回 {len(recalled)} 条相关记忆）"
-        return (
+        extra_verify = bool(getattr(adjustment, "extra_verification",
+                                    False))
+        retries = int(getattr(adjustment, "max_retries", 0) or 0)
+        retries = max(0, min(retries, 5))
+        nodes = [
             NodeSpec(
                 node_id="execute", title=f"只读执行：{goal}{memory_note}",
                 agent_id=executor_agent, capability="project.read",
                 tool_id=tool_id, arguments=dict(arguments),
-                acceptance=("工具执行成功", "产出非空", "有审计记录")),
-            NodeSpec(
-                node_id="summarize", title="总经理汇总产出",
-                agent_id=ROLE_AGENTS[ROLE_GENERAL_MANAGER],
-                capability="task.summarize", depends_on=("execute",),
-                acceptance=("汇总非空",)),
-            NodeSpec(
-                node_id="audit", title="审计员独立复核",
+                acceptance=("工具执行成功", "产出非空", "有审计记录"),
+                max_retries=retries),
+        ]
+        summarize_deps = ("execute",)
+        if extra_verify:
+            # 历史复盘显示同类任务常失败：增加验证节点（只收紧）。
+            nodes.append(NodeSpec(
+                node_id="verify",
+                title="验证执行产出（历史失败率偏高，复盘调整）",
                 agent_id=ROLE_AGENTS[ROLE_AUDITOR],
-                capability="task.review", depends_on=("execute", "summarize"),
-                acceptance=("给出 PASS/FAIL",)),
-        )
+                capability="task.review", depends_on=("execute",),
+                acceptance=("产出非空", "审计记录齐全")))
+            summarize_deps = ("execute", "verify")
+        nodes.append(NodeSpec(
+            node_id="summarize", title="总经理汇总产出",
+            agent_id=ROLE_AGENTS[ROLE_GENERAL_MANAGER],
+            capability="task.summarize", depends_on=summarize_deps,
+            acceptance=("汇总非空",)))
+        nodes.append(NodeSpec(
+            node_id="audit", title="审计员独立复核",
+            agent_id=ROLE_AGENTS[ROLE_AUDITOR],
+            capability="task.review",
+            depends_on=("execute", "summarize"),
+            acceptance=("给出 PASS/FAIL",)))
+        return tuple(nodes)
 
 
 # ------------------------------------------------------------ 复合服务
@@ -517,6 +535,7 @@ class CompositeResult:
     recalled_memory_ids: tuple[str, ...]
     stored_memory_id: str | None
     summary: str
+    review_id: str | None = None
 
 
 class CompositeAgentService:
@@ -526,12 +545,14 @@ class CompositeAgentService:
                  readonly_loop: ReadOnlyAgentLoop,
                  memory: AgentMemoryStore,
                  coordinator: MultiAgentCoordinator,
-                 planner: MockPlanner | None = None):
+                 planner: MockPlanner | None = None,
+                 improvement: Any = None):
         self.runtime = runtime
         self.loop = readonly_loop
         self.memory = memory
         self.coordinator = coordinator
         self.planner = planner or MockPlanner()
+        self.improvement = improvement
 
     def run_composite(self, *, task_id: str, goal: str, tool_id: str,
                       arguments: dict[str, Any],
@@ -539,9 +560,12 @@ class CompositeAgentService:
                       executor_agent: str = "engineering",
                       tags: list[str] | None = None) -> CompositeResult:
         recalled = self.memory.recall(goal, tags=tags, limit=5)
+        adjustment = self.improvement.planner_adjustment(tool_id) \
+            if self.improvement is not None else None
         nodes = self.planner.decompose(
             goal=goal, tool_id=tool_id, arguments=arguments,
-            executor_agent=executor_agent, recalled=recalled)
+            executor_agent=executor_agent, recalled=recalled,
+            adjustment=adjustment)
         verdict_holder: dict[str, AuditVerdict] = {}
 
         def executor(node: NodeSpec,
@@ -567,6 +591,15 @@ class CompositeAgentService:
                         f"readonly loop {result.status}: {result.summary}",
                         retryable=False)
                 return result.output, result.audit_id
+            if node.node_id == "verify":
+                execute_outcome = outcomes["execute"]
+                if not execute_outcome.output.strip() or \
+                        not execute_outcome.audit_id:
+                    raise NodeExecutionError(
+                        "验证失败：执行产出为空或缺审计记录",
+                        retryable=False)
+                return ("验证通过：产出非空且审计记录齐全"
+                        f"（audit_id={execute_outcome.audit_id}）"), None
             if node.node_id == "summarize":
                 plan = self.runtime.dispatch(
                     node.agent_id, task_id=f"{task_id}:summarize",
@@ -602,6 +635,18 @@ class CompositeAgentService:
                 f"unknown node {node.node_id}", retryable=False)
 
         outcomes = DagScheduler(executor).run(nodes)
+
+        def _review(status: str, verdict_value: str | None,
+                    summary_text: str) -> str | None:
+            if self.improvement is None:
+                return None
+            record = self.improvement.review(
+                task_id=task_id, kind="composite", category=tool_id,
+                status=status, verdict=verdict_value,
+                summary=summary_text, goal=goal,
+                recalled_memories=len(recalled),
+                steps=len(outcomes))
+            return record.review_id
         states = {nid: o.state for nid, o in outcomes.items()}
         verdict = verdict_holder.get("verdict")
         execute = outcomes["execute"]
@@ -612,7 +657,11 @@ class CompositeAgentService:
                 node_states=states, output="", audit_id=None,
                 recalled_memory_ids=tuple(r.memory_id for r in recalled),
                 stored_memory_id=None,
-                summary=f"执行节点未成功：{execute.detail}")
+                summary=f"执行节点未成功：{execute.detail}",
+                review_id=_review(
+                    "failed",
+                    verdict.verdict if verdict else None,
+                    f"执行节点未成功：{execute.detail}"))
         if outcomes["audit"].state != NODE_SUCCEEDED:
             return CompositeResult(
                 task_id=task_id, status="audit_failed",
@@ -621,7 +670,9 @@ class CompositeAgentService:
                 audit_id=execute.audit_id,
                 recalled_memory_ids=tuple(r.memory_id for r in recalled),
                 stored_memory_id=None,
-                summary="审计未通过，经验不沉淀。")
+                summary="审计未通过，经验不沉淀。",
+                review_id=_review("audit_failed", "FAIL",
+                                  "审计未通过，经验不沉淀。"))
         stored = self.memory.remember(
             f"任务「{goal}」经 {tool_id} 只读执行成功并通过审计；"
             f"产出摘要：{execute.output[:200]}",
@@ -633,4 +684,7 @@ class CompositeAgentService:
             audit_id=execute.audit_id,
             recalled_memory_ids=tuple(r.memory_id for r in recalled),
             stored_memory_id=stored.memory_id,
-            summary="复合任务完成：分解→执行→汇总→审计 PASS→记忆沉淀。")
+            summary="复合任务完成：分解→执行→汇总→审计 PASS→记忆沉淀。",
+            review_id=_review(
+                "completed", "PASS",
+                "复合任务完成：分解→执行→汇总→审计 PASS→记忆沉淀。"))

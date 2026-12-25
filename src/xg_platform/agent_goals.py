@@ -105,6 +105,7 @@ class GoalRunResult:
     decisions: tuple[str, ...]
     summary: str
     stored_memory_id: str | None = None
+    review_id: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -114,6 +115,7 @@ class GoalRunResult:
             "decisions": list(self.decisions),
             "summary": self.summary,
             "stored_memory_id": self.stored_memory_id,
+            "review_id": self.review_id,
         }
 
 
@@ -370,7 +372,8 @@ class GoalRunner:
                  planner: MockGoalPlanner | None = None,
                  reviewer: Reviewer | None = None,
                  memory: Any = None,
-                 max_adjust_retries: int = 1):
+                 max_adjust_retries: int = 1,
+                 improvement: Any = None):
         if not 0 <= max_adjust_retries <= 3:
             raise GoalError("max_adjust_retries must be within [0, 3]")
         self.store = store
@@ -379,6 +382,7 @@ class GoalRunner:
         self.reviewer = reviewer or default_reviewer
         self.memory = memory
         self.max_adjust_retries = max_adjust_retries
+        self.improvement = improvement
 
     def run(self, goal_id: str) -> GoalRunResult:
         goal = self.store.get(goal_id)
@@ -415,6 +419,13 @@ class GoalRunner:
                 goal_id, status=status, steps_used=steps_used,
                 cost_used_usd=str(cost_used), verdict=verdict,
                 summary=summary)
+            review_id = None
+            if self.improvement is not None:
+                record = self.improvement.review(
+                    task_id=goal_id, kind="goal", category="goal",
+                    status=status, verdict=verdict, summary=summary,
+                    goal=goal.title, steps=steps_used)
+                review_id = record.review_id
             self.store.audit(
                 goal_id, "goal_run_finished",
                 f"status={status} verdict={verdict} "
@@ -423,7 +434,7 @@ class GoalRunner:
                 goal_id=goal_id, status=status, verdict=verdict,
                 steps_used=steps_used, cost_used_usd=str(cost_used),
                 decisions=tuple(decisions), summary=summary,
-                stored_memory_id=stored_id)
+                stored_memory_id=stored_id, review_id=review_id)
 
         for index, task in enumerate(tasks):
             attempt = 0
