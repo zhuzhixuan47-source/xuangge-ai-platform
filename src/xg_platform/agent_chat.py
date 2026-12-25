@@ -50,6 +50,7 @@ from .readonly_agent_loop import (
 )
 from .registry import load_registry
 from .skills import SkillError, SkillRunner, load_skills, match_skill
+from .task_queue import QueuedTask, TaskQueue
 
 ROOT = Path(__file__).resolve().parents[2]
 MAX_INPUT_CHARS = 4000
@@ -465,6 +466,7 @@ class AgentChatService:
         self.tasks = AgentTaskStore(self.data_dir / "agent_state.sqlite3")
         self.scheduler = AgentScheduler(
             self.data_dir / "agent_state.sqlite3")
+        self.queue = TaskQueue(self.data_dir / "agent_state.sqlite3")
         try:
             self.skills = load_skills(self.root / "skills")
         except SkillError:
@@ -907,6 +909,26 @@ class AgentChatService:
     def tick_scheduler(self, *, now: datetime | None = None) -> list:
         return self.scheduler.tick(self.run_scheduled_job, now=now)
 
+    # ------------------------------------------------------ 任务队列
+    def run_queued_task(self, task: QueuedTask) -> dict:
+        """队列 runner：走对话执行层既有安全门（写意图拦截、
+        ticket/审计/审批门不变），队列本身不构成授权。"""
+        reply = self.handle_text(task.payload, source="queue")
+        return {"status": reply.status, "summary": reply.summary,
+                "output": reply.output, "audit_id": reply.audit_id,
+                "verdict": reply.verdict}
+
+    def tick_queue(self, *, worker_id: str = "chat-worker",
+                   now: datetime | None = None):
+        """单步消费一个队列任务（不常驻），空队列返回 None。"""
+        return self.queue.tick(self.run_queued_task,
+                               worker_id=worker_id, now=now)
+
+    def tick_all(self, *, now: datetime | None = None) -> dict:
+        """调度整合单步：到期定时任务 + 一个队列任务。"""
+        return {"scheduled": self.tick_scheduler(now=now),
+                "queue": self.tick_queue(now=now)}
+
     # ------------------------------------------------------ 命令
     def handle_command(self, text: str) -> str | None:
         """处理 /命令；非命令返回 None。"""
@@ -923,7 +945,7 @@ class AgentChatService:
                 "/knowledge [关键词] 知识库检索 · /memory [关键词] 记忆 · "
                 "/approvals 待审批写请求（只读查看，决定用 "
                 "tools/approvals.py）· /tasks 最近任务 · "
-                "/schedule 定时任务 · /evaluate 能力评估 · "
+                "/schedule 定时任务 · /queue 任务队列 · /evaluate 能力评估 · "
                 "/reviews 最近复盘 · /health 健康检查 · "
                 "/alerts [ack <id>] 告警中心 · /backup [create] 数据备份 · "
                 "/context 对话上下文 · /new 新会话（清空上下文）· "
@@ -947,6 +969,8 @@ class AgentChatService:
             return self._tasks_text()
         if command == "schedule":
             return self._schedule_text()
+        if command == "queue":
+            return self._queue_text(argument)
         if command == "evaluate":
             return format_evaluation(collect_evaluation(self.data_dir))
         if command == "reviews":
@@ -1166,6 +1190,67 @@ class AgentChatService:
             f"→ {t['status']}"
             + (f" / 审计 {t['verdict']}" if t["verdict"] else "")
             for t in tasks)
+
+    def _queue_text(self, argument: str) -> str:
+        """ /queue [submit <任务>|tick|cancel <id>|status <id>] """
+        parts = argument.strip().split(maxsplit=1)
+        action = parts[0].casefold() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            if action == "submit":
+                if not rest:
+                    return "用法：/queue submit <任务>（入队待执行）"
+                task = self.queue.submit(rest, source="chat")
+                return (f"已入队 {task.queue_id}「{task.title}」"
+                        f"（优先级 {task.priority}，queued）。"
+                        "用 /queue tick 单步执行，或挂调度 tick。")
+            if action == "tick":
+                outcome = self.tick_queue()
+                if outcome is None:
+                    return "队列为空，本格无任务可执行。"
+                line = (f"队列任务 {outcome.queue_id}"
+                        f"「{outcome.title}」→ {outcome.status}"
+                        + (f" / 审计 {outcome.verdict}"
+                           if outcome.verdict else "")
+                        + f"：{outcome.summary[:300]}")
+                if outcome.alert_created:
+                    line += "\n⚠ 已生成失败告警（/alerts 查看）。"
+                return line
+            if action == "cancel":
+                task = self.queue.cancel(rest)
+                return f"已取消 {task.queue_id}「{task.title}」（未执行）。"
+            if action == "status":
+                task = self.queue.get(rest)
+                if task is None:
+                    return f"未找到队列任务 {rest}。"
+                return (f"{task.queue_id}「{task.title}」"
+                        f"状态 {task.status} · 优先级 {task.priority}"
+                        f" · 来源 {task.source} · 入队 {task.created_at}"
+                        + (f" · 结果 {task.result_status}"
+                           if task.result_status else "")
+                        + (f"\n{task.summary[:500]}"
+                           if task.summary else ""))
+            if action:
+                return ("用法：/queue 查看队列 · /queue submit <任务> · "
+                        "/queue tick 执行一个 · /queue cancel <id> · "
+                        "/queue status <id>")
+        except ValueError as exc:
+            return f"拒绝：{exc}"
+        counts = self.queue.counts()
+        tasks = self.queue.list_tasks(limit=10)
+        if not tasks:
+            return ("任务队列为空。用 /queue submit <任务> 入队，"
+                    "/queue tick 单步执行（不常驻）。")
+        lines = [f"任务队列：queued {counts['queued']} · "
+                 f"running {counts['running']} · done {counts['done']} · "
+                 f"failed {counts['failed']} · "
+                 f"cancelled {counts['cancelled']}"]
+        lines += [
+            f"- {t.queue_id} [{t.status}] 优先级 {t.priority} "
+            f"「{t.title}」"
+            + (f" → {t.result_status}" if t.result_status else "")
+            for t in tasks]
+        return "\n".join(lines)
 
     def _schedule_text(self) -> str:
         jobs = self.scheduler.list_jobs()

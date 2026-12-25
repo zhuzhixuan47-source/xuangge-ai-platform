@@ -311,6 +311,18 @@ def collect_benchmark_section(data_dir: Path) -> dict:
                 "error": type(exc).__name__}
 
 
+def collect_queue_section(data_dir: Path) -> dict:
+    """Task queue summary; missing/corrupt degrades gracefully."""
+    try:
+        from xg_platform.task_queue import collect_queue
+        return collect_queue(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "error": type(exc).__name__,
+                "counts": {"queued": 0, "running": 0, "done": 0,
+                           "failed": 0, "cancelled": 0, "total": 0},
+                "tasks": []}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -330,6 +342,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "benchmark": collect_benchmark_section(data_dir),
         "skills": collect_skills(),
         "plugins": collect_plugins_section(data_dir),
+        "queue": collect_queue_section(data_dir),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
         "status": collect_status(audit_db),
@@ -940,6 +953,39 @@ def _benchmark_section(benchmark_data: dict) -> str:
               "<th>错误</th></tr>" + rows + "</table></div></section>")
 
 
+def _queue_section(queue_data: dict) -> str:
+    head = '<section class="card"><h2>任务队列 QUEUE</h2>'
+    queue_data = queue_data or {}
+    if queue_data.get("error"):
+        return (head + '<p class="note">任务队列读取失败'
+                f'（{_esc(queue_data["error"])}）。</p></section>')
+    counts = queue_data.get("counts") or {}
+    intro = ('<p class="empty">入队排队、单步 tick 消费（不常驻）· '
+             f"queued {counts.get('queued', 0)} · "
+             f"running {counts.get('running', 0)} · "
+             f"done {counts.get('done', 0)} · "
+             f"failed {counts.get('failed', 0)} · "
+             f"cancelled {counts.get('cancelled', 0)} · "
+             '<code>py tools\\queue.py submit &lt;任务&gt;</code> 入队 · '
+             '<code>tick</code> 执行一个 · 失败进告警中心。</p>')
+    tasks = queue_data.get("tasks") or []
+    if not tasks:
+        return (head + intro + '<p class="empty">队列尚无任务'
+                '（/queue submit 入队）。</p></section>')
+    rows = "".join(
+        f"<tr><td><code>{_esc(t.get('queue_id'))}</code></td>"
+        f"<td>{_esc(t.get('status'))}</td>"
+        f"<td>{_esc(t.get('priority'))}</td>"
+        f"<td>{_esc(str(t.get('title') or '')[:80])}</td>"
+        f"<td>{_esc(t.get('result_status') or '-')}</td>"
+        f"<td>{_esc(str(t.get('created_at') or '')[:19])}</td></tr>"
+        for t in tasks)
+    return (head + intro + '<div class="tablewrap"><table>'
+            "<tr><th>队列 ID</th><th>状态</th><th>优先级</th>"
+            "<th>任务</th><th>结果</th><th>入队时间</th></tr>"
+            + rows + "</table></div></section>")
+
+
 def _health_section(health: dict) -> str:
     head = '<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>'
     health = health or {}
@@ -1093,6 +1139,12 @@ def _kpi_section(dashboard: dict) -> str:
                   f"{plugins_data.get('enabled_count', 0)}/"
                   f"{len(plugins_data.get('plugins') or [])}",
                   "已启用/总数 · 默认禁用", ""))
+    queue_data = dashboard.get("queue") or {}
+    queue_counts = queue_data.get("counts") or {}
+    cards.append(("任务队列 QUEUE",
+                  str(queue_counts.get("queued", 0)),
+                  f"排队中 · done {queue_counts.get('done', 0)}"
+                  f" · failed {queue_counts.get('failed', 0)}", ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -1129,6 +1181,7 @@ def render_html(dashboard: dict) -> str:
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
         + _health_section(dashboard.get("health") or {})
+        + _queue_section(dashboard.get("queue") or {})
         + _agents_section(dashboard["agents"])
         + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})

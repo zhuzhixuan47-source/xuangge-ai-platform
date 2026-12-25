@@ -136,9 +136,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         elif args.command == "tick":
             now = datetime.fromisoformat(args.now) if args.now else None
-            outcomes = _service(args).tick_scheduler(now=now)
+            service = _service(args)
+            outcomes = service.tick_scheduler(now=now)
             if not outcomes:
-                print("本格无到期任务。")
+                print("本格无到期定时任务。")
             failed = 0
             for outcome in outcomes:
                 print(f"{outcome.job_id}「{outcome.name}」"
@@ -148,6 +149,18 @@ def main(argv: list[str] | None = None) -> int:
                       + f" · 下次 {outcome.next_run_at}")
                 print(f"  {outcome.summary}")
                 if outcome.alert_created:
+                    failed += 1
+                    print("  ⚠ 已生成失败告警（alerts 查看）。")
+            # 调度整合：同一格再单步消费一个队列任务（不常驻）。
+            queued = service.tick_queue(worker_id="scheduler-worker",
+                                        now=now)
+            if queued is None:
+                print("任务队列为空。")
+            else:
+                print(f"队列 {queued.queue_id}「{queued.title}」"
+                      f" → {queued.status}")
+                print(f"  {queued.summary[:300]}")
+                if queued.alert_created:
                     failed += 1
                     print("  ⚠ 已生成失败告警（alerts 查看）。")
             return 1 if failed else 0
