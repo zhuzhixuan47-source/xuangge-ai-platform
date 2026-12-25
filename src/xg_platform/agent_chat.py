@@ -71,12 +71,16 @@ _ENGINEERING_WORDS = ("代码", "文件", "目录", "项目", "测试", "git",
                       "系统", "搜索", "查找", "读取", "查看", "巡检",
                       "状态", "结构", "readme", "grep", "配置")
 _GREETINGS = {"你好", "您好", "hi", "hello", "在吗", "兄弟"}
+# 路径正则须线性：目录层数/每段长度/点分段数全部有界，防长串
+# "a/a/a/…" 或 "aaaa…" 无扩展名时二次方回溯（ReDoS）。
 _PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+"
-    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))(?![A-Za-z0-9_.-])")
+    r"(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_-]{1,64}/){0,8}"
+    r"[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,32}){0,4}"
+    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))"
+    r"(?![A-Za-z0-9_.-])")
 _DIR_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])((?:src|tests|docs|config|tools|data)"
-    r"(?:/[A-Za-z0-9_-]+)*/?)(?![A-Za-z0-9_.-])")
+    r"(?:/[A-Za-z0-9_-]{1,64}){0,8}/?)(?![A-Za-z0-9_.-])")
 _QUOTED_RE = re.compile(r"[「\"'“]([^」\"'”]{1,120})[」\"'”]")
 _URL_RE = re.compile(r"https://[^\s，。；;）)]+")
 _KNOWLEDGE_WORDS = ("知识库", "查资料", "查一下资料", "根据资料",
@@ -124,7 +128,9 @@ def _extract_query(text: str) -> str | None:
 
 def route_task(text: str) -> RoutedTask:
     """确定性规则理解层：领域路由 + 只读工具选择。"""
-    goal = (text or "").strip()
+    if not isinstance(text, str):
+        raise ValueError("task text must be a string")
+    goal = text.strip()
     if not goal:
         raise ValueError("task text must not be empty")
     if len(goal) > MAX_INPUT_CHARS:
@@ -490,7 +496,9 @@ class AgentChatService:
         非 chat 来源（目标步进等）绕过理解层直达执行，保持确定性；
         安全门在 _handle_single 内不变，建议永不自动执行。
         """
-        stripped = (text or "").strip()
+        if not isinstance(text, str):
+            raise ValueError("task text must be a string")
+        stripped = text.strip()
         if source != "chat":
             return self._handle_single(text, source=source)
         if not stripped:
@@ -499,6 +507,9 @@ class AgentChatService:
             raise ValueError("task text exceeds size limit")
         ctx = self.context
         # 1) 待澄清：本轮输入先当作回答（取消则清掉待澄清）。
+        if ctx.pending_clarification \
+                and not isinstance(ctx.pending_clarification, dict):
+            ctx.pending_clarification = None  # 坏状态降级，不崩溃
         if ctx.pending_clarification:
             pending = ctx.pending_clarification
             negation = detect_negation(stripped)
@@ -508,7 +519,11 @@ class AgentChatService:
                     stripped, self._cancelled_reply(
                         "已取消刚才的待澄清问题，没有执行任何任务。"))
             built = build_from_clarification_answer(pending, stripped)
-            remaining = pending.get("remaining_segments") or []
+            remaining = pending.get("remaining_segments")
+            if not isinstance(remaining, list) or not all(
+                    isinstance(item, str) for item in remaining):
+                remaining = []
+            remaining = remaining[:5]
             ctx.pending_clarification = None
             if built:
                 reply = self._handle_conversation_text(built, source)
@@ -530,8 +545,19 @@ class AgentChatService:
         return self._finish_turn(
             stripped, self._handle_conversation_text(stripped, source))
 
+    # 理解层递归（否定后段/重复上一个/复合子指令）深度上限：
+    # last_goal 被篡改成「再来一次」等自引用时防无限递归。
+    _MAX_CONVERSATION_DEPTH = 8
+
     def _handle_conversation_text(self, text: str,
-                                  source: str) -> ChatReply:
+                                  source: str,
+                                  _depth: int = 0) -> ChatReply:
+        if not isinstance(text, str):
+            raise ValueError("task text must be a string")
+        if _depth > self._MAX_CONVERSATION_DEPTH:
+            return self._cancelled_reply(
+                "指令嵌套过深（可能是重复指令自引用），已停止，"
+                "没有继续执行。直接把要做的任务发我。")
         ctx = self.context
         # 2) 否定/取消：被否定的动作绝不执行。
         negation = detect_negation(text)
@@ -545,13 +571,15 @@ class AgentChatService:
                     f"收到，不会执行「{negation.negated_part}」。"
                     "需要我做别的直接说。")
             reply = self._handle_conversation_text(
-                negation.rest, source)
+                negation.rest, source, _depth + 1)
             return replace(
                 reply, summary=f"（已跳过被否定的"
                 f"「{negation.negated_part}」）" + reply.summary)
         # 3) 上一个任务回溯 / 重复执行。
+        last_goal = ctx.last_goal if isinstance(ctx.last_goal, str) \
+            and ctx.last_goal.strip() else None
         if is_task_recall(text):
-            if not ctx.last_goal:
+            if not last_goal:
                 return self._clarification_reply(Clarification(
                     "vague", "我这边还没有上一个任务的记录。"
                     "想让我先做什么？比如「查看项目结构」"
@@ -563,19 +591,22 @@ class AgentChatService:
                 f"状态 {ctx.last_status or '未知'}。"
                 f"{ctx.last_summary or ''}", "", None)
         if is_repeat_request(text):
-            if not ctx.last_goal:
+            if not last_goal or is_repeat_request(last_goal):
+                # 无上一个任务，或上一个任务本身就是重复指令
+                # （状态篡改/自引用）：不递归，澄清而非无限循环。
                 return self._clarification_reply(Clarification(
                     "vague", "还没有可重复的上一个任务。"
                     "先给我一个任务吧，比如「查看项目结构」。", text))
             reply = self._handle_conversation_text(
-                ctx.last_goal, source)
+                last_goal, source, _depth + 1)
             return replace(
                 reply, summary=f"（重复上一个任务"
-                f"「{ctx.last_goal}」）" + reply.summary)
+                f"「{last_goal}」）" + reply.summary)
         # 4) 复合指令：拆分后逐个执行，澄清/失败即停。
         segments = split_compound(text)
         if len(segments) > 1:
-            return self._run_compound(segments, source, text)
+            return self._run_compound(segments, source, text,
+                                      _depth=_depth)
         # 5) 指代消解（缺上下文则澄清）。
         resolved, notes, clarification = resolve_references(text, ctx)
         if clarification:
@@ -592,11 +623,13 @@ class AgentChatService:
         return self._post_process(reply, resolved)
 
     def _run_compound(self, segments: list, source: str,
-                      original: str = "") -> ChatReply:
+                      original: str = "",
+                      _depth: int = 0) -> ChatReply:
         replies = []
         truncated = len(segments) > 5
         for index, segment in enumerate(segments[:5]):
-            reply = self._handle_conversation_text(segment, source)
+            reply = self._handle_conversation_text(
+                segment, source, _depth + 1)
             replies.append((segment, reply))
             if reply.clarification:
                 # 剩余步骤挂到待澄清上，回答后自动续跑。

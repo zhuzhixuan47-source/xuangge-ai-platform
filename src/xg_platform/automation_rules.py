@@ -40,7 +40,7 @@ import re
 import sqlite3
 import uuid
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -56,16 +56,25 @@ MAX_TICK_EXECUTIONS = 20
 COOLDOWN_MIN, COOLDOWN_MAX = 60, 7 * 24 * 3600
 DAILY_LIMIT_MIN, DAILY_LIMIT_MAX = 1, 100
 _SEVERITIES = ("info", "warning", "critical")
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_:\-]{0,63}$")
-_DAILY_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+# 一律 fullmatch：$ 锚点会放行尾随换行（如 "03:00\n"）。
+_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_:\-]{0,63}")
+_DAILY_RE = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
 _REPORT_PATH_RE = re.compile(
-    r"^data/reports/[A-Za-z0-9][A-Za-z0-9_\-]{0,63}\.md$")
+    r"data/reports/[A-Za-z0-9][A-Za-z0-9_\-]{0,63}\.md")
 # 入队文本意图筛查（纵深防御；队列执行层写意图拦截仍是主门）。
+# 除写/交易/命令外，报告生成/代码运行/网页抓取在对话路由里是
+# 特殊执行面（写审批/沙箱/联网 transport），规则入队一律拒绝
+# 路由到它们——那些动作只能走规则白名单动作或人工显式指令。
 _BLOCKED_PAYLOAD_WORDS = (
     "删除文件", "修改文件", "写文件", "写入文件", "覆盖文件",
     "新建文件", "创建文件", "编辑文件", "下单", "做多", "做空",
     "转账", "提现", "批准审批", "恢复备份", "执行命令",
     "shell", "rm -rf", "format c:", "powershell", "cmd /c",
+    "生成报告", "出报告", "写报告", "汇总报告", "报告生成",
+    "platform report",
+    "运行代码", "执行代码", "跑代码", "run code",
+    "跑测试", "运行测试", "run test",
+    "抓取", "抓一下", "获取网页", "打开网页", "网页抓取", "fetch",
 )
 
 
@@ -123,7 +132,7 @@ def validate_condition(event_type: str, condition: Any) -> dict:
         for key in ("source", "category"):
             if key in condition and not (
                     isinstance(condition[key], str)
-                    and _SLUG_RE.match(condition[key])):
+                    and _SLUG_RE.fullmatch(condition[key])):
                 raise RuleError(f"{key} 须为小写 slug")
     elif event_type == "task_failed":
         _check_keys(condition, {"source"}, "task_failed 条件")
@@ -142,10 +151,11 @@ def validate_condition(event_type: str, condition: Any) -> dict:
             raise RuleError("schedule 条件须恰含 interval_seconds "
                             "或 daily_at 之一")
         if has_interval:
-            _check_int(condition["interval_seconds"],
-                       "interval_seconds", 300, 7 * 24 * 3600)
+            condition["interval_seconds"] = _check_int(
+                condition["interval_seconds"],
+                "interval_seconds", 300, 7 * 24 * 3600)
         elif not (isinstance(condition["daily_at"], str)
-                  and _DAILY_RE.match(condition["daily_at"])):
+                  and _DAILY_RE.fullmatch(condition["daily_at"])):
             raise RuleError("daily_at 须为 HH:MM（24 小时）")
     elif event_type == "queue_idle":
         _check_keys(condition, set(), "queue_idle 条件")
@@ -178,25 +188,28 @@ def validate_action(action_type: str, params: Any) -> dict:
                     f"payload 含受限意图「{word}」，规则入队拒绝"
                     "（写/交易/命令类任务不走自动化）")
         params["payload"] = payload
-        if "title" in params and not (
-                isinstance(params["title"], str)
-                and 1 <= len(params["title"].strip()) <= 120):
-            raise RuleError("title 须为 1..120 字符")
+        if "title" in params:
+            if not (isinstance(params["title"], str)
+                    and 1 <= len(params["title"].strip()) <= 120):
+                raise RuleError("title 须为 1..120 字符")
+            params["title"] = params["title"].strip()
         if "priority" in params:
-            _check_int(params["priority"], "priority", -100, 100)
+            params["priority"] = _check_int(
+                params["priority"], "priority", -100, 100)
     elif action_type == "generate_report":
         _check_keys(params, {"output_path", "title"},
                     "generate_report 参数")
         output = params.get(
             "output_path", "data/reports/platform_report.md")
         if not isinstance(output, str) \
-                or not _REPORT_PATH_RE.match(output):
+                or not _REPORT_PATH_RE.fullmatch(output):
             raise RuleError("output_path 限 data/reports/<名称>.md")
         params["output_path"] = output
-        if "title" in params and not (
-                isinstance(params["title"], str)
-                and 1 <= len(params["title"].strip()) <= 120):
-            raise RuleError("title 须为 1..120 字符")
+        if "title" in params:
+            if not (isinstance(params["title"], str)
+                    and 1 <= len(params["title"].strip()) <= 120):
+                raise RuleError("title 须为 1..120 字符")
+            params["title"] = params["title"].strip()
     elif action_type == "create_backup":
         _check_keys(params, {"keep"}, "create_backup 参数")
         params["keep"] = _check_int(params.get("keep", 7), "keep",
@@ -346,7 +359,7 @@ class RuleEngine:
             try:
                 value = json.loads(raw or "{}")
                 return value if isinstance(value, dict) else {}
-            except ValueError:
+            except (TypeError, ValueError, RecursionError):
                 return {"__corrupt__": True}
         return AutomationRule(
             rule_id=row["rule_id"], name=row["name"],
@@ -407,8 +420,8 @@ class RuleEngine:
         return rule
 
     def executions(self, limit: int = 20) -> list[dict]:
-        if not 1 <= limit <= 200:
-            raise RuleError("limit 须在 1..200")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise RuleError("limit 须为 1..200 的整数")
         with closing(self._connect()) as db:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM rule_executions ORDER BY at DESC, "
@@ -457,7 +470,8 @@ class RuleEngine:
                         "SELECT queue_id, title, source, finished_at "
                         "FROM task_queue WHERE status='failed' "
                         "ORDER BY finished_at DESC LIMIT 20"):
-                    if str(row["source"]).startswith("rule:"):
+                    if str(row["source"]).startswith("rule:") \
+                            or str(row["source"]) == "rules":
                         continue  # 规则自产任务失败不触发，防循环
                     candidates.append((
                         str(row["finished_at"] or ""),
@@ -465,9 +479,15 @@ class RuleEngine:
                         f"队列任务失败 {row['queue_id']}"
                         f"「{row['title']}」"))
             if cond.get("source") in (None, "chat"):
+                # 只认真实对话失败：队列执行落 agent_tasks 时
+                # source='queue'（含规则自产 rule:* 入队），调度
+                # source='schedule:*'、目标 source='goal:*' 均不
+                # 算 chat 失败，防规则自产任务失败自循环、也防
+                # 同一队列失败被 queue/chat 两键重复触发。
                 for row in self._ro_query(
                         "SELECT task_id, goal, created_at "
                         "FROM agent_tasks WHERE status='failed' "
+                        "AND source='chat' "
                         "ORDER BY created_at DESC LIMIT 20"):
                     candidates.append((
                         str(row["created_at"] or ""),
@@ -582,8 +602,9 @@ class RuleEngine:
                 event_key: str, status: str, detail: str) -> None:
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            if status.startswith("skipped"):
-                # 同事件同限流原因只记一次，防 tick 刷屏。
+            if status.startswith("skipped") or status in (
+                    "rejected_invalid", "detect_failed"):
+                # 同事件同跳过/拒绝/检测失败原因只记一次，防刷屏。
                 exists = db.execute(
                     "SELECT 1 FROM rule_executions WHERE rule_id=? "
                     "AND event_key=? AND status=? LIMIT 1",
@@ -624,14 +645,17 @@ class RuleEngine:
                     "event_type": rule.event_type,
                     "action_type": rule.action_type}
             # 执行前再校验：库中规则被篡改成越权动作也拒绝。
+            # 必须用校验的规范化返回值执行（默认值填充、payload/
+            # message/title strip 等），不能校验完又用库中原值。
             try:
-                validate_condition(rule.event_type, rule.condition)
-                validate_action(rule.action_type, rule.params)
+                condition = validate_condition(
+                    rule.event_type, rule.condition)
+                params = validate_action(rule.action_type, rule.params)
                 _check_int(rule.cooldown_seconds, "cooldown_seconds",
                            COOLDOWN_MIN, COOLDOWN_MAX)
                 _check_int(rule.daily_limit, "daily_limit",
                            DAILY_LIMIT_MIN, DAILY_LIMIT_MAX)
-            except RuleError as exc:
+            except (RuleError, TypeError, ValueError) as exc:
                 key = f"invalid:{moment.date().isoformat()}"
                 self._record(rule, moment, key, "rejected_invalid",
                              str(exc))
@@ -639,7 +663,21 @@ class RuleEngine:
                     "status": "rejected_invalid",
                     "event_key": key, "detail": str(exc)})
                 continue
-            detected = self._detect(rule, moment)
+            rule = replace(rule, condition=condition, params=params)
+            try:
+                detected = self._detect(rule, moment)
+            except Exception as exc:
+                # 单规则检测异常（如事件表结构损坏、健康收集
+                # 失败）只记该规则 detect_failed，不拖垮整个
+                # tick 其余规则；不更新水位，下格可重试。
+                key = f"detect_error:{moment.date().isoformat()}"
+                detail = f"{type(exc).__name__}: {exc}"[:500]
+                self._record(rule, moment, key, "detect_failed",
+                             detail)
+                results.append(base | {
+                    "status": "detect_failed",
+                    "event_key": key, "detail": detail})
+                continue
             if detected is None:
                 continue
             event_key, detail = detected

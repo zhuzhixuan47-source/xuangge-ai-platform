@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,12 +21,21 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SKILLS_DIR = ROOT / "skills"
 MAX_SKILL_BYTES = 64 * 1024
 MAX_STEPS = 8
+MAX_SKILL_FILES = 64
+# 参数/模板放大上限：占位符可把短模板放大成巨型工具参数，
+# 定义期限模板与占位符数、渲染期再限参数与输出总长。
+MAX_PARAM_CHARS = 1000
+MAX_ARGUMENT_STRING_CHARS = 2000   # 单步 arguments 字符串总长
+MAX_PLACEHOLDERS_PER_VALUE = 16
+MAX_PLACEHOLDERS_TOTAL = 64
+MAX_RENDERED_VALUE_CHARS = 4000
+MAX_RENDERED_TOTAL_CHARS = 8000
 
 # 技能可声明的能力白名单：只读与规划类，写/交易/电脑操作一律拒绝。
 ALLOWED_CAPABILITIES = frozenset({
     "project.read", "memory.read", "task.summarize", "task.review",
 })
-_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _PLACEHOLDER_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 
 
@@ -91,7 +101,7 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
     if not isinstance(data, dict):
         raise SkillError("skill definition must be a JSON object")
     name = _require_str(data, "name", max_len=64)
-    if not _NAME_RE.match(name):
+    if not _NAME_RE.fullmatch(name):
         raise SkillError(f"invalid skill name {name!r}")
     title = _require_str(data, "title", max_len=80)
     description = _require_str(data, "description")
@@ -105,16 +115,17 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
     acceptance = _require_str_list(data, "acceptance")
     raw_params = data.get("parameters", {})
     if not isinstance(raw_params, dict) or len(raw_params) > 8 or any(
-            not _NAME_RE.match(str(k))
+            not isinstance(k, str) or not _NAME_RE.fullmatch(k)
             or not isinstance(v, str) or len(v) > 300
             for k, v in raw_params.items()):
         raise SkillError(f"skill {name} parameters invalid")
-    parameters = {str(k): v for k, v in raw_params.items()}
+    parameters = dict(raw_params)
     raw_steps = data.get("steps")
     if not isinstance(raw_steps, list) or not raw_steps \
             or len(raw_steps) > MAX_STEPS:
         raise SkillError(f"skill {name} steps must be 1..{MAX_STEPS}")
     steps = []
+    placeholders_total = 0
     for raw in raw_steps:
         if not isinstance(raw, dict):
             raise SkillError(f"skill {name} step must be an object")
@@ -126,13 +137,27 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
                 "allowlist")
         arguments = raw.get("arguments", {})
         if not isinstance(arguments, dict) or len(arguments) > 8 or any(
-                not isinstance(k, str)
+                not isinstance(k, str) or not 1 <= len(k) <= 64
                 or not isinstance(v, (str, int, float, bool))
+                or (type(v) is float and not math.isfinite(v))
                 for k, v in arguments.items()):
             raise SkillError(f"skill {name} step arguments invalid")
+        if sum(len(v) for v in arguments.values()
+               if isinstance(v, str)) > MAX_ARGUMENT_STRING_CHARS:
+            raise SkillError(
+                f"skill {name} step arguments text exceeds limit")
         for value in arguments.values():
             if isinstance(value, str):
-                for placeholder in _PLACEHOLDER_RE.findall(value):
+                placeholders = _PLACEHOLDER_RE.findall(value)
+                if len(placeholders) > MAX_PLACEHOLDERS_PER_VALUE:
+                    raise SkillError(
+                        f"skill {name} too many placeholders in "
+                        "one argument")
+                placeholders_total += len(placeholders)
+                if placeholders_total > MAX_PLACEHOLDERS_TOTAL:
+                    raise SkillError(
+                        f"skill {name} too many placeholders total")
+                for placeholder in placeholders:
                     if placeholder not in parameters:
                         raise SkillError(
                             f"skill {name} uses undeclared parameter "
@@ -151,12 +176,19 @@ def load_skills(skills_dir: Path | None = None) -> dict[str, Skill]:
     skills: dict[str, Skill] = {}
     if not directory.is_dir():
         return skills
-    for path in sorted(directory.glob("*.json")):
+    paths = sorted(directory.glob("*.json"))
+    if len(paths) > MAX_SKILL_FILES:
+        raise SkillError(
+            f"too many skill files (>{MAX_SKILL_FILES})")
+    for path in paths:
+        if path.is_symlink():
+            raise SkillError(f"skill file refused (symlink): {path.name}")
         if path.stat().st_size > MAX_SKILL_BYTES:
             raise SkillError(f"skill file too large: {path.name}")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                RecursionError) as exc:
             raise SkillError(
                 f"skill file unreadable: {path.name}") from exc
         skill = parse_skill(data, source=path.name)
@@ -181,19 +213,51 @@ def match_skill(text: str,
 
 
 def render_arguments(skill: Skill, params: dict[str, str]) -> list[dict]:
-    """合并默认参数并渲染每步参数模板；未知参数拒绝。"""
+    """合并默认参数并渲染每步参数模板；未知参数拒绝。
+
+    参数须为文本且有长度上限（默认值同样复验，防绕过 parse_skill
+    直接构造 Skill）；渲染输出限单值与总长，防占位符放大 DoS。
+    """
+    if not isinstance(params, dict) or any(
+            not isinstance(k, str) for k in params):
+        raise SkillError(f"parameters for {skill.name} must be an object")
     unknown = set(params) - set(skill.parameters)
     if unknown:
         raise SkillError(
             f"unknown parameters for {skill.name}: {sorted(unknown)}")
     merged = {**skill.parameters, **params}
+    for key, value in merged.items():
+        if not isinstance(value, str) or len(value) > MAX_PARAM_CHARS:
+            raise SkillError(
+                f"parameter {key!r} for {skill.name} must be text "
+                f"(<= {MAX_PARAM_CHARS} chars)")
     rendered = []
+    total_chars = 0
     for step in skill.steps:
         arguments = {}
         for key, value in step.arguments.items():
             if isinstance(value, str):
-                value = _PLACEHOLDER_RE.sub(
-                    lambda m: merged[m.group(1)], value)
+                if len(_PLACEHOLDER_RE.findall(value)) \
+                        > MAX_PLACEHOLDERS_PER_VALUE:
+                    raise SkillError(
+                        f"skill {skill.name} too many placeholders "
+                        "in one argument")
+                try:
+                    value = _PLACEHOLDER_RE.sub(
+                        lambda m: merged[m.group(1)], value)
+                except KeyError as exc:
+                    raise SkillError(
+                        f"skill {skill.name} uses undeclared "
+                        f"parameter {{{exc.args[0]}}}") from None
+                if len(value) > MAX_RENDERED_VALUE_CHARS:
+                    raise SkillError(
+                        f"skill {skill.name} rendered argument "
+                        "exceeds size limit")
+                total_chars += len(value)
+                if total_chars > MAX_RENDERED_TOTAL_CHARS:
+                    raise SkillError(
+                        f"skill {skill.name} rendered arguments "
+                        "exceed total size limit")
             arguments[key] = value
         rendered.append(arguments)
     return rendered

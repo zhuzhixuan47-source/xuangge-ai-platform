@@ -175,15 +175,15 @@ class ConversationServiceTests(unittest.TestCase):
             registry_path=self.registry)
         self.assertEqual(restored.context.last_path, "README.md")
         self.assertIsNotNone(restored.context.pending_clarification)
-        reply = restored.handle_text("docs/AGENT_RUNTIME.md")
+        reply = restored.handle_text("docs/PLATFORM_FIXTURE.md")
         self.assertEqual(reply.status, "completed")
         self.assertEqual(reply.tool_id, "project.read_text")
         # 指代在恢复后仍可用。
         reply = restored.handle_text("解析刚才那个文件")
         self.assertEqual(reply.status, "completed")
-        self.assertIn("AGENT_RUNTIME", reply.summary)
+        self.assertIn("PLATFORM_FIXTURE", reply.summary)
         # /context 与 /new。
-        self.assertIn("AGENT_RUNTIME",
+        self.assertIn("PLATFORM_FIXTURE",
                       restored.handle_command("/context"))
         self.assertIn("新会话", restored.handle_command("/new"))
         self.assertIsNone(restored.context.last_path)

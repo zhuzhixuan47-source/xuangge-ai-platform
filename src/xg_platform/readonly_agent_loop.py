@@ -24,7 +24,10 @@ from typing import Any
 from .agent_runtime import AgentRuntime
 from .isolated_worker import HandlerRef, WorkerError, WorkerResult, WorkerTimeoutError
 from .offline_model_gateway import GatewayTestFixture, OfflineModelGateway
-from .plugins import ALLOWED_PLUGIN_CAPABILITIES, RESERVED_TOOL_PREFIXES
+from .plugins import (
+    ALLOWED_PLUGIN_CAPABILITIES, BUILTIN_PLUGIN_HANDLERS,
+    RESERVED_TOOL_PREFIXES,
+)
 from .registry import Agent
 from .tool_gateway import ToolDeniedError, ToolGateway, ToolSpec
 from .worker_handler_registry import STATIC_HANDLER_REGISTRY
@@ -238,11 +241,104 @@ _SANDBOX_SPECS = (
 )
 
 
+# ------------------------------------------------------- handler binding
+# tool_id/capability/risk <-> handler binding (security audit A).
+# A handler's danger is a property of the handler, not of the label a
+# registration puts on it: execute_approved_write / code_run /
+# test_run / paper_trade / web_fetch / okx_readonly_query must never
+# be reachable under a read_only risk or a mismatched capability, and
+# no built-in tool may be silently re-pointed at a different handler.
+_BUILTIN_HANDLERS = {}
+for _table in (_PROJECT_HANDLERS, _WRITE_HANDLERS, _OKX_HANDLERS,
+               _PAPER_HANDLERS, _WEB_HANDLERS, _SANDBOX_HANDLERS):
+    _BUILTIN_HANDLERS.update(_table)
+_BUILTIN_SPECS = {
+    spec.tool_id: spec
+    for spec in (_PROJECT_SPECS + _WRITE_SPECS + _OKX_SPECS
+                 + _PAPER_SPECS + _WEB_SPECS + _SANDBOX_SPECS)
+}
+# handler_id -> the exact (tool_id, capability, risk) it may serve.
+_HANDLER_BINDINGS = {
+    f"{ref.module}:{ref.function}": (
+        tool_id, _TOOL_CAPABILITIES[tool_id], _TOOL_RISKS[tool_id])
+    for tool_id, ref in _BUILTIN_HANDLERS.items()
+}
+# Handlers that mutate / execute / reach the network or an exchange.
+# They may only ever serve their one bound built-in tool above.
+_DANGEROUS_HANDLER_IDS = frozenset({
+    "xg_platform.write_approval:execute_approved_write",
+    "xg_platform.code_sandbox:code_run",
+    "xg_platform.code_sandbox:test_run",
+    "xg_platform.paper_trading:paper_trade",
+    "xg_platform.web_fetch:web_fetch",
+    "xg_platform.okx_readonly:okx_readonly_query",
+})
+# Plugin tools may bind ONLY to the reviewed plugin handler registry
+# (plugins.BUILTIN_PLUGIN_HANDLERS), with that handler's exact
+# capability and input schema, at read_only risk. Every other static
+# handler -- dangerous or merely built-in -- is refused for plugins,
+# so a plugin cannot disguise a write/exec/trade handler as a benign
+# text tool, nor borrow a built-in read handler under a new name.
+_PLUGIN_HANDLER_BINDINGS = {
+    f"{builtin.ref.module}:{builtin.ref.function}": builtin
+    for builtin in BUILTIN_PLUGIN_HANDLERS.values()
+}
+
+
+def _handler_id(ref: HandlerRef) -> str:
+    return f"{ref.module}:{ref.function}"
+
+
+def _validate_builtin_binding(spec: ToolSpec, ref: HandlerRef) -> None:
+    """A built-in tool must keep its exact spec + handler pairing."""
+    expected_spec = _BUILTIN_SPECS.get(spec.tool_id)
+    expected_ref = _BUILTIN_HANDLERS.get(spec.tool_id)
+    if expected_spec is None or expected_ref is None:
+        raise ValueError(f"unknown built-in tool {spec.tool_id}")
+    if (spec.capability, spec.risk) != (
+            expected_spec.capability, expected_spec.risk) \
+            or dict(spec.input_schema) != dict(expected_spec.input_schema):
+        raise ValueError(
+            f"built-in tool {spec.tool_id} capability/risk/schema "
+            "does not match its binding")
+    if ref != expected_ref:
+        raise ValueError(
+            f"built-in tool {spec.tool_id} handler {_handler_id(ref)} "
+            "does not match its bound handler "
+            f"{_handler_id(expected_ref)}; disguised registration refused")
+
+
+def _validate_plugin_binding(spec: ToolSpec, ref: HandlerRef) -> None:
+    handler_id = _handler_id(ref)
+    if handler_id in _DANGEROUS_HANDLER_IDS:
+        raise ValueError(
+            f"plugin tool {spec.tool_id} handler {handler_id} is a "
+            "dangerous handler and may not be registered as a plugin "
+            "tool at any risk/capability")
+    builtin = _PLUGIN_HANDLER_BINDINGS.get(handler_id)
+    if builtin is None:
+        raise ValueError(
+            f"plugin tool {spec.tool_id} handler {handler_id} is not "
+            "a reviewed plugin handler; built-in handlers may not be "
+            "re-registered under a plugin tool id")
+    if spec.risk != "read_only" or spec.capability != builtin.capability:
+        raise ValueError(
+            f"plugin tool {spec.tool_id} risk/capability does not "
+            f"match handler {handler_id} binding "
+            f"({builtin.capability}/read_only)")
+    if dict(spec.input_schema) != dict(builtin.input_schema):
+        raise ValueError(
+            f"plugin tool {spec.tool_id} input_schema does not match "
+            f"handler {handler_id} binding")
+
+
 def _validated_plugin_registrations(plugin_tools) -> dict:
-    """插件工具注册二次校验：只读+能力白名单+非内置命名空间。
+    """插件工具注册二次校验：只读+能力白名单+非内置命名空间+handler 绑定。
 
     清单层（plugins.parse_plugin）已校验一遍；这里在注册进网关/
-    闭环前再验，任何越界直接拒绝构造（fail-closed）。
+    闭环前再验，任何越界直接拒绝构造（fail-closed）。handler 绑定
+    是关键一层：危险 handler（写审批/代码执行/模拟交易/网页抓取/
+    OKX）配 read_only 风险或不匹配 capability 的伪装注册一律拒绝。
     """
     registrations: dict[str, tuple[ToolSpec, HandlerRef]] = {}
     for spec, ref in plugin_tools or ():
@@ -257,10 +353,11 @@ def _validated_plugin_registrations(plugin_tools) -> dict:
                 or spec.tool_id.startswith(RESERVED_TOOL_PREFIXES):
             raise ValueError(
                 f"plugin tool {spec.tool_id} collides with built-ins")
-        if f"{ref.module}:{ref.function}" not in STATIC_HANDLER_REGISTRY:
+        if _handler_id(ref) not in STATIC_HANDLER_REGISTRY:
             raise ValueError(
                 f"plugin tool {spec.tool_id} handler is not in the "
                 "static trusted registry")
+        _validate_plugin_binding(spec, ref)
         if spec.tool_id in registrations:
             raise ValueError(f"duplicate plugin tool {spec.tool_id}")
         registrations[spec.tool_id] = (spec, ref)
@@ -298,6 +395,11 @@ def create_offline_readonly_tool_gateway(
     if enable_code_sandbox:
         handlers.update(_SANDBOX_HANDLERS)
     plugin_registrations = _validated_plugin_registrations(plugin_tools)
+    # Every assembled built-in pairing must match its binding exactly;
+    # a tampered table or future edit that re-points a tool at a
+    # dangerous handler fails construction instead of executing.
+    for spec in specs:
+        _validate_builtin_binding(spec, handlers[spec.tool_id])
     specs = specs + tuple(
         spec for spec, _ref in plugin_registrations.values())
     handlers.update({
@@ -341,10 +443,12 @@ class ReadOnlyAgentLoop:
         self.model_gateway = model_gateway
         # 插件工具：仅已显式启用插件的注册表进入闭环 allowlist；
         # 禁用插件的工具不在此表，调用直接 blocked（不发票据）。
+        self._plugin_registrations = \
+            _validated_plugin_registrations(plugin_tools)
         self._plugin_capabilities = {
             tool_id: spec.capability
             for tool_id, (spec, _ref) in
-            _validated_plugin_registrations(plugin_tools).items()}
+            self._plugin_registrations.items()}
         # OKX capability is opt-in at both layers: gateway registration
         # and this loop flag; the connector transport stays disabled
         # until a further explicit decision.
@@ -399,6 +503,31 @@ class ReadOnlyAgentLoop:
                 or spec.capability != capability:
             return blocked("blocked_tool_not_readonly",
                            f"工具规格与 {capability} 不符，已拒绝。")
+        # Handler binding re-checked at run time: a gateway assembled
+        # elsewhere (bypassing create_offline_readonly_tool_gateway)
+        # must not be able to point a benign-looking tool_id/spec at
+        # a dangerous handler. The handler in the gateway has to be
+        # exactly the bound handler for this tool_id.
+        gateway_handlers = getattr(self.tool_gateway, "handlers", None)
+        actual_ref = gateway_handlers.get(tool_id) \
+            if gateway_handlers is not None else None
+        if tool_id in self._plugin_registrations:
+            expected_ref = self._plugin_registrations[tool_id][1]
+            binding_ok = actual_ref == expected_ref
+            if binding_ok:
+                try:
+                    _validate_plugin_binding(spec, actual_ref)
+                except ValueError:
+                    binding_ok = False
+        else:
+            expected_ref = _BUILTIN_HANDLERS.get(tool_id)
+            binding_ok = actual_ref is not None \
+                and actual_ref == expected_ref
+        if not binding_ok:
+            return blocked(
+                "blocked_tool_not_readonly",
+                f"工具 {tool_id} 的 handler 绑定与规格不符"
+                "（伪装注册），已拒绝。")
 
         # 2) AgentRuntime permission + planning gate (tool capability).
         plan = self.agent_runtime.dispatch(

@@ -19,7 +19,8 @@ from pathlib import Path
 
 from .project_readonly_handlers import (
     _ALLOWED_TEXT_SUFFIXES, _FORBIDDEN, MAX_OUTPUT_CHARS, PROJECT_ROOT,
-    ReadOnlyHandlerError, _json, _resolve_project_path,
+    ReadOnlyHandlerError, _is_reparse_point, _is_secret_component,
+    _json, _resolve_project_path,
 )
 
 MAX_SEARCH_RESULTS = 200
@@ -28,20 +29,46 @@ MAX_SCAN_FILES = 2000
 MAX_SCAN_BYTES = 256 * 1024
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Symlink, Windows junction, or any reparse point (lstat-based)."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return True  # unreadable entry: never descend/read it
+    if _is_reparse_point(info):
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    return bool(is_junction and is_junction(path))
+
+
 def _walk_files(base: Path):
-    """Yield (relative_posix, path) for allowed files under base, bounded."""
+    """Yield (relative_posix, path) for allowed files under base, bounded.
+
+    Never descends into a symlinked/junction subdirectory (os.walk
+    alone would follow a Windows junction), never yields a
+    symlinked/reparse file, and skips hidden/forbidden/secret-like
+    components at every level so grep/search cannot leak them.
+    """
     count = 0
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if not d.startswith(".") and d.casefold() not in _FORBIDDEN)
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        kept_dirs = []
+        for dirname in sorted(dirnames):
+            if dirname.startswith(".") \
+                    or dirname.casefold() in _FORBIDDEN \
+                    or _is_secret_component(dirname):
+                continue
+            if _is_link_or_junction(Path(dirpath) / dirname):
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
         for name in sorted(filenames):
-            if name.startswith(".") or name.casefold() in _FORBIDDEN:
+            if name.startswith(".") or name.casefold() in _FORBIDDEN \
+                    or _is_secret_component(name):
                 continue
             path = Path(dirpath) / name
             if path.suffix.lower() not in _ALLOWED_TEXT_SUFFIXES:
                 continue
-            if path.is_symlink():
+            if _is_link_or_junction(path) or not path.is_file():
                 continue
             count += 1
             if count > MAX_SCAN_FILES:
@@ -92,9 +119,14 @@ def grep_files(arguments: dict) -> str:
     matches = []
     for relative, path in _walk_files(base):
         try:
-            if path.stat().st_size > MAX_SCAN_BYTES:
+            if _is_link_or_junction(path) \
+                    or path.stat().st_size > MAX_SCAN_BYTES:
                 continue
-            text = path.read_text(encoding="utf-8", errors="strict")
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_SCAN_BYTES + 1)
+            if len(raw) > MAX_SCAN_BYTES:
+                continue
+            text = raw.decode("utf-8", errors="strict")
         except (OSError, UnicodeError):
             continue
         for lineno, line in enumerate(text.splitlines(), 1):

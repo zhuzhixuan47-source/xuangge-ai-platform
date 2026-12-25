@@ -17,7 +17,7 @@ from xg_platform.document_tools import (  # noqa: E402
     parse_document_text, submit_report,
 )
 from xg_platform.project_readonly_handlers import (  # noqa: E402
-    ReadOnlyHandlerError,
+    ReadOnlyHandlerError, _open_binary_with_retry,
 )
 from xg_platform.readonly_agent_loop import (  # noqa: E402
     ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
@@ -85,13 +85,40 @@ class ParseTests(unittest.TestCase):
                          "2026-12-25T20:00:00")
 
     def test_doc_parse_handler_project_confined(self):
-        result = json.loads(doc_parse({"path": "docs/AGENT_RUNTIME.md"}))
+        result = json.loads(doc_parse({"path": "docs/PLATFORM_FIXTURE.md"}))
         self.assertEqual(result["format"], "markdown")
         self.assertTrue(result["outline"])
         for bad in ("../secret.md", "/etc/passwd", ".env",
                     "src/xg_platform/document_tools.py"):
             with self.assertRaises(ReadOnlyHandlerError):
                 doc_parse({"path": bad})
+
+
+class OpenRetryTests(unittest.TestCase):
+    def test_transient_permission_error_retried(self):
+        # Windows: antivirus/transfer briefly holds a freshly
+        # synced file exclusively; open must retry, not fail.
+        import io
+        calls = {"n": 0}
+
+        def flaky(_path):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError("sharing violation")
+            return io.BytesIO(b"ok")
+
+        stream = _open_binary_with_retry(
+            Path("x.md"), opener=flaky, attempts=5, delay=0)
+        self.assertEqual(stream.read(), b"ok")
+        self.assertEqual(calls["n"], 3)
+
+    def test_persistent_permission_error_raises(self):
+        def locked(_path):
+            raise PermissionError("sharing violation")
+
+        with self.assertRaises(PermissionError):
+            _open_binary_with_retry(
+                Path("x.md"), opener=locked, attempts=3, delay=0)
 
 
 class AnalyzeTests(unittest.TestCase):
@@ -115,7 +142,7 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_data_analyze_handler_csv_only(self):
         with self.assertRaises(ReadOnlyHandlerError):
-            data_analyze({"path": "docs/AGENT_RUNTIME.md", "column": ""})
+            data_analyze({"path": "docs/PLATFORM_FIXTURE.md", "column": ""})
         with self.assertRaises(ReadOnlyHandlerError):
             data_analyze({"path": "../x.csv", "column": ""})
 
@@ -180,7 +207,7 @@ class LoopChatCliTests(unittest.TestCase):
             result = loop.run(
                 agent_id="engineering", task_id="t1",
                 goal="解析文档", tool_id="doc.parse",
-                arguments={"path": "docs/AGENT_RUNTIME.md"})
+                arguments={"path": "docs/PLATFORM_FIXTURE.md"})
             self.assertEqual(result.status, "completed")
             self.assertTrue(result.audit_id)
             self.assertEqual(json.loads(result.output)["format"],
@@ -188,7 +215,7 @@ class LoopChatCliTests(unittest.TestCase):
 
     def test_chat_routing(self):
         self.assertEqual(
-            route_task("解析 docs/AGENT_RUNTIME.md").tool_id, "doc.parse")
+            route_task("解析 docs/PLATFORM_FIXTURE.md").tool_id, "doc.parse")
         routed = route_task("分析 data/x.csv 的 price 列")
         self.assertEqual(routed.tool_id, "data.analyze")
         self.assertEqual(routed.arguments["column"], "price")
@@ -210,7 +237,7 @@ class LoopChatCliTests(unittest.TestCase):
     def test_cli_parse_and_dashboard_section(self):
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "documents.py"),
-             "parse", "docs/AGENT_RUNTIME.md"],
+             "parse", "docs/PLATFORM_FIXTURE.md"],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)

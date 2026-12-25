@@ -15,10 +15,18 @@ state in the queue before writing.
 
 Scoped always-allow (Cameron, 2026-12-25): an AutoApprovePolicy may
 auto-approve submissions inside a narrow scope (project-local text
-files under a size cap, never hidden/forbidden/.env/secrets/symlink,
-never config/) subject to a rate limit. Code default is OFF; enabling
-is via config/write_policy.json. Out-of-scope or over-rate requests
-stay pending for human approval. Every auto decision is audited.
+files under a size cap, never hidden/forbidden/.env/secrets/symlink)
+subject to a rate limit. Code default is OFF; enabling is via
+config/write_policy.json. Out-of-scope or over-rate requests stay
+pending for human approval. Every auto decision is audited.
+
+Hard scope floor (security audit A): auto-approve never covers code
+or state files regardless of configured denied_prefixes -- no ``.py``
+suffix, nothing under src/ tools/ tests/ skills/ plugins/ config/,
+and under data/ only ``data/reports/*.md``. Scope is judged
+case-insensitively on the resolved project-relative path, so
+``Config/...`` cannot alias past the check on case-insensitive
+filesystems. Ordinary docs/*.md and root-level text stay in scope.
 """
 from __future__ import annotations
 
@@ -27,6 +35,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -37,6 +46,7 @@ from pathlib import Path
 from .observability import AUDIT_CHAINS, chain_values, ensure_chain_columns
 from .project_readonly_handlers import (
     _ALLOWED_TEXT_SUFFIXES, _FORBIDDEN, PROJECT_ROOT, ReadOnlyHandlerError,
+    _is_secret_component,
 )
 
 MAX_WRITE_BYTES = 256 * 1024
@@ -44,7 +54,16 @@ MAX_DIFF_CHARS = 8_000
 DEFAULT_TTL_SECONDS = 3600
 AUTO_APPROVE_ACTOR = "auto-approve-policy"
 # Directories never auto-approved (human decision still possible).
-AUTO_DENIED_PREFIXES = ("config/",)
+# This is a hard floor: configured denied_prefixes can only add to it,
+# never shrink it (a stale config listing only "config/" must not
+# re-open src/ or tests/).
+AUTO_DENIED_PREFIXES = (
+    "config/", "src/", "tools/", "tests/", "skills/", "plugins/",
+)
+_AUTO_DENIED_TOP_LEVEL = frozenset(
+    prefix[:-1] for prefix in AUTO_DENIED_PREFIXES)
+# The only auto-approvable shape under data/ (state files stay human).
+_AUTO_DATA_REPORT_PARTS = 3  # data/reports/<name>.md
 
 
 @dataclass(frozen=True)
@@ -70,17 +89,47 @@ class AutoApprovePolicy:
                 or not 60 <= self.rate_window_seconds <= 86400:
             raise ValueError("auto_approve rate_window_seconds out of range")
         prefixes = tuple(self.denied_prefixes)
+        normalized_prefixes = []
         for prefix in prefixes:
             if not isinstance(prefix, str) or not prefix.endswith("/") \
-                    or prefix.startswith(("/", ".")) or ".." in prefix:
+                    or prefix.startswith(("/", ".")) or ".." in prefix \
+                    or "\\" in prefix or ":" in prefix:
                 raise ValueError("auto_approve denied_prefixes invalid")
-        object.__setattr__(self, "denied_prefixes", prefixes)
+            normalized_prefixes.append(prefix.casefold())
+        object.__setattr__(
+            self, "denied_prefixes", tuple(normalized_prefixes))
 
     def scope_reason(self, path: str, content_bytes: int) -> str | None:
-        """None if in auto scope, else why it needs a human."""
-        normalized = path.replace("\\", "/")
+        """None if in auto scope, else why it needs a human.
+
+        ``path`` should be the resolved project-relative path (submit
+        passes exactly that); the check itself is case-insensitive and
+        component-based so ``Config/x.json``, ``SRC/x.md`` or
+        ``data\\state.json`` cannot slip past on any filesystem.
+        """
         if content_bytes > self.max_bytes:
-            return f"content {content_bytes}B exceeds auto limit {self.max_bytes}B"
+            return (f"content {content_bytes}B exceeds auto limit "
+                    f"{self.max_bytes}B")
+        if not isinstance(path, str) or not path:
+            return "path requires human approval"
+        parts = [part for part in
+                 path.replace("\\", "/").split("/") if part not in ("", ".")]
+        if not parts or ".." in parts:
+            return "path requires human approval"
+        folded = [part.rstrip(" .").casefold() for part in parts]
+        normalized = "/".join(folded)
+        if folded[-1].endswith(".py"):
+            return "code files (.py) require human approval"
+        if any(_is_secret_component(part) for part in parts):
+            return "secret-like paths require human approval"
+        if folded[0] in _AUTO_DENIED_TOP_LEVEL:
+            return (f"path under {folded[0]}/ requires human approval")
+        if folded[0] == "data":
+            if not (len(folded) == _AUTO_DATA_REPORT_PARTS
+                    and folded[1] == "reports"
+                    and folded[2].endswith(".md")):
+                return ("only data/reports/*.md is auto-approved under "
+                        "data/; state files require human approval")
         for prefix in self.denied_prefixes:
             if normalized.startswith(prefix):
                 return f"path under {prefix} requires human approval"
@@ -338,8 +387,15 @@ class WriteApprovalGate:
                         f"path={path}", stamp)
             policy = self.auto_approve
             if policy.enabled:
+                # Judge scope on the resolved project-relative path,
+                # not the caller-supplied spelling (case/alias safe).
+                try:
+                    resolved_relative = target.relative_to(
+                        self.root.resolve(strict=True)).as_posix()
+                except (OSError, ValueError):
+                    resolved_relative = path
                 reason = policy.scope_reason(
-                    path, len(content.encode("utf-8")))
+                    resolved_relative, len(content.encode("utf-8")))
                 if reason is None:
                     window_start = (stamp - timedelta(
                         seconds=policy.rate_window_seconds)).isoformat()
@@ -427,13 +483,28 @@ class WriteApprovalGate:
         with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT path, content, base_sha256, status, expires_at"
+                "SELECT path, content, content_sha256, base_sha256,"
+                " status, expires_at"
                 " FROM write_requests WHERE request_id=?",
                 (request_id,)).fetchone()
             if row is None:
                 db.rollback()
                 raise WriteApprovalError("unknown write request")
-            path, content, base_sha, status, expires_at = row
+            (path, content, content_sha, base_sha,
+             status, expires_at) = row
+            # The approved bytes are pinned by hash: a queue row whose
+            # content was tampered with after approval (or whose hash
+            # column was forged) must never execute.
+            actual_sha = hashlib.sha256(
+                content.encode("utf-8")).hexdigest() \
+                if isinstance(content, str) else ""
+            if not isinstance(content_sha, str) \
+                    or actual_sha != content_sha:
+                self._audit(db, request_id, "execute_refused", "gate",
+                            "content_sha256 mismatch", stamp)
+                db.commit()
+                raise WriteApprovalError(
+                    "content hash mismatch; write refused")
             if status != "approved":
                 self._audit(db, request_id, "execute_refused", "gate",
                             f"status={status}", stamp)
@@ -489,27 +560,54 @@ class WriteApprovalGate:
                     hashlib.sha256(content.encode("utf-8")).hexdigest()}
 
 
+# The one canonical approval queue the tool handler may open. Any
+# other sqlite file (a planted fake queue, another subsystem's DB, a
+# symlink/junction escape) is refused: the agent must not be able to
+# point execution at a queue it fabricated approvals in.
+APPROVAL_DB_RELATIVE = "data/approvals.sqlite3"
+
+
+def _canonical_approval_db(db_relative: object) -> Path:
+    if not isinstance(db_relative, str):
+        raise ReadOnlyHandlerError("approval_db must be a string path")
+    parts = db_relative.replace("\\", "/").split("/")
+    if [part.casefold() for part in parts] != ["data", "approvals.sqlite3"]:
+        raise ReadOnlyHandlerError(
+            "approval_db must be the canonical "
+            f"{APPROVAL_DB_RELATIVE} queue")
+    root = PROJECT_ROOT.resolve(strict=True)
+    data_dir = root / "data"
+    db_path = data_dir / "approvals.sqlite3"
+    # Neither component may be a symlink/junction/reparse point, and
+    # the resolved file must be exactly the canonical location.
+    for component in (data_dir, db_path):
+        try:
+            info = component.lstat()
+        except OSError:
+            raise WriteApprovalError(
+                "approval queue does not exist") from None
+        attrs = getattr(info, "st_file_attributes", 0)
+        if stat.S_ISLNK(info.st_mode) or attrs & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            raise ReadOnlyHandlerError(
+                "approval_db symlink/reparse escape refused")
+    if not db_path.is_file() or db_path.resolve(strict=True) != db_path:
+        raise ReadOnlyHandlerError(
+            "approval_db does not resolve to the canonical queue")
+    return db_path
+
+
 def execute_approved_write(arguments: dict) -> str:
     """Tool handler: executes only a human-approved queue request.
 
     Reachable only when the loop registers project.write_text under an
     explicit enable flag and a one-use ticket was issued; the queue
-    state is re-checked here regardless.
+    state is re-checked here regardless. ``approval_db`` is pinned to
+    the canonical ``data/approvals.sqlite3`` queue.
     """
     if set(arguments) != {"request_id", "approval_db"}:
         raise ReadOnlyHandlerError("request_id and approval_db are required")
-    db_relative = arguments["approval_db"]
-    if not isinstance(db_relative, str) \
-            or not db_relative.endswith(".sqlite3"):
-        raise ReadOnlyHandlerError("approval_db must be a .sqlite3 path")
-    parts = db_relative.replace("\\", "/").split("/")
-    if any(part in ("", ".", "..") or part.startswith(".")
-           or part.rstrip(" .").casefold() in _FORBIDDEN for part in parts) \
-            or ":" in db_relative or db_relative.startswith(("/", "\\")):
-        raise ReadOnlyHandlerError("approval_db escapes the project root")
-    db_path = PROJECT_ROOT.joinpath(*parts)
-    if not db_path.is_file():
-        raise WriteApprovalError("approval queue does not exist")
+    db_path = _canonical_approval_db(arguments["approval_db"])
     gate = WriteApprovalGate(root=PROJECT_ROOT, db_path=db_path, enabled=True)
     result = gate.execute(arguments["request_id"])
     return json.dumps(result, ensure_ascii=False, sort_keys=True)

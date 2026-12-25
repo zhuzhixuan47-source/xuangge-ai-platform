@@ -1,9 +1,20 @@
-"""Bounded, project-root-only read handlers for the isolated Tool Worker."""
+"""Bounded, project-root-only read handlers for the isolated Tool Worker.
+
+Secret-like path components (secrets*/credentials*/token*/*.env* and
+kin, security audit A) are refused for read/list and skipped by
+search/grep walks, so a stray ``credentials.json`` or ``token.txt``
+inside the project can never be read back through the agent tools.
+Matching is per-component and case-insensitive; ordinary source/docs
+names that merely mention credentials/tokens mid-name (e.g.
+``credential_store.py``, ``..._TOKEN_....md``) stay readable.
+"""
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -12,6 +23,29 @@ MAX_OUTPUT_CHARS = 64 * 1024
 MAX_DIRECTORY_ENTRIES = 100
 _FORBIDDEN = {".git", ".venv", "venv", "node_modules", "__pycache__", ".env", "secrets", "credentials"}
 _ALLOWED_TEXT_SUFFIXES = {".txt", ".md", ".py", ".json", ".toml", ".yaml", ".yml", ".ini", ".log", ".xml", ".csv"}
+# Secret-like component patterns (casefolded, trailing dot/space
+# stripped for Win32 aliases). Prefix forms catch secrets.txt,
+# credentials.json, token_store/, password.txt, api_key.txt...;
+# suffix forms catch access_token.txt / my_secret.json; *.env*
+# catches prod.env / app.env.local. Deliberately NOT "*token*" /
+# "credential*": design docs and credential_store.py source are
+# legitimate project reads.
+_SECRET_COMPONENT_PATTERNS = (
+    "secret*", "credentials*", "token*", "password*", "passwd*",
+    "apikey*", "api_key*", "api-key*", "private_key*", "private-key*",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*",
+    ".env*", "*.env", "*.env.*",
+    "*_token", "*_token.*", "*-token", "*-token.*",
+    "*_secret", "*_secret.*", "*-secret", "*-secret.*",
+    "*_credentials", "*_credentials.*",
+    "*_password", "*_password.*",
+)
+
+
+def _is_secret_component(name: str) -> bool:
+    folded = name.rstrip(" .").casefold()
+    return any(fnmatch.fnmatchcase(folded, pattern)
+               for pattern in _SECRET_COMPONENT_PATTERNS)
 
 
 class ReadOnlyHandlerError(ValueError):
@@ -21,6 +55,30 @@ class ReadOnlyHandlerError(ValueError):
 def _is_reparse_point(info: os.stat_result) -> bool:
     attrs = getattr(info, "st_file_attributes", 0)
     return stat.S_ISLNK(info.st_mode) or bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _open_binary_with_retry(path: Path, *, opener=None,
+                            attempts: int = 10, delay: float = 0.3):
+    """Open *path* for binary reading, retrying transient locks.
+
+    On Windows a freshly written/synced file can be briefly held
+    exclusively by antivirus scanning or a transfer process, making
+    open() raise PermissionError (sharing violation) for a file that
+    is otherwise a legitimate project read. Retry a bounded number
+    of times; every other check (reparse point, identity, size,
+    UTF-8) still runs on the opened object exactly as before, so
+    this never widens what may be read.
+    """
+    open_fn = opener or (lambda p: p.open("rb"))
+    last_error: PermissionError | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return open_fn(path)
+        except PermissionError as exc:
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+    raise last_error  # type: ignore[misc]
 
 
 def _resolve_project_path(relative_path: str, *, root: Path | None = None) -> Path:
@@ -36,7 +94,8 @@ def _resolve_project_path(relative_path: str, *, root: Path | None = None) -> Pa
         # the protected "secrets" directory.
         if (part in ("", ".", "..") or part.endswith((".", " "))
                 or part.rstrip(" .").casefold() in _FORBIDDEN
-                or part.startswith(".")):
+                or part.startswith(".")
+                or _is_secret_component(part)):
             raise ReadOnlyHandlerError("path component is not allowed")
     root = PROJECT_ROOT if root is None else root
     base = root.resolve(strict=True)
@@ -77,7 +136,9 @@ def list_directory(arguments: dict) -> str:
         for entry in scan:
             if len(entries) >= MAX_DIRECTORY_ENTRIES:
                 raise ReadOnlyHandlerError("directory entry limit exceeded")
-            if entry.name.startswith(".") or entry.name.casefold() in _FORBIDDEN:
+            if entry.name.startswith(".") \
+                    or entry.name.casefold() in _FORBIDDEN \
+                    or _is_secret_component(entry.name):
                 continue
             item = _resolve_project_path("/".join(filter(None, [relative_path, entry.name])), root=PROJECT_ROOT)
             is_dir = item.is_dir()
@@ -106,7 +167,7 @@ def _read_file(relative_path: str, *, test_result: bool) -> str:
         before_open = path.lstat()
         if _is_reparse_point(before_open):
             raise ReadOnlyHandlerError("reparse points and symbolic links are not allowed")
-        with path.open("rb") as stream:
+        with _open_binary_with_retry(path) as stream:
             opened = os.fstat(stream.fileno())
             if _is_reparse_point(opened) or not stat.S_ISREG(opened.st_mode):
                 raise ReadOnlyHandlerError("requested file is not a regular file")

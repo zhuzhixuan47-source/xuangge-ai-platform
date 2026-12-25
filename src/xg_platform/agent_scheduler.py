@@ -24,8 +24,12 @@ SCHEDULE_INTERVAL = "interval"
 SCHEDULE_DAILY = "daily"
 MIN_INTERVAL_SECONDS = 60
 MAX_INTERVAL_SECONDS = 30 * 86400
-_DAILY_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-_JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# 单次 tick 执行上限：runner 期间新增到期任务/篡改 next_run_at
+# 也不能让一格 tick 无限循环，剩余到期任务留到下一格。
+MAX_TICK_EXECUTIONS = 100
+MAX_ARGUMENTS_BYTES = 4000
+_DAILY_RE = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
+_JOB_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _aware(now: datetime | None) -> datetime:
@@ -37,7 +41,8 @@ def _aware(now: datetime | None) -> datetime:
 
 def next_daily_run(daily_time: str, *, after: datetime) -> datetime:
     """下一次每日时刻（严格晚于 after，使用 after 的时区）。"""
-    match = _DAILY_RE.match(daily_time or "")
+    match = _DAILY_RE.fullmatch(daily_time) \
+        if isinstance(daily_time, str) else None
     if not match:
         raise ValueError("daily_time must be HH:MM (24h)")
     after = _aware(after)
@@ -91,6 +96,101 @@ class TickOutcome:
     alert_created: bool
 
 
+def _validate_arguments(arguments: Any) -> dict[str, Any]:
+    """arguments 须为有界 JSON 对象（定义与 tick 复验共用）。
+
+    只读工具参数本是标量；允许有限嵌套但限深度/节点数/字符串
+    长度与总编码大小，防篡改库塞入巨型或深层结构拖垮 tick。
+    """
+    if not isinstance(arguments, dict) or len(arguments) > 16 \
+            or "__corrupt__" in arguments:
+        raise ValueError("job arguments must be an object (<=16 keys)")
+    nodes = 0
+
+    def walk(value: Any, depth: int) -> None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > 64 or depth > 3:
+            raise ValueError("job arguments exceed nesting/size limit")
+        if isinstance(value, dict):
+            if len(value) > 16:
+                raise ValueError("job arguments exceed size limit")
+            for key, item in value.items():
+                if not isinstance(key, str) or not 1 <= len(key) <= 64:
+                    raise ValueError("job argument keys must be text")
+                walk(item, depth + 1)
+        elif isinstance(value, list):
+            if len(value) > 16:
+                raise ValueError("job arguments exceed size limit")
+            for item in value:
+                walk(item, depth + 1)
+        elif isinstance(value, str):
+            if len(value) > 1000:
+                raise ValueError("job argument text exceeds limit")
+        elif value is None or type(value) in (bool, int):
+            pass
+        elif type(value) is float:
+            if value != value or value in (float("inf"),
+                                           float("-inf")):
+                raise ValueError("job argument number must be finite")
+        else:
+            raise ValueError("job argument value type not allowed")
+
+    walk(arguments, 0)
+    try:
+        encoded = json.dumps(arguments, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("job arguments must be JSON-serializable") \
+            from None
+    if len(encoded) > MAX_ARGUMENTS_BYTES:
+        raise ValueError("job arguments exceed size limit")
+    return arguments
+
+
+def _validate_job_definition(job: ScheduledJob) -> None:
+    """全字段复验一条 job 定义；不合法抛 ValueError（fail-closed）。
+
+    add_job 定义时与 tick 执行前共用同一口径：库中定义被篡改
+    （换写/交易工具、interval 压到下限以下、schedule_type 与
+    字段不一致、arguments 类型/大小越界等）一律不执行。
+    """
+    if not isinstance(job.job_id, str) \
+            or not _JOB_ID_RE.fullmatch(job.job_id):
+        raise ValueError("job_id must be lowercase slug")
+    if not isinstance(job.name, str) or not job.name.strip() \
+            or len(job.name) > 120:
+        raise ValueError("job name must be 1..120 chars")
+    if not isinstance(job.goal, str) or not job.goal.strip() \
+            or len(job.goal) > 1000:
+        raise ValueError("job goal must be 1..1000 chars")
+    if not isinstance(job.tool_id, str) \
+            or job.tool_id not in READONLY_TOOL_IDS:
+        raise ValueError(
+            "scheduled jobs are read-only inspection only; "
+            f"tool {job.tool_id!r} is not allowlisted")
+    _validate_arguments(job.arguments)
+    if job.schedule_type == SCHEDULE_INTERVAL:
+        if type(job.interval_seconds) is not int or not (
+                MIN_INTERVAL_SECONDS <= job.interval_seconds
+                <= MAX_INTERVAL_SECONDS):
+            raise ValueError(
+                f"interval_seconds must be within "
+                f"[{MIN_INTERVAL_SECONDS}, {MAX_INTERVAL_SECONDS}]")
+        if job.daily_time is not None:
+            raise ValueError(
+                "interval job must not carry daily_time")
+    elif job.schedule_type == SCHEDULE_DAILY:
+        if not isinstance(job.daily_time, str) \
+                or not _DAILY_RE.fullmatch(job.daily_time):
+            raise ValueError("daily_time must be HH:MM (24h)")
+        if job.interval_seconds is not None:
+            raise ValueError(
+                "daily job must not carry interval_seconds")
+    else:
+        raise ValueError(
+            f"unknown schedule_type {job.schedule_type!r}")
+
+
 class AgentScheduler:
     """SQLite 定时任务表 + 单步 tick。
 
@@ -140,40 +240,29 @@ class AgentScheduler:
                 run_immediately: bool = False,
                 now: datetime | None = None) -> ScheduledJob:
         moment = _aware(now)
-        if not isinstance(name, str) or not name.strip() \
-                or len(name) > 120:
-            raise ValueError("job name must be 1..120 chars")
-        if not isinstance(goal, str) or not goal.strip() \
-                or len(goal) > 1000:
-            raise ValueError("job goal must be 1..1000 chars")
-        if tool_id not in READONLY_TOOL_IDS:
-            raise ValueError(
-                "scheduled jobs are read-only inspection only; "
-                f"tool {tool_id!r} is not allowlisted")
-        arguments = dict(arguments or {})
-        encoded = json.dumps(arguments, ensure_ascii=False)
-        if len(encoded) > 4000:
-            raise ValueError("job arguments exceed size limit")
         if (interval_seconds is None) == (daily_time is None):
             raise ValueError(
                 "exactly one of interval_seconds/daily_time is required")
-        if interval_seconds is not None:
-            if type(interval_seconds) is not int or not (
-                    MIN_INTERVAL_SECONDS <= interval_seconds
-                    <= MAX_INTERVAL_SECONDS):
-                raise ValueError(
-                    f"interval_seconds must be within "
-                    f"[{MIN_INTERVAL_SECONDS}, {MAX_INTERVAL_SECONDS}]")
-            schedule_type = SCHEDULE_INTERVAL
+        schedule_type = SCHEDULE_INTERVAL \
+            if interval_seconds is not None else SCHEDULE_DAILY
+        job_id = job_id or f"job-{uuid.uuid4().hex[:12]}"
+        # 定义时与 tick 复验同一全字段口径（含 arguments 类型/大小）。
+        _validate_job_definition(ScheduledJob(
+            job_id=job_id, name=name, schedule_type=schedule_type,
+            interval_seconds=interval_seconds, daily_time=daily_time,
+            goal=goal, tool_id=tool_id,
+            arguments={} if arguments is None else arguments,
+            enabled=bool(enabled), created_at=moment.isoformat(),
+            last_run_at=None, next_run_at=moment.isoformat(),
+            last_status=None))
+        arguments = dict(arguments or {})
+        encoded = json.dumps(arguments, ensure_ascii=False)
+        if schedule_type == SCHEDULE_INTERVAL:
             next_run = moment + timedelta(seconds=interval_seconds)
         else:
-            schedule_type = SCHEDULE_DAILY
             next_run = next_daily_run(daily_time or "", after=moment)
         if run_immediately:
             next_run = moment
-        job_id = job_id or f"job-{uuid.uuid4().hex[:12]}"
-        if not _JOB_ID_RE.match(job_id):
-            raise ValueError("job_id must be lowercase slug")
         with closing(self._connect()) as db:
             try:
                 db.execute(
@@ -191,13 +280,18 @@ class AgentScheduler:
 
     @staticmethod
     def _job(row: sqlite3.Row) -> ScheduledJob:
+        try:
+            arguments = json.loads(row["arguments_json"])
+        except (TypeError, ValueError, RecursionError):
+            # 损坏标记：list/get 不崩溃，tick 复验必然拒绝执行。
+            arguments = {"__corrupt__": True}
         return ScheduledJob(
             job_id=row["job_id"], name=row["name"],
             schedule_type=row["schedule_type"],
             interval_seconds=row["interval_seconds"],
             daily_time=row["daily_time"], goal=row["goal"],
             tool_id=row["tool_id"],
-            arguments=json.loads(row["arguments_json"]),
+            arguments=arguments,
             enabled=bool(row["enabled"]), created_at=row["created_at"],
             last_run_at=row["last_run_at"],
             next_run_at=row["next_run_at"],
@@ -271,11 +365,15 @@ class AgentScheduler:
         """推进一格：执行全部到期任务并记录/告警，不常驻。"""
         moment = _aware(now)
         outcomes: list[TickOutcome] = []
-        while True:
+        while len(outcomes) < MAX_TICK_EXECUTIONS:
             claimed = self._claim_due(moment)
             if claimed is None:
                 return outcomes
-            job, run_id, next_run = claimed
+            job, run_id, next_run, invalid = claimed
+            if invalid is not None:
+                # 篡改/损坏定义：已记失败+告警并禁用，绝不执行。
+                outcomes.append(invalid)
+                continue
             status, summary, audit_id, verdict = self._execute(
                 runner, job)
             finished = _aware(now) if now is not None \
@@ -305,30 +403,76 @@ class AgentScheduler:
                 job_id=job.job_id, name=job.name, status=status,
                 summary=summary, audit_id=audit_id, verdict=verdict,
                 next_run_at=next_run, alert_created=alert))
+        return outcomes
 
     def _claim_due(self, moment: datetime):
         """原子认领一个到期任务：先推进 next_run 并落 running 记录，
-        并发 tick 不会重复执行同一周期。"""
+        并发 tick 不会重复执行同一周期。
+
+        认领前对库中定义全字段复验（防篡改）：不合法定义不执行，
+        落 failed 运行记录 + 告警并禁用该 job（防每格重复告警），
+        返回 invalid outcome 由 tick 汇总后继续处理其余任务。
+        next_run_at 损坏同样按篡改处理，不再静默跳过。
+        """
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 "SELECT * FROM scheduled_jobs WHERE enabled=1 "
                 "ORDER BY next_run_at, job_id").fetchall()
             due = None
+            invalid: tuple[Any, str] | None = None
             for row in rows:
                 try:
                     next_run = datetime.fromisoformat(row["next_run_at"])
-                except ValueError:
-                    continue
+                except (TypeError, ValueError):
+                    invalid = (row, "next_run_at is not a timestamp")
+                    break
                 if next_run.tzinfo is None:
                     next_run = next_run.replace(tzinfo=timezone.utc)
                 if next_run <= moment:
                     due = row
                     break
-            if due is None:
+            if due is None and invalid is None:
                 db.rollback()
                 return None
-            job = self._job(due)
+            if invalid is None:
+                try:
+                    job = self._job(due)
+                    _validate_job_definition(job)
+                except ValueError as exc:
+                    invalid = (due, str(exc))
+            if invalid is not None:
+                row, reason = invalid
+                job_id = row["job_id"] if isinstance(
+                    row["job_id"], str) else str(row["job_id"])[:64]
+                name = row["name"] if isinstance(
+                    row["name"], str) and row["name"] else job_id
+                summary = f"任务定义复验失败，已禁用未执行：{reason}"[:500]
+                run_id = str(uuid.uuid4())
+                db.execute(
+                    "INSERT INTO scheduled_runs VALUES "
+                    "(?,?,?,?, 'failed', ?, NULL, NULL)",
+                    (run_id, job_id, moment.isoformat(),
+                     moment.isoformat(), summary))
+                db.execute(
+                    "UPDATE scheduled_jobs SET enabled=0, "
+                    "last_status='failed', last_run_at=? "
+                    "WHERE job_id=?",
+                    (moment.isoformat(), row["job_id"]))
+                db.execute(
+                    "INSERT INTO scheduler_alerts VALUES "
+                    "(?,?,?,?,?,?,0)",
+                    (str(uuid.uuid4()), moment.isoformat(), job_id,
+                     run_id, "error",
+                     f"定时任务「{name[:120]}」定义复验失败，"
+                     f"已禁用：{reason[:400]}"))
+                db.commit()
+                outcome = TickOutcome(
+                    job_id=job_id, name=name[:120], status="failed",
+                    summary=summary, audit_id=None, verdict=None,
+                    next_run_at=str(row["next_run_at"])[:64],
+                    alert_created=True)
+                return None, run_id, outcome.next_run_at, outcome
             next_run = self._next_after(job, moment)
             run_id = str(uuid.uuid4())
             db.execute(
@@ -340,7 +484,7 @@ class AgentScheduler:
                 "INSERT INTO scheduled_runs VALUES (?,?,?,NULL,'running',"
                 "'',NULL,NULL)", (run_id, job.job_id, moment.isoformat()))
             db.commit()
-            return job, run_id, next_run.isoformat()
+            return job, run_id, next_run.isoformat(), None
 
     @staticmethod
     def _execute(runner, job: ScheduledJob):
@@ -354,6 +498,10 @@ class AgentScheduler:
             if isinstance(result, dict):
                 return result.get(name, default)
             return getattr(result, name, default)
-        status = str(field("status", "failed") or "failed")
+        status = str(field("status", "failed") or "failed")[:64]
         summary = str(field("summary", "") or "")
-        return status, summary, field("audit_id"), field("verdict")
+        audit_id = field("audit_id")
+        verdict = field("verdict")
+        return (status, summary,
+                None if audit_id is None else str(audit_id)[:200],
+                None if verdict is None else str(verdict)[:200])

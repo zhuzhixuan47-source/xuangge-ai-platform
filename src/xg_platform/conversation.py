@@ -24,13 +24,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MAX_SEGMENTS = 5
 MAX_TURNS_KEPT = 500
 
+# 路径正则须线性：目录层数/每段长度/点分段数全部有界，防长串
+# "a/a/a/…" 或 "aaaa…" 无扩展名时二次方回溯（ReDoS）。
 _PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+"
-    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))(?![A-Za-z0-9_.-])")
+    r"(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_-]{1,64}/){0,8}"
+    r"[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,32}){0,4}"
+    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))"
+    r"(?![A-Za-z0-9_.-])")
 _TEST_PATH_RE = re.compile(r"(tests/test_[A-Za-z0-9_]+\.py)")
 _URL_RE = re.compile(r"https://[^\s，。；;）)]+")
 
@@ -81,13 +85,52 @@ class ConversationContext:
 
     @classmethod
     def from_state(cls, session_id: str, state: dict) -> "ConversationContext":
-        ctx = cls(session_id=session_id)
-        for key in ("last_path", "last_dir", "last_query", "last_goal",
-                    "last_tool_id", "last_task_id", "last_status",
-                    "last_summary", "pending_clarification",
-                    "turn_count"):
-            if key in state:
-                setattr(ctx, key, state[key])
+        """从持久化状态恢复；坏类型字段降级为默认值而非崩溃。
+
+        状态来自 SQLite JSON，可能被篡改/损坏：字符串字段须为
+        有界文本、turn_count 须为非负整数、待澄清须为结构合法
+        的对象，其余一律丢弃（fail-closed 到无上下文）。
+        """
+        ctx = cls(session_id=session_id if isinstance(session_id, str)
+                  and session_id else "default")
+        if not isinstance(state, dict):
+            return ctx
+        limits = {
+            "last_path": 500, "last_dir": 500, "last_query": 500,
+            "last_goal": 4000, "last_tool_id": 200,
+            "last_task_id": 200, "last_status": 100,
+            "last_summary": 2000,
+        }
+        for key, max_len in limits.items():
+            value = state.get(key)
+            if isinstance(value, str) and value \
+                    and len(value) <= max_len:
+                setattr(ctx, key, value)
+        pending = state.get("pending_clarification")
+        if isinstance(pending, dict):
+            kind = pending.get("kind")
+            question = pending.get("question")
+            original = pending.get("original_text")
+            remaining = pending.get("remaining_segments", [])
+            if isinstance(kind, str) and 1 <= len(kind) <= 64 \
+                    and isinstance(question, str) \
+                    and len(question) <= 1000 \
+                    and isinstance(original, str) \
+                    and len(original) <= 4000 \
+                    and isinstance(remaining, list) \
+                    and len(remaining) <= MAX_SEGMENTS \
+                    and all(isinstance(item, str)
+                            and len(item) <= 4000
+                            for item in remaining):
+                ctx.pending_clarification = {
+                    "kind": kind, "question": question,
+                    "original_text": original,
+                    **({"remaining_segments": list(remaining)}
+                       if remaining else {})}
+        turn_count = state.get("turn_count")
+        if type(turn_count) is int \
+                and 0 <= turn_count <= 10_000_000:
+            ctx.turn_count = turn_count
         return ctx
 
 
@@ -125,7 +168,8 @@ class ConversationStore:
 
     @staticmethod
     def validate_session_id(session_id: str) -> str:
-        if not SESSION_ID_RE.match(session_id or ""):
+        if not isinstance(session_id, str) \
+                or not SESSION_ID_RE.fullmatch(session_id):
             raise ValueError(
                 "session_id must match [A-Za-z0-9_-]{1,64}")
         return session_id
@@ -140,7 +184,7 @@ class ConversationStore:
             return ConversationContext(session_id=session_id)
         try:
             state = json.loads(row[0])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             state = {}
         return ConversationContext.from_state(
             session_id, state if isinstance(state, dict) else {})
@@ -181,7 +225,7 @@ class ConversationStore:
 
     def recent_turns(self, session_id: str,
                      limit: int = 10) -> list[dict]:
-        if not 1 <= limit <= 100:
+        if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("limit must be within [1, 100]")
         with closing(sqlite3.connect(self.db_path)) as db:
             db.row_factory = sqlite3.Row
@@ -209,47 +253,60 @@ def resolve_references(
     返回 (消解后文本, 消解说明, 澄清或 None)。
     「上一个任务结果/再来一次」由调用方先行处理，不在此替换。
     """
+    if not isinstance(text, str):
+        raise ValueError("text must be a string")
+    # 上下文值可能含 \g<0>、\1、尾随反斜杠等：替换一律用函数
+    # 返回字面文本，禁止把上下文拼进 re.sub 替换串被解释注入。
+    last_path = ctx.last_path if isinstance(ctx.last_path, str) \
+        and ctx.last_path else None
+    last_dir = ctx.last_dir if isinstance(ctx.last_dir, str) \
+        and ctx.last_dir else None
+    last_query = ctx.last_query if isinstance(ctx.last_query, str) \
+        and ctx.last_query else None
     notes: list[str] = []
     resolved = text
     if _FILE_REF_RE.search(resolved):
-        if not ctx.last_path:
+        if not last_path:
             return text, notes, Clarification(
                 "file_path",
                 "你说的「那个文件」我这边还没有记录——"
                 "具体是哪个文件？（如 README.md、docs/AGENT_RUNTIME.md）",
                 text)
-        resolved = _FILE_REF_RE.sub(f' {ctx.last_path} ', resolved).strip()
-        notes.append(f"那个文件 = {ctx.last_path}")
+        resolved = _FILE_REF_RE.sub(
+            lambda _m: f" {last_path} ", resolved).strip()
+        notes.append(f"那个文件 = {last_path}")
     if _DIR_REF_RE.search(resolved):
-        target = ctx.last_dir or (
-            str(Path(ctx.last_path).parent).replace("\\", "/")
-            if ctx.last_path and "/" in ctx.last_path else None)
+        target = last_dir or (
+            str(Path(last_path).parent).replace("\\", "/")
+            if last_path and "/" in last_path else None)
         if not target:
             return text, notes, Clarification(
                 "file_path",
                 "你说的「那个目录」我这边还没有记录——"
                 "具体是哪个目录？（如 src、docs、tests）",
                 text)
-        resolved = _DIR_REF_RE.sub(f' {target} ', resolved).strip()
+        resolved = _DIR_REF_RE.sub(
+            lambda _m: f" {target} ", resolved).strip()
         notes.append(f"那个目录 = {target}")
     if _QUERY_REF_RE.search(resolved):
-        if not ctx.last_query:
+        if not last_query:
             return text, notes, Clarification(
                 "search_query",
                 "刚才的关键词我这边没有记录——要搜索什么关键词？",
                 text)
-        resolved = _QUERY_REF_RE.sub(f' {ctx.last_query} ', resolved).strip()
-        notes.append(f"刚才的关键词 = {ctx.last_query}")
+        resolved = _QUERY_REF_RE.sub(
+            lambda _m: f" {last_query} ", resolved).strip()
+        notes.append(f"刚才的关键词 = {last_query}")
     it_match = _IT_REF_RE.search(resolved)
     if it_match:
-        if not ctx.last_path:
+        if not last_path:
             return text, notes, Clarification(
                 "file_path",
                 "你说的「它」指的是哪个文件？（如 README.md）",
                 text)
         resolved = _IT_REF_RE.sub(
-            f"{it_match.group(1)} {ctx.last_path}", resolved)
-        notes.append(f"它 = {ctx.last_path}")
+            lambda m: f"{m.group(1)} {last_path}", resolved)
+        notes.append(f"它 = {last_path}")
     return resolved, notes, None
 
 

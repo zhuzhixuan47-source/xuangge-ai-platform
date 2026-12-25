@@ -66,10 +66,19 @@ class TaskIntakeService:
         allowed_sources=frozenset(DEFAULT_SOURCES),
         clock_skew_seconds: int = MAX_CLOCK_SKEW_SECONDS,
     ):
-        if not keyring or any(not isinstance(k, str) or not k for k in keyring):
+        if not isinstance(keyring, Mapping) or not keyring or any(
+                not isinstance(k, str) or not k for k in keyring):
             raise ValueError("at least one named authentication key is required")
+        # Strict secret types: an int must never become zero bytes via
+        # bytes(int); only str (utf-8) or bytes are accepted.
+        def _secret_bytes(secret) -> bytes:
+            if isinstance(secret, str):
+                return secret.encode("utf-8")
+            if type(secret) is bytes:
+                return secret
+            raise ValueError("HMAC secrets must be str or bytes")
         self._keyring = {
-            key_id: secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+            key_id: _secret_bytes(secret)
             for key_id, secret in keyring.items()
         }
         if any(len(secret) < 32 for secret in self._keyring.values()):
@@ -127,7 +136,16 @@ class TaskIntakeService:
 
     @staticmethod
     def signature(secret: str | bytes, timestamp: str, nonce: str, raw_body: bytes) -> str:
-        key = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        if isinstance(secret, str):
+            key = secret.encode("utf-8")
+        elif type(secret) is bytes:
+            key = secret
+        else:
+            raise ValueError("HMAC secret must be str or bytes")
+        if not isinstance(timestamp, str) or not isinstance(nonce, str) \
+                or not timestamp.isascii() or not nonce.isascii() \
+                or not isinstance(raw_body, bytes):
+            raise ValueError("timestamp/nonce must be ASCII, body bytes")
         canonical = timestamp.encode("ascii") + b"." + nonce.encode("ascii") + b"." + raw_body
         return "sha256=" + hmac.new(key, canonical, hashlib.sha256).hexdigest()
 
@@ -177,7 +195,11 @@ class TaskIntakeService:
     def submit(self, raw_body: bytes, headers: Mapping[str, str], *, now: int | None = None) -> dict:
         if not isinstance(raw_body, bytes) or len(raw_body) > MAX_BODY_BYTES:
             return self._reply(413, "rejected", reason="body_too_large_or_invalid")
-        normalized = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+        if not isinstance(headers, Mapping):
+            return self._reply(401, "rejected", reason="authentication_failed")
+        normalized = {
+            k.lower(): v.strip() for k, v in headers.items()
+            if isinstance(k, str) and isinstance(v, str)}
         key_id = normalized.get("x-xg-key-id", "")
         timestamp = normalized.get("x-xg-timestamp", "")
         nonce = normalized.get("x-xg-nonce", "")
@@ -189,6 +211,10 @@ class TaskIntakeService:
         current = int(time.time()) if now is None else int(now)
         if abs(current - int(timestamp)) > self.clock_skew_seconds:
             return self._reply(401, "rejected", reason="timestamp_out_of_window")
+        # Validate signature shape first: compare_digest raises
+        # TypeError on non-ASCII str, which must be a 401, not a crash.
+        if not re.fullmatch(r"sha256=[0-9a-f]{64}", supplied_sig):
+            return self._reply(401, "rejected", reason="authentication_failed")
         expected = self.signature(secret, timestamp, nonce, raw_body)
         if not hmac.compare_digest(supplied_sig, expected):
             return self._reply(401, "rejected", reason="authentication_failed")
@@ -196,7 +222,8 @@ class TaskIntakeService:
         payload = None
         try:
             payload = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_json_no_duplicate_keys)
-        except (UnicodeDecodeError, json.JSONDecodeError, IntakeRejected):
+        except (UnicodeDecodeError, json.JSONDecodeError, IntakeRejected,
+                RecursionError):
             return self._authenticated_rejection_reply(raw_body, key_id, nonce, current, "invalid_json", 400)
         if not isinstance(payload, dict) or set(payload) != REQUIRED_FIELDS:
             return self._authenticated_rejection_reply(raw_body, key_id, nonce, current, "schema_mismatch", 422, payload)

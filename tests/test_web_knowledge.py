@@ -303,7 +303,7 @@ class LoopAndChatTests(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=60, env=env)
 
-        proc = run("add-file", "docs/AGENT_RUNTIME.md")
+        proc = run("add-file", "docs/PLATFORM_FIXTURE.md")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = run("search", "Guardian")
         self.assertEqual(proc.returncode, 0, proc.stderr)

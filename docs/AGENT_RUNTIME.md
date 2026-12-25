@@ -146,3 +146,9 @@
 - 动作白名单只读/受控，绝不绕安全门：`enqueue_task`（入队任务，执行仍走对话路由/写意图拦截/ticket/审计，规则不构成授权；入队文本另筛写/交易/命令意图）、`generate_report`（报告落盘走写审批门，始终允许范围外 pending 等人工批准，路径限 data/reports/*.md）、`create_backup`（一键备份，密钥硬排除+轮转）、`notify_alert`（告警中心通知，severity 限 info/warning 不伪造 critical）。shell/写文件/交易/恢复/批准审批等越权动作添加时拒绝，tick 执行前对库中规则再校验（篡改成越权动作记 rejected_invalid 不执行）。
 - 防风暴：每规则冷却 cooldown_seconds（默认 3600、下限 60）+ 每日触发上限 daily_limit（默认 10、上限 100）+ 单次 tick 全局执行上限 20；限流跳过不更新水位，冷却/次日后同事件仍可触发；执行/失败/限流跳过/篡改拒绝均落 rule_executions 可审计（同事件同限流原因只记一次防刷屏）。
 - 入口：CLI `py tools\rules.py list|add --name .. --event .. --action .. [--severity/--threshold/--interval/--daily-at/--payload/--message/--keep/--cooldown/--daily-limit/--disabled]|enable|disable|remove <id或名称>|tick [--json]`（UTF-8 stdio，拒绝退出码 2，tick 有失败退出码 1；条件/参数也可 --condition/--params 传 JSON）；对话命令 `/rules [tick|enable <id>|disable <id>]`；仪表盘新增「自动化规则 RULES」区（规则表+最近执行，只读聚合缺失/损坏降级）与启用/总数 KPI 卡。示例：`py tools\rules.py add --name 每日备份 --event schedule --daily-at 03:00 --action create_backup`、`add --name 告警巡检 --event alert_raised --severity critical --action enqueue_task --payload 查看项目结构`。
+
+## 安全加固审计 R1（2026-12-25，零成本、智能体主线）
+- 全面审计报告 `docs/SECURITY_AUDIT_R1.md`：三路审计（工具/审批、插件/规则/控制台/技能/调度、输入解析注入面），发现分级 FAIL（已修复）/风险（残余）/PASS。
+- 关键修复：始终允许范围收紧（拒 .py 与 src/tools/tests/skills/plugins/config 前缀、data 仅 reports/*.md、大小写不敏感）；tool↔handler 绑定防危险 handler 伪装只读；approval_db 规范路径+内容哈希校验；paper reduce_only 按持仓判定；调度 tick 复验 DB 定义+单 tick 上限；规则入队拒绝报告/代码/抓取路由；技能占位符放大上限；深层 JSON 转领域错误；仪表盘存储型 XSS 封堵+CSP；submit_report 先校验后建目录；provider 有界读/类型校验/repr 不漏密钥；备份别名/链接/zip bomb 防护；类密钥文件拒读；沙箱间接属性访问封堵；web/OKX 禁代理、OKX 不跟随重定向。
+- 模糊测试 `tests/test_fuzz_inputs.py`（种子固定）：路由/清单/规则/会话状态/文档解析随机畸形输入只允许领域错误或降级，不崩溃。回归 `tests/test_security_audit_{a,b,c}.py` 共 76 例。
+- 残余风险（备份无签名、写执行 TOCTOU、控制台 token 传递、目标预算每轮重置等）见审计报告第二节，接真实模型/开启沙箱/web/实盘复用前须处理对应项。

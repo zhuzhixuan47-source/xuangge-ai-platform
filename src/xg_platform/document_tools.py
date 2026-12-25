@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .project_readonly_handlers import (
     PROJECT_ROOT, ReadOnlyHandlerError, _is_reparse_point, _json,
-    _resolve_project_path,
+    _open_binary_with_retry, _resolve_project_path,
 )
 
 MAX_DOC_BYTES = 512 * 1024
@@ -55,7 +55,7 @@ def _read_document(relative_path: str, *, root: Path | None = None,
         before = path.lstat()
         if _is_reparse_point(before):
             raise ReadOnlyHandlerError("symbolic links are not allowed")
-        with path.open("rb") as stream:
+        with _open_binary_with_retry(path) as stream:
             opened = os.fstat(stream.fileno())
             if _is_reparse_point(opened):
                 raise ReadOnlyHandlerError("symbolic links are not allowed")
@@ -84,7 +84,44 @@ def _num(value: str) -> float | None:
 
 
 def _round(value: float | None, digits: int = 6):
-    return None if value is None else round(value, digits)
+    if value is None or not math.isfinite(value):
+        return None
+    return round(value, digits)
+
+
+def _safe_mean(values: list[float]) -> float:
+    try:
+        return statistics.fmean(values)
+    except OverflowError:
+        # fsum intermediate overflow (e.g. [1e308, 1e308]): scale first.
+        return math.fsum(value / len(values) for value in values)
+
+
+def _safe_median(values: list[float]) -> float:
+    try:
+        median = statistics.median(values)
+    except OverflowError:
+        median = math.inf
+    if math.isfinite(median):
+        return median
+    low = statistics.median_low(values)
+    high = statistics.median_high(values)
+    return low / 2 + high / 2
+
+
+def _safe_pstdev(values: list[float]) -> float | None:
+    try:
+        result = statistics.pstdev(values)
+    except OverflowError:
+        result = math.inf
+    if math.isfinite(result):
+        return result
+    scale = max((abs(value) for value in values), default=0.0)
+    if not scale:
+        return 0.0
+    scaled = statistics.pstdev([value / scale for value in values])
+    result = scaled * scale
+    return result if math.isfinite(result) else None
 
 
 # -------------------------------------------------------------- CSV 基础
@@ -123,16 +160,19 @@ def _column_values(data: list[list[str]], index: int) -> list[str]:
 def _numeric_stats(values: list[float]) -> dict:
     if not values:
         return {}
-    mean = statistics.fmean(values)
+    try:
+        total = math.fsum(values)
+    except OverflowError:
+        total = None  # degrade: sum unrepresentable, other stats valid
     return {
         "count": len(values),
-        "mean": _round(mean),
-        "median": _round(statistics.median(values)),
-        "stdev": _round(statistics.pstdev(values)) if len(values) > 1
+        "mean": _round(_safe_mean(values)),
+        "median": _round(_safe_median(values)),
+        "stdev": _round(_safe_pstdev(values)) if len(values) > 1
         else 0.0,
         "min": _round(min(values)),
         "max": _round(max(values)),
-        "sum": _round(sum(values)),
+        "sum": _round(total),
     }
 
 
@@ -210,6 +250,9 @@ def _markdown_summary(text: str) -> dict:
 def _json_summary(text: str) -> dict:
     try:
         value = json.loads(text)
+    except RecursionError:
+        raise ReadOnlyHandlerError(
+            "JSON nesting exceeds depth limit") from None
     except ValueError as exc:
         raise ReadOnlyHandlerError(f"invalid JSON: {exc.msg}") from None
     type_counts: Counter = Counter()
@@ -238,9 +281,15 @@ def _json_summary(text: str) -> dict:
             type_counts["null"] += 1
 
     def shape(node, depth=0):
-        if isinstance(node, dict):
-            if depth >= 3:
+        # Hard depth cap for both containers: deeply nested arrays
+        # must not recurse into RecursionError.
+        if depth >= 3:
+            if isinstance(node, dict):
                 return {"type": "object", "keys": len(node)}
+            if isinstance(node, list):
+                return {"type": "array", "length": len(node)}
+            return {"type": type(node).__name__}
+        if isinstance(node, dict):
             return {"type": "object", "keys": {
                 key: shape(node[key], depth + 1)
                 for key in list(node)[:20]}}
@@ -335,12 +384,17 @@ def _trend(values: list[float]) -> dict:
                 "last": _round(values[-1]) if values else None,
                 "change_pct": None}
     x_mean = (n - 1) / 2
-    y_mean = statistics.fmean(values)
+    # Scale huge magnitudes down so slope arithmetic cannot overflow.
+    magnitude = max((abs(v) for v in values), default=0.0) or 1.0
+    scaled = [v / magnitude for v in values]
+    y_mean = _safe_mean(scaled)
     denom = sum((i - x_mean) ** 2 for i in range(n))
-    slope = sum((i - x_mean) * (v - y_mean)
-                for i, v in enumerate(values)) / denom if denom else 0.0
+    slope_scaled = sum((i - x_mean) * (v - y_mean)
+                       for i, v in enumerate(scaled)) / denom \
+        if denom else 0.0
+    slope = slope_scaled * magnitude
     scale = abs(y_mean) if y_mean else 1.0
-    relative = slope * (n - 1) / scale
+    relative = slope_scaled * (n - 1) / scale
     direction = "up" if relative > 0.02 else \
         "down" if relative < -0.02 else "flat"
     change = None
@@ -358,8 +412,8 @@ def _anomalies(values: list[float]) -> list[dict]:
     q1 = ordered[len(ordered) // 4]
     q3 = ordered[(3 * len(ordered)) // 4]
     iqr = q3 - q1
-    mean = statistics.fmean(values)
-    stdev = statistics.pstdev(values)
+    mean = _safe_mean(values)
+    stdev = _safe_pstdev(values) or 0.0
     found = []
     for index, value in enumerate(values):
         zscore = abs(value - mean) / stdev if stdev else 0.0
@@ -532,6 +586,66 @@ def build_platform_report(*, data_dir: str | Path,
     return report
 
 
+_REPORT_SUFFIXES = {".txt", ".md", ".py", ".json", ".toml", ".yaml",
+                    ".yml", ".ini", ".log", ".xml", ".csv"}
+_REPORT_FORBIDDEN = {".git", ".venv", "venv", "node_modules",
+                     "__pycache__", ".env", "secrets", "credentials"}
+
+
+def _validate_report_output(output_path, root: Path) -> Path:
+    """Validate report target inside root BEFORE any mkdir.
+
+    Mirrors WriteApprovalGate.validate_write_target component rules
+    but tolerates not-yet-existing parent directories (submit_report
+    creates them); existing ancestors must be real directories, never
+    symlink/reparse points, so mkdir cannot escape the project.
+    Returns the parent directory to create.
+    """
+    if not isinstance(output_path, str) or not output_path \
+            or "\x00" in output_path or len(output_path) > 512 \
+            or output_path.startswith(("/", "\\")) \
+            or ":" in output_path:
+        raise ReadOnlyHandlerError(
+            "report output_path must be a project-relative path")
+    parts = output_path.replace("\\", "/").split("/")
+    for part in parts:
+        if (part in ("", ".", "..") or part.endswith((".", " "))
+                or part.startswith(".")
+                or part.rstrip(" .").casefold() in _REPORT_FORBIDDEN):
+            raise ReadOnlyHandlerError(
+                "report output_path component is not allowed")
+    if Path(parts[-1]).suffix.lower() not in _REPORT_SUFFIXES:
+        raise ReadOnlyHandlerError(
+            "report output_path file type is not allowed")
+    try:
+        base = root.resolve(strict=True)
+    except OSError:
+        raise ReadOnlyHandlerError(
+            "report root does not exist") from None
+    current = base
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break  # remaining parents will be created under base
+        except OSError:
+            raise ReadOnlyHandlerError(
+                "report output_path is not accessible") from None
+        if _is_reparse_point(info) or not current.is_dir():
+            raise ReadOnlyHandlerError(
+                "report output_path parent is not a real directory")
+    parent = base.joinpath(*parts[:-1]) if len(parts) > 1 else base
+    target = parent / parts[-1]
+    try:
+        if _is_reparse_point(target.lstat()):
+            raise ReadOnlyHandlerError(
+                "report output_path target is a symbolic link")
+    except FileNotFoundError:
+        pass
+    return parent
+
+
 def submit_report(*, root: str | Path = PROJECT_ROOT,
                   data_dir: str | Path | None = None,
                   output_path: str = "data/reports/platform_report.md",
@@ -541,10 +655,11 @@ def submit_report(*, root: str | Path = PROJECT_ROOT,
     from .write_approval import WriteApprovalGate
 
     root = Path(root)
+    # Scope check first: out-of-scope paths create no directories.
+    parent = _validate_report_output(output_path, root)
     data_dir = Path(data_dir) if data_dir else root / "data"
     content = build_platform_report(data_dir=data_dir, title=title)
     # 报告目录由本地工具创建；文件写入本身仍走审批门。
-    parent = root.joinpath(*output_path.replace("\\", "/").split("/")[:-1])
     parent.mkdir(parents=True, exist_ok=True)
     gate = WriteApprovalGate.from_config(
         root=root, db_path=data_dir / "approvals.sqlite3",

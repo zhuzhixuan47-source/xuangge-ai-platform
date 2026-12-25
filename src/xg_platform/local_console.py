@@ -42,6 +42,8 @@ ROOT = Path(__file__).resolve().parents[2]
 BIND_HOST = "127.0.0.1"
 MAX_BODY_BYTES = 64 * 1024
 MAX_CHAT_CHARS = 4000
+SOCKET_TIMEOUT_SECONDS = 30
+MAX_AUDIT_ENDPOINT_CHARS = 200
 TOKEN_HEADER = "X-XG-Token"
 CSRF_HEADER = "X-XG-Console"
 CONSOLE_AUDIT_FIELDS = ("audit_id", "at", "kind", "endpoint",
@@ -85,6 +87,7 @@ class ConsoleAudit:
             kind = "read"
         audit_id = str(uuid.uuid4())
         stamp = _now().isoformat()
+        endpoint = str(endpoint)[:MAX_AUDIT_ENDPOINT_CHARS]
         detail = str(detail)[:500]
         try:
             with self._lock, closing(sqlite3.connect(
@@ -426,7 +429,7 @@ class LocalConsoleServer:
                          else self.root / "data")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.token = token or secrets.token_urlsafe(32)
-        if len(self.token) < 16:
+        if not isinstance(self.token, str) or len(self.token) < 16:
             raise ConsoleError("console token too short")
         self.audit = ConsoleAudit(self.data_dir / "console_audit.sqlite3")
         self._chat_service = None
@@ -437,6 +440,9 @@ class LocalConsoleServer:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
             server_version = "XGConsole/1.0"
+            # Socket inactivity timeout: slow-loris clients cannot
+            # hold a handler thread (and its connection) forever.
+            timeout = SOCKET_TIMEOUT_SECONDS
 
             def log_message(self, *args):  # 不往 stderr 刷日志
                 pass
@@ -511,8 +517,11 @@ class LocalConsoleServer:
         if not provided and handler.command == "GET":
             values = query.get("token") or []
             provided = values[0] if values else ""
+        # Compare as bytes: compare_digest raises TypeError on
+        # non-ASCII str, which must be a 401, never a 500.
         return bool(provided) and hmac.compare_digest(
-            provided, self.token)
+            provided.encode("utf-8", "surrogatepass"),
+            self.token.encode("utf-8", "surrogatepass"))
 
     def _host_ok(self, handler) -> bool:
         host = (handler.headers.get("Host") or "").strip().lower()
@@ -633,7 +642,8 @@ class LocalConsoleServer:
         raw = handler.rfile.read(size) if size else b""
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError,
+                RecursionError):
             raise ConsoleError("invalid json body") from None
         if not isinstance(payload, dict):
             raise ConsoleError("json body must be an object")

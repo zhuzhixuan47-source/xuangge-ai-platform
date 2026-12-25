@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat as _stat
 import tempfile
 import uuid
 import zipfile
@@ -41,6 +42,9 @@ MANIFEST_NAME = "manifest.json"
 BACKUP_PREFIX = "xg-backup-"
 DEFAULT_KEEP = 7
 MAX_KEEP = 100
+MAX_BACKUP_ENTRIES = 1_000
+MAX_BACKUP_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_MANIFEST_BYTES = 1024 * 1024
 _ALLOWED_TOP = ("data", "config", "skills", "plugins")
 
 _SECRET_NAME = re.compile(
@@ -156,7 +160,7 @@ def create_backup(root: Path, backup_dir: Path | None = None, *,
     root = Path(root)
     if not root.is_dir():
         raise BackupError("平台根目录不存在")
-    if not 1 <= int(keep) <= MAX_KEEP:
+    if type(keep) is not int or not 1 <= keep <= MAX_KEEP:
         raise BackupError(f"keep 须在 1..{MAX_KEEP}")
     backup_dir = Path(backup_dir) if backup_dir else root / "data" / "backups"
     if backup_dir.is_symlink():
@@ -167,6 +171,9 @@ def create_backup(root: Path, backup_dir: Path | None = None, *,
     name = f"{BACKUP_PREFIX}{stamp}-{uuid.uuid4().hex[:6]}.zip"
     destination = backup_dir / name
     sources = collect_backup_sources(root)
+    folded = [arcname.casefold() for _src, arcname, _kind in sources]
+    if len(folded) != len(set(folded)):
+        raise BackupError("备份源含大小写碰撞路径，拒绝打包")
 
     staging = Path(tempfile.mkdtemp(prefix=".xg-backup-", dir=backup_dir))
     try:
@@ -210,41 +217,122 @@ def create_backup(root: Path, backup_dir: Path | None = None, *,
 
 
 def _validate_arcname(arcname: str) -> None:
+    if not isinstance(arcname, str) or not arcname:
+        raise BackupError(f"备份内路径不合法或属密钥类：{arcname!r}")
     pure = PurePosixPath(arcname)
-    if (not arcname or arcname.startswith("/") or "\\" in arcname
-            or ".." in pure.parts or pure.parts[0] not in _ALLOWED_TOP
-            or is_secret_name(pure.name)):
+    # Colon (drive/ADS), trailing dot/space (Win32 aliasing), empty or
+    # dot components and control chars are all refused per component.
+    bad_component = any(
+        part in ("", ".", "..") or part.endswith((".", " "))
+        or ":" in part
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in part)
+        for part in arcname.split("/"))
+    if (arcname.startswith("/") or "\\" in arcname or bad_component
+            or not pure.parts or pure.parts[0] not in _ALLOWED_TOP
+            or len(pure.parts) < 2 or is_secret_name(pure.name)):
         raise BackupError(f"备份内路径不合法或属密钥类：{arcname!r}")
 
 
-def _read_manifest(archive: zipfile.ZipFile) -> dict:
-    names = archive.namelist()
+def _is_link_or_junction(path: Path) -> bool:
+    """Symlink, Windows junction, or other reparse point."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if _stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    if attrs & getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction and isjunction(path))
+
+
+def _check_parent_chain(base: Path, parts) -> None:
+    """Existing ancestors under base must be real directories."""
+    current = Path(base)
+    for part in parts:
+        current = current / part
+        if _is_link_or_junction(current):
+            raise BackupError(
+                f"恢复父目录是符号链接/junction，拒绝：{current}")
+        if current.exists() and not current.is_dir():
+            raise BackupError(f"恢复父路径不是目录，拒绝：{current}")
+
+
+def _check_archive_caps(archive: zipfile.ZipFile) -> None:
+    """Zip-bomb guard from the central directory, before any read."""
+    infos = archive.infolist()
+    if len(infos) > MAX_BACKUP_ENTRIES:
+        raise BackupError(
+            f"备份条目数超上限（{len(infos)} > {MAX_BACKUP_ENTRIES}）")
+    total = sum(info.file_size for info in infos)
+    if total > MAX_BACKUP_TOTAL_BYTES:
+        raise BackupError(
+            f"备份总解压字节超上限（{total} > "
+            f"{MAX_BACKUP_TOTAL_BYTES}）")
+    names = [info.filename for info in infos]
     if len(names) != len(set(names)):
         raise BackupError("备份 zip 含重复条目")
+    folded = [name.casefold() for name in names]
+    if len(folded) != len(set(folded)):
+        raise BackupError("备份 zip 含大小写碰撞条目")
+
+
+def _read_entry_bounded(archive: zipfile.ZipFile, name: str,
+                        limit: int) -> bytes:
+    info = archive.getinfo(name)
+    if info.file_size > limit:
+        raise BackupError(f"备份条目超大小上限：{name}")
+    with archive.open(info) as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise BackupError(f"备份条目超大小上限：{name}")
+    return raw
+
+
+def _read_manifest(archive: zipfile.ZipFile) -> dict:
+    _check_archive_caps(archive)
+    names = archive.namelist()
     if MANIFEST_NAME not in names:
         raise BackupError("备份缺少 manifest.json 清单")
     try:
         manifest = json.loads(
-            archive.read(MANIFEST_NAME).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError) as exc:
+            _read_entry_bounded(
+                archive, MANIFEST_NAME, MAX_MANIFEST_BYTES)
+            .decode("utf-8"))
+    except BackupError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError,
+            RecursionError) as exc:
         raise BackupError("备份清单损坏") from exc
     if (not isinstance(manifest, dict)
             or manifest.get("backup_version") != BACKUP_VERSION
             or manifest.get("secrets_included") is not False
             or not isinstance(manifest.get("files"), list)):
         raise BackupError("备份清单版本/字段不合法")
+    if len(manifest["files"]) > MAX_BACKUP_ENTRIES:
+        raise BackupError("备份清单条目数超上限")
+    total = 0
     for entry in manifest["files"]:
         if (not isinstance(entry, dict)
                 or not isinstance(entry.get("arcname"), str)
                 or entry.get("kind") not in ("sqlite", "json")
                 or not isinstance(entry.get("sha256"), str)
-                or len(entry["sha256"]) != 64
-                or not isinstance(entry.get("size_bytes"), int)):
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+                or type(entry.get("size_bytes")) is not int
+                or entry["size_bytes"] < 0):
             raise BackupError("备份清单文件条目不合法")
         _validate_arcname(entry["arcname"])
+        total += entry["size_bytes"]
+        if total > MAX_BACKUP_TOTAL_BYTES:
+            raise BackupError("备份清单总字节超上限")
     listed = {e["arcname"] for e in manifest["files"]}
     if len(listed) != len(manifest["files"]):
         raise BackupError("备份清单含重复文件")
+    folded = [name.casefold() for name in listed]
+    if len(folded) != len(set(folded)):
+        raise BackupError("备份清单含大小写碰撞文件")
     extra = set(names) - listed - {MANIFEST_NAME}
     if extra:
         raise BackupError(
@@ -264,17 +352,34 @@ def verify_backup(zip_path: Path) -> dict:
                 "issues": ["备份文件不存在或为符号链接"]}
     try:
         with zipfile.ZipFile(zip_path) as archive:
+            # Caps first: testzip/read must never inflate a zip bomb.
+            manifest = _read_manifest(archive)
             bad = archive.testzip()
             if bad:
                 issues.append(f"zip CRC 损坏：{bad}")
-            manifest = _read_manifest(archive)
             for entry in manifest["files"]:
-                raw = archive.read(entry["arcname"])
-                if len(raw) != entry["size_bytes"]:
+                # Stream-hash: a tampered (larger) entry is reported
+                # as size/sha mismatch without loading it whole; the
+                # archive caps already bound total inflated bytes.
+                digest = hashlib.sha256()
+                size = 0
+                with archive.open(entry["arcname"]) as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > MAX_BACKUP_TOTAL_BYTES:
+                            raise BackupError(
+                                "备份条目解压字节超上限："
+                                f"{entry['arcname']}")
+                        digest.update(chunk)
+                if size != entry["size_bytes"]:
                     issues.append(f"{entry['arcname']} 大小不匹配")
-                if _sha256_bytes(raw) != entry["sha256"]:
+                if digest.hexdigest() != entry["sha256"]:
                     issues.append(f"{entry['arcname']} sha256 不匹配")
-    except (zipfile.BadZipFile, BackupError, OSError) as exc:
+    except (zipfile.BadZipFile, BackupError, OSError,
+            RuntimeError) as exc:
         return {"ok": False, "path": str(zip_path), "files": [],
                 "issues": [str(exc)]}
     return {"ok": not issues, "path": str(zip_path),
@@ -292,9 +397,17 @@ def _extract_verified(zip_path: Path, target: Path) -> dict:
     with zipfile.ZipFile(zip_path) as archive:
         for entry in report["manifest"]["files"]:
             _validate_arcname(entry["arcname"])
-            dest = target.joinpath(*PurePosixPath(entry["arcname"]).parts)
+            parts = PurePosixPath(entry["arcname"]).parts
+            _check_parent_chain(target, parts[:-1])
+            dest = target.joinpath(*parts)
+            if _is_link_or_junction(dest):
+                raise BackupError(
+                    f"解压目标是符号链接/junction，拒绝："
+                    f"{entry['arcname']}")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            raw = archive.read(entry["arcname"])
+            _check_parent_chain(target, parts[:-1])
+            raw = _read_entry_bounded(
+                archive, entry["arcname"], entry["size_bytes"])
             with dest.open("xb") as handle:
                 handle.write(raw)
                 handle.flush()
@@ -322,7 +435,7 @@ def _check_extracted(target: Path, manifest: dict) -> dict:
                 json.loads(path.read_text(encoding="utf-8"))
                 json_ok.append(entry["arcname"])
             except (OSError, UnicodeDecodeError,
-                    json.JSONDecodeError) as exc:
+                    json.JSONDecodeError, RecursionError) as exc:
                 issues.append(
                     f"{entry['arcname']} JSON 解析失败 "
                     f"{type(exc).__name__}")
@@ -344,8 +457,8 @@ def restore_drill(zip_path: Path,
         # mkdtemp 已建目录；演练要求空目录即可
     else:
         target = Path(target_dir)
-        if target.is_symlink():
-            raise BackupError("演练目录不能是符号链接")
+        if _is_link_or_junction(target):
+            raise BackupError("演练目录不能是符号链接/junction")
         if target.exists() and any(target.iterdir()):
             raise BackupError("演练目录必须不存在或为空目录")
         target.mkdir(parents=True, exist_ok=True)
@@ -385,14 +498,23 @@ def restore_backup(zip_path: Path, root: Path, *,
             parts = PurePosixPath(entry["arcname"]).parts
             source = staging.joinpath(*parts)
             dest = root.joinpath(*parts)
-            if dest.is_symlink():
+            # Parent chain first: a symlinked/junction parent would
+            # redirect the write outside the project root.
+            _check_parent_chain(root, parts[:-1])
+            if _is_link_or_junction(dest):
                 raise BackupError(
-                    f"恢复目标是符号链接，拒绝：{entry['arcname']}")
+                    f"恢复目标是符号链接/junction，拒绝："
+                    f"{entry['arcname']}")
             dest.parent.mkdir(parents=True, exist_ok=True)
+            _check_parent_chain(root, parts[:-1])
             if entry["kind"] == "sqlite":
                 for suffix in _SIDECAR_SUFFIXES:
                     sidecar = dest.with_name(dest.name + suffix)
-                    if sidecar.is_file() and not sidecar.is_symlink():
+                    if _is_link_or_junction(sidecar):
+                        raise BackupError(
+                            f"恢复目标侧车是符号链接/junction，"
+                            f"拒绝：{sidecar.name}")
+                    if sidecar.is_file():
                         sidecar.unlink()
             tmp = dest.with_name(f".{dest.name}.restore-{uuid.uuid4().hex[:8]}")
             shutil.copyfile(source, tmp)
@@ -439,6 +561,13 @@ def plan_cleanup(root: Path, *, now: datetime | None = None,
                  alert_retention_days: int = 90,
                  temp_retention_days: int = 7) -> dict:
     """清理计划（只读统计）：过期记忆/旧审计/旧告警/临时文件。"""
+    for name, days in (
+            ("audit_retention_days", audit_retention_days),
+            ("alert_retention_days", alert_retention_days),
+            ("temp_retention_days", temp_retention_days)):
+        if type(days) is not int or not 0 <= days <= 36_500:
+            raise BackupError(
+                f"{name} 须为 0..36500 的整数天数（负保留期拒绝）")
     root = Path(root)
     data_dir = root / "data"
     moment = now or _now()

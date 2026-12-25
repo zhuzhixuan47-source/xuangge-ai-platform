@@ -16,6 +16,7 @@ Listener/SCM。
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import uuid
@@ -97,12 +98,26 @@ class AgentMemoryStore:
             raise ValueError("memory content must not be empty")
         if len(content) > 20_000:
             raise ValueError("memory content exceeds size limit")
-        if not 0.0 <= importance <= 1.0:
+        if isinstance(importance, bool) \
+                or not isinstance(importance, (int, float)) \
+                or not math.isfinite(importance) \
+                or not 0.0 <= importance <= 1.0:
             raise ValueError("importance must be within [0, 1]")
-        tags = tags or []
-        if len(tags) > 30 or not all(
-                isinstance(t, str) and t.strip() for t in tags):
-            raise ValueError("tags must be non-empty strings")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a non-empty string")
+        if ttl_days is not None and (
+                isinstance(ttl_days, bool)
+                or not isinstance(ttl_days, (int, float))
+                or not math.isfinite(ttl_days)):
+            raise ValueError("ttl_days must be a finite number")
+        # A bare string must not be split into per-character tags.
+        if tags is None:
+            tags = []
+        if not isinstance(tags, (list, tuple)) or len(tags) > 30 \
+                or not all(isinstance(t, str) and t.strip()
+                           and len(t) <= 128 for t in tags):
+            raise ValueError("tags must be a list of non-empty strings")
+        tags = list(tags)
         moment = now or _now()
         expires = (moment + timedelta(days=ttl_days)).isoformat() \
             if ttl_days is not None else None
@@ -124,8 +139,18 @@ class AgentMemoryStore:
                limit: int = 5, now: datetime | None = None,
                min_score: float = 0.0) -> list[MemoryRecord]:
         """关键词+标签+重要性评分召回；过期记忆不召回并顺手清理。"""
-        if not 1 <= limit <= 50:
+        if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
+        if query is not None and not isinstance(query, str):
+            raise ValueError("query must be a string")
+        if tags is not None and (
+                not isinstance(tags, (list, tuple))
+                or not all(isinstance(t, str) for t in tags)):
+            raise ValueError("tags must be a list of strings")
+        if isinstance(min_score, bool) \
+                or not isinstance(min_score, (int, float)) \
+                or not math.isfinite(min_score):
+            raise ValueError("min_score must be a finite number")
         moment = now or _now()
         self.purge_expired(now=moment)
         query_tokens = _tokens(query or "")
@@ -134,7 +159,10 @@ class AgentMemoryStore:
             rows = db.execute("SELECT * FROM agent_memories").fetchall()
             scored: list[MemoryRecord] = []
             for row in rows:
-                row_tags = tuple(json.loads(row["tags_json"]))
+                decoded = self._decode_row(row)
+                if decoded is None:
+                    continue  # corrupt row: skip, never sink recall
+                row_tags = decoded
                 overlap = len(query_tokens & _tokens(row["content"]))
                 tag_hits = len(wanted_tags
                                & {t.casefold() for t in row_tags})
@@ -159,6 +187,25 @@ class AgentMemoryStore:
             db.commit()
         return top
 
+    @staticmethod
+    def _decode_row(row) -> tuple[str, ...] | None:
+        """Tags tuple for a healthy row, None for a corrupt row."""
+        try:
+            tags = json.loads(row["tags_json"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(tags, list) or not all(
+                isinstance(t, str) for t in tags):
+            return None
+        if not isinstance(row["content"], str) \
+                or not isinstance(row["id"], str) \
+                or not isinstance(row["source"], str) \
+                or isinstance(row["importance"], bool) \
+                or not isinstance(row["importance"], (int, float)) \
+                or not math.isfinite(row["importance"]):
+            return None
+        return tuple(tags)
+
     def purge_expired(self, *, now: datetime | None = None) -> int:
         moment = (now or _now()).isoformat()
         with closing(self._connect()) as db:
@@ -175,18 +222,25 @@ class AgentMemoryStore:
 
     def recent(self, limit: int = 10) -> list[MemoryRecord]:
         """最近沉淀的记忆（不计召回、不改访问计数）。"""
-        if not 1 <= limit <= 50:
+        if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
         with closing(self._connect()) as db:
             rows = db.execute(
                 "SELECT * FROM agent_memories ORDER BY created_at DESC, "
-                "id DESC LIMIT ?", (limit,)).fetchall()
-        return [MemoryRecord(
-            memory_id=row["id"], content=row["content"],
-            tags=tuple(json.loads(row["tags_json"])),
-            importance=float(row["importance"]), source=row["source"],
-            created_at=row["created_at"],
-            expires_at=row["expires_at"]) for row in rows]
+                "id DESC LIMIT ?", (limit * 4,)).fetchall()
+        records = []
+        for row in rows:
+            tags = self._decode_row(row)
+            if tags is None:
+                continue  # corrupt row: skip, never sink the listing
+            records.append(MemoryRecord(
+                memory_id=row["id"], content=row["content"],
+                tags=tags, importance=float(row["importance"]),
+                source=row["source"], created_at=row["created_at"],
+                expires_at=row["expires_at"]))
+            if len(records) >= limit:
+                break
+        return records
 
 
 # ------------------------------------------------------------ 任务信封

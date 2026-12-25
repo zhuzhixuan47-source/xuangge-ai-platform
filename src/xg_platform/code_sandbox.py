@@ -41,21 +41,35 @@ MAX_TEST_TIMEOUT_SECONDS = 25
 DEFAULT_TEST_TIMEOUT_SECONDS = 25
 
 # 纯计算模块 allowlist；其余导入（含 os/sys/subprocess/socket/
-# pathlib/io/ctypes/importlib）静态拒绝。
+# pathlib/io/ctypes/importlib）静态拒绝。operator/string 已移除
+# （安全审计 A）：operator.attrgetter/itemgetter/methodcaller 与
+# string.Formatter.get_field/format_field 是绕过下划线属性禁令的
+# 间接属性访问通道（如 attrgetter("__class__")、
+# Formatter().format("{0.__class__}", x)）。
 ALLOWED_IMPORTS = frozenset({
     "math", "statistics", "random", "json", "re", "datetime",
     "collections", "itertools", "functools", "decimal", "fractions",
-    "string", "textwrap", "unicodedata", "heapq", "bisect", "array",
-    "calendar", "numbers", "operator",
+    "textwrap", "unicodedata", "heapq", "bisect", "array",
+    "calendar", "numbers",
 })
 DENIED_NAMES = frozenset({
     "open", "eval", "exec", "compile", "__import__", "input",
     "globals", "locals", "vars", "getattr", "setattr", "delattr",
-    "breakpoint", "exit", "quit", "help", "memoryview", "object",
-    "format",
+    "hasattr", "breakpoint", "exit", "quit", "help", "memoryview",
+    "object", "format", "format_map",
     "super", "type", "classmethod", "staticmethod", "property",
+    # Indirect attribute/item access, however it is spelled or
+    # reached (import alias, attribute, or bare name).
+    "attrgetter", "itemgetter", "methodcaller",
+    "Formatter", "get_field", "format_field", "vformat",
+    "getattribute", "mro", "subclasses",
 })
+# Attribute spellings of the same indirect-access channels; checked
+# in addition to the blanket underscore-attribute ban.
+DENIED_ATTRIBUTES = DENIED_NAMES
 _TEST_PATH_RE = re.compile(r"^tests/test_[A-Za-z0-9_]+\.py$")
+# Submodules of allowlisted roots that reach stdin/filesystem helpers.
+_DENIED_SUBMODULES = frozenset({"json.tool"})
 
 
 class SandboxRejectedError(ValueError):
@@ -124,12 +138,14 @@ def validate_code(code: str) -> str:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root not in ALLOWED_IMPORTS:
+                if root not in ALLOWED_IMPORTS \
+                        or alias.name in _DENIED_SUBMODULES:
                     raise SandboxRejectedError(
                         f"import of {alias.name!r} is not allowlisted")
         elif isinstance(node, ast.ImportFrom):
             root = (node.module or "").split(".")[0]
-            if node.level or root not in ALLOWED_IMPORTS:
+            if node.level or root not in ALLOWED_IMPORTS \
+                    or node.module in _DENIED_SUBMODULES:
                 raise SandboxRejectedError(
                     f"import from {node.module!r} is not allowlisted")
             for alias in node.names:
@@ -143,7 +159,7 @@ def validate_code(code: str) -> str:
                     f"name {node.id!r} is denied in the sandbox")
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_") \
-                    or node.attr in ("format", "format_map"):
+                    or node.attr in DENIED_ATTRIBUTES:
                 raise SandboxRejectedError(
                     f"attribute {node.attr!r} is denied in the sandbox")
         elif isinstance(node, ast.arg):
@@ -179,7 +195,17 @@ _real_write = sys.stdout.write
 def _audit(event, args):
     if event in ("socket.connect", "socket.bind", "socket.getaddrinfo",
                  "subprocess.Popen", "os.system", "os.exec", "os.spawn",
-                 "os.fork", "ctypes.dlopen", "ctypes.dlsym"):
+                 "os.fork", "os.posix_spawn", "os.kill",
+                 # Deletion / rename / link / metadata mutation: even
+                 # if sandbox code somehow obtains os, it cannot
+                 # remove, rename, replace, link or truncate files.
+                 # (os.replace/os.unlink report as os.rename/os.remove
+                 # on CPython; listed anyway for other versions.)
+                 "os.remove", "os.unlink", "os.rename", "os.replace",
+                 "os.rmdir", "os.mkdir", "os.symlink", "os.link",
+                 "os.truncate", "os.chmod", "os.chown",
+                 "os.putenv", "os.unsetenv") \
+            or event.startswith("ctypes."):
         raise PermissionError("blocked in sandbox: " + event)
     if event == "open":
         mode = args[1] if len(args) > 1 else None

@@ -21,6 +21,8 @@ from typing import Any
 
 MAX_CONTENT_CHARS = 100_000
 MAX_TITLE_CHARS = 300
+MAX_LIKE_SCAN_ROWS = 1_000
+MAX_LIKE_CONTENT_CHARS = 20_000
 _SOURCE_TYPES = frozenset({"web", "document", "manual"})
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[一-鿿]")
 
@@ -97,13 +99,22 @@ class KnowledgeBase:
             source_type: str = "manual", summary: str = "",
             fetched_at: str | None = None) -> int:
         """入库一条知识，返回 doc_id；同来源同内容去重。"""
-        if source_type not in _SOURCE_TYPES:
+        if not isinstance(source_type, str) \
+                or source_type not in _SOURCE_TYPES:
             raise ValueError(f"source_type must be one of {_SOURCE_TYPES}")
         if not isinstance(source, str) or not source.strip() \
                 or len(source) > 2048:
             raise ValueError("source is required (URL or document label)")
         if not isinstance(content, str) or not content.strip():
             raise ValueError("content must not be empty")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        if summary is not None and not isinstance(summary, str):
+            raise ValueError("summary must be a string")
+        if fetched_at is not None and (
+                not isinstance(fetched_at, str)
+                or not fetched_at.strip() or len(fetched_at) > 64):
+            raise ValueError("fetched_at must be a bounded string")
         content = content[:MAX_CONTENT_CHARS]
         title = (title or "").strip()[:MAX_TITLE_CHARS]
         summary = (summary or " ".join(content.split())[:1000])[:2000]
@@ -156,7 +167,9 @@ class KnowledgeBase:
 
     # ---------------------------------------------------------- 检索
     def search(self, query: str, *, limit: int = 5) -> list[KnowledgeHit]:
-        if not 1 <= limit <= 50:
+        if not isinstance(query, str):
+            raise ValueError("query must be a string")
+        if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
         tokens = _tokens(query)
         if not tokens:
@@ -196,18 +209,29 @@ class KnowledgeBase:
         scored: list[KnowledgeHit] = []
         with closing(sqlite3.connect(self.db_path)) as db:
             db.row_factory = sqlite3.Row
+            # Bounded fallback scan: newest rows only, truncated
+            # content, so a huge/corrupt DB cannot exhaust memory.
             rows = db.execute(
-                "SELECT doc_id, title, source, source_type, content, "
-                "summary, fetched_at FROM knowledge_docs").fetchall()
+                "SELECT doc_id, title, source, source_type, "
+                "substr(content, 1, ?) AS content, "
+                "substr(summary, 1, 500) AS summary, fetched_at "
+                "FROM knowledge_docs "
+                "ORDER BY fetched_at DESC, doc_id DESC LIMIT ?",
+                (MAX_LIKE_CONTENT_CHARS, MAX_LIKE_SCAN_ROWS)).fetchall()
         for row in rows:
+            if not isinstance(row["title"], str) \
+                    or not isinstance(row["content"], str):
+                continue  # corrupt row: skip, never sink the search
             haystack = f"{row['title']}\n{row['content']}".casefold()
             score = sum(haystack.count(token) for token in tokens)
             if score:
+                summary = row["summary"] \
+                    if isinstance(row["summary"], str) else ""
                 scored.append(KnowledgeHit(
                     doc_id=row["doc_id"], title=row["title"],
                     source=row["source"],
                     source_type=row["source_type"],
-                    snippet=row["summary"][:500],
+                    snippet=summary[:500],
                     fetched_at=row["fetched_at"], score=float(score)))
         scored.sort(key=lambda hit: (-hit.score, hit.doc_id))
         return scored[:limit]
@@ -219,7 +243,7 @@ class KnowledgeBase:
                 "SELECT COUNT(*) FROM knowledge_docs").fetchone()[0])
 
     def recent(self, limit: int = 5) -> list[dict]:
-        if not 1 <= limit <= 50:
+        if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
         with closing(sqlite3.connect(self.db_path)) as db:
             db.row_factory = sqlite3.Row

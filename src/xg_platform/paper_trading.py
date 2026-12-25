@@ -88,6 +88,12 @@ class PendingOrder:
     leverage: float
     reduce_only: bool = False
 
+    def __post_init__(self) -> None:
+        # A persisted/tampered "false" string is truthy in Python and
+        # must never become a reduce_only exemption; fail closed.
+        if type(self.reduce_only) is not bool:
+            raise ValueError("reduce_only must be bool")
+
 
 @dataclass(frozen=True)
 class Fill:
@@ -182,6 +188,9 @@ class PaperAccount:
         if order_type not in ("market", "limit", "stop_loss",
                               "take_profit"):
             raise self._reject("unknown order_type", order_type=order_type)
+        if type(reduce_only) is not bool:
+            raise self._reject("reduce_only must be bool",
+                               reduce_only=repr(reduce_only))
         if not qty > 0 or not math.isfinite(qty):
             raise self._reject("qty must be positive", qty=qty)
         if not 1 <= leverage <= self.limits.max_leverage:
@@ -202,7 +211,21 @@ class PaperAccount:
             raise self._reject(
                 f"order notional {notional:.2f} exceeds single-order cap "
                 f"{self.limits.max_order_notional}", notional=notional)
-        opening = not reduce_only and not self._is_reducing(symbol, side, qty)
+        # reduce_only is judged against the actual position, never
+        # trusted as a label: with no position, on the same side, or
+        # for more than the position holds, a reduce_only order would
+        # open/flip exposure and is refused outright. This also seals
+        # the kill-switch / circuit-breaker bypass the flag used to
+        # grant to opening orders.
+        reducing = self._is_reducing(symbol, side, qty)
+        if reduce_only and not reducing:
+            raise self._reject(
+                "reduce_only order does not reduce the current "
+                "position (no position, wrong side, or qty exceeds "
+                "position); opening/flipping via reduce_only refused",
+                symbol=symbol, side=side, qty=qty)
+        # Opening is a property of the position effect, not the flag.
+        opening = not reducing
         if opening:
             if self.kill_active():
                 raise self._reject("kill switch engaged; new orders halted")
@@ -241,7 +264,8 @@ class PaperAccount:
         pos = self.positions.get(symbol)
         if pos is None or pos.qty == 0:
             return False
-        return (pos.qty > 0) != (side == "buy") and qty <= abs(pos.qty)
+        return (pos.qty > 0) != (side == "buy") \
+            and qty <= abs(pos.qty) + 1e-12
 
     def _fill(self, order_id: str, symbol: str, side: str, qty: float,
               leverage: float, *, maker: bool = False,
@@ -319,14 +343,39 @@ class PaperAccount:
             if order.symbol != symbol or not self._triggered(order, price):
                 still_pending.append(order)
                 continue
-            if not order.reduce_only and not self._is_reducing(
-                    symbol, order.side, order.qty) and (
-                    self.kill_active() or self.circuit_open()):
-                self._audit("risk_rejected",
-                            reason="pending opening order blocked by "
-                                   "kill switch / circuit breaker",
-                            order_id=order.order_id)
+            # Re-judge at trigger time against the position as it is
+            # NOW: a reduce_only order whose position has since closed
+            # or shrunk (e.g. an earlier pending order filled first)
+            # must not open/flip, and an opening/flipping pending
+            # order faces kill switch / circuit breaker / caps again
+            # regardless of how it was labelled at placement.
+            reducing = self._is_reducing(symbol, order.side, order.qty)
+            if order.reduce_only and not reducing:
+                self._audit(
+                    "risk_rejected",
+                    reason="pending reduce_only order no longer "
+                           "reduces the current position; dropped "
+                           "instead of opening/flipping",
+                    order_id=order.order_id)
                 continue  # dropped, not kept
+            if not reducing:
+                trigger_notional = order.qty * price
+                blocked_reason = None
+                if self.kill_active() or self.circuit_open():
+                    blocked_reason = ("pending opening order blocked by "
+                                      "kill switch / circuit breaker")
+                elif self.total_notional() + trigger_notional \
+                        > self.limits.max_total_notional:
+                    blocked_reason = ("pending opening order exceeds "
+                                      "total notional cap at trigger")
+                elif trigger_notional / order.leverage \
+                        > self.equity() - self.used_margin():
+                    blocked_reason = ("pending opening order exceeds "
+                                      "free margin at trigger")
+                if blocked_reason is not None:
+                    self._audit("risk_rejected", reason=blocked_reason,
+                                order_id=order.order_id)
+                    continue  # dropped, not kept
             fills.append(self._fill(
                 order.order_id, symbol, order.side, order.qty,
                 order.leverage, maker=order.order_type == "limit",

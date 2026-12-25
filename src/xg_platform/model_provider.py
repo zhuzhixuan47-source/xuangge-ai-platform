@@ -1,6 +1,7 @@
 """可插拔模型接口的本地安全骨架；当前仅提供 Mock，不发起网络请求。"""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -17,15 +18,24 @@ class ProviderConfig:
     def __post_init__(self) -> None:
         if self.provider != "mock":
             raise ValueError("Only the local mock provider is enabled")
-        if not isinstance(self.model, str) or not self.model.strip():
-            raise ValueError("Model name must not be empty")
-        if not 0 < self.timeout_seconds <= 120:
+        if not isinstance(self.model, str) or not self.model.strip() \
+                or len(self.model) > 256 \
+                or any(ord(ch) < 32 or ord(ch) == 127
+                       for ch in self.model):
+            raise ValueError("Model name must be a bounded clean string")
+        if isinstance(self.timeout_seconds, bool) \
+                or not isinstance(self.timeout_seconds, (int, float)) \
+                or not math.isfinite(self.timeout_seconds) \
+                or not 0 < self.timeout_seconds <= 120:
             raise ValueError("timeout_seconds must be between 0 and 120")
-        if not 1 <= self.max_requests <= 10_000:
+        if type(self.max_requests) is not int \
+                or not 1 <= self.max_requests <= 10_000:
             raise ValueError("max_requests must be between 1 and 10000")
-        if not 1 <= self.max_prompt_chars <= 100_000:
+        if type(self.max_prompt_chars) is not int \
+                or not 1 <= self.max_prompt_chars <= 100_000:
             raise ValueError("max_prompt_chars must be between 1 and 100000")
-        if not 1 <= self.max_output_chars <= 50_000:
+        if type(self.max_output_chars) is not int \
+                or not 1 <= self.max_output_chars <= 50_000:
             raise ValueError("max_output_chars must be between 1 and 50000")
 
 
@@ -91,13 +101,28 @@ class ProviderManager:
             raise TypeError("Provider returned an invalid response")
         if not isinstance(response.text, str):
             raise TypeError("Provider response text must be a string")
+        if not isinstance(response.provider, str) \
+                or not isinstance(response.model, str):
+            raise TypeError("Provider response identity must be strings")
+        usage = response.usage
+        if usage is None:
+            usage = {}
+        if not isinstance(usage, dict) or not all(
+                isinstance(key, str) and type(value) is int
+                for key, value in usage.items()):
+            raise TypeError("Provider response usage must be int counts")
         if len(response.text) > self.config.max_output_chars:
             return ModelResponse(
                 text=response.text[: self.config.max_output_chars],
                 provider=response.provider,
                 model=response.model,
-                usage={**response.usage, "output_chars": self.config.max_output_chars},
+                usage={**usage,
+                       "output_chars": self.config.max_output_chars},
             )
+        if usage is not response.usage:
+            return ModelResponse(
+                text=response.text, provider=response.provider,
+                model=response.model, usage=usage)
         return response
 
     def budget_status(self) -> dict[str, int]:

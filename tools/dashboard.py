@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -47,20 +48,68 @@ def _esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
-def _num(value, digits: int = 2) -> str:
-    if value is None:
-        return "-"
+def _finite_float(value) -> float | None:
+    """Coerce untrusted stored data to a finite float, else None.
+
+    Stored values (SQLite/JSON) may be strings holding markup; numeric
+    fields must never be interpolated raw (stored XSS) nor crash the
+    render. Booleans and non-finite values are not valid numbers here.
+    """
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return f"{float(value):,.{digits}f}"
-    except (TypeError, ValueError):
-        return _esc(value)
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
-def _pct(value) -> str:
-    if value is None:
+def _num(value, digits: int = 2) -> str:
+    number = _finite_float(value)
+    if number is None:
         return "-"
-    cls = "pos" if float(value) > 0 else "neg" if float(value) < 0 else ""
-    return f'<span class="{cls}">{float(value):+.2f}%</span>'
+    return f"{number:,.{digits}f}"
+
+
+def _count(value) -> str:
+    """Integer count display; non-numeric stored values degrade to '-'."""
+    number = _finite_float(value)
+    if number is None:
+        return "-"
+    return f"{int(number):,}"
+
+
+def _text(value, limit: int | None = None) -> str:
+    text = "" if value is None else str(value)
+    return _esc(text[:limit] if limit else text)
+
+
+def _len(value) -> str:
+    try:
+        return _count(len(value))
+    except TypeError:
+        return "-"
+
+
+def _pct_points(value) -> str:
+    """Percent-points input (12.3 means 12.3%): paper/backtest returns."""
+    number = _finite_float(value)
+    if number is None:
+        return "-"
+    cls = "pos" if number > 0 else "neg" if number < 0 else ""
+    return f'<span class="{cls}">{number:+.2f}%</span>'
+
+
+def _pct_frac(value) -> str:
+    """Fraction input (0.5 means 50.0%): evaluation success/pass rates."""
+    number = _finite_float(value)
+    if number is None:
+        return "—"
+    return f"{number:.1%}"
+
+
+# Back-compat alias: the fraction form was the surviving definition.
+_pct = _pct_frac  # alias, not a redefinition
 
 
 def _badge(on: bool, on_text: str = "已启用",
@@ -366,7 +415,7 @@ def collect_dashboard(data_dir: Path | None = None,
 
 # ------------------------------------------------------------------- svg
 def _sparkline(values, width=120, height=28):
-    vals=[float(v) for v in values if v is not None]
+    vals=[n for v in values if (n:=_finite_float(v)) is not None]
     if len(vals)<2: return ""
     lo,hi=min(vals),max(vals); span=(hi-lo) or 1.0
     pts=" ".join(f"{i*(width-4)/(len(vals)-1)+2:.1f},{2+(hi-v)/span*(height-4):.1f}" for i,v in enumerate(vals))
@@ -378,7 +427,9 @@ def _sparkline(values, width=120, height=28):
 
 def price_curve_svg(candles, width: int = 720, height: int = 200) -> str:
     """Inline SVG price curve: grid, gradient-look fill, glowing stroke."""
-    closes = [c.close for c in candles]
+    closes = [n for c in candles
+              if (n := _finite_float(getattr(c, "close", None)))
+              is not None]
     if len(closes) < 2:
         return ""
     step = max(1, len(closes) // 240)
@@ -532,7 +583,7 @@ def _status_section(status: dict) -> str:
     okx = comp["okx_readonly"]
     creds = okx["credential_env_present"]
     cards = [
-        _kv("测试基线（静态计数）", f"{tests['static_test_count']} 例"),
+        _kv("测试基线（静态计数）", f"{_count(tests['static_test_count'])} 例"),
         _kv("最近记录基线（Windows）",
             _esc(tests["last_recorded_windows_baseline"] or "无记录")),
         _kv("Guardian 模块", _badge(guardian["modules_present"],
@@ -551,7 +602,7 @@ def _status_section(status: dict) -> str:
             + _badge(provider["api_key_env_present"], "存在", "不存在")),
         _kv("OKX 只读骨架",
             _badge(okx["transport_enabled"], "传输已启用", "传输未启用")
-            + f"<br>只读端点 {len(okx['allowlisted_get_endpoints'])} 个"
+            + f"<br>只读端点 {_len(okx['allowlisted_get_endpoints'])} 个"
             f" · 写端点代码层硬拒绝<br>凭据环境变量 "
             + _badge(all(creds.values()), "齐全", "未设置")),
         _kv("OKX 闭环工具（okx.query）",
@@ -582,13 +633,16 @@ def _paper_section(accounts: list[dict]) -> str:
                 f'读取失败（{_esc(account["error"])}），已跳过。</p>')
             continue
         s = account["status"]
-        pnl = s["equity"] - s["initial_cash"]
+        equity = _finite_float(s.get("equity"))
+        initial = _finite_float(s.get("initial_cash"))
+        pnl = (equity - initial) if equity is not None \
+            and initial is not None else None
         cards = [
             _kv("账户", _esc(account["name"])),
             _kv("权益", _num(s["equity"])),
             _kv("初始资金", _num(s["initial_cash"])),
-            _kv("总盈亏", _pct(pnl / s["initial_cash"] * 100
-                               if s["initial_cash"] else None)
+            _kv("总盈亏", _pct_points(pnl / initial * 100
+                               if pnl is not None and initial else None)
                 + f" ({_num(pnl)})"),
             _kv("已实现盈亏", _num(s["realized_pnl"])),
             _kv("手续费", _num(s["fees_paid"])),
@@ -636,17 +690,18 @@ def _backtest_section(backtests: list[dict]) -> str:
         rows = "".join(
             "<tr>"
             f"<td>{_esc(r['strategy'])}</td>"
-            f"<td>{_pct(r['total_return_pct'])}</td>"
+            f"<td>{_pct_points(r['total_return_pct'])}</td>"
             f"<td>{_num(r['max_drawdown_pct'])}"
-            f"{'%' if r['max_drawdown_pct'] is not None else ''}</td>"
-            f"<td>{r['trades']}</td><td>{_num(r['win_rate_pct'], 1)}%</td>"
+            f"{'%' if _finite_float(r['max_drawdown_pct']) is not None else ''}</td>"
+            f"<td>{_count(r['trades'])}</td><td>{_num(r['win_rate_pct'], 1)}"
+            f"{'%' if _finite_float(r['win_rate_pct']) is not None else ''}</td>"
             f"<td>{_num(r['fees_paid'])}</td>"
-            f"<td>{r['risk_rejections']}</td>"
+            f"<td>{_count(r['risk_rejections'])}</td>"
             f"<td>{_num(r['final_equity'])}</td></tr>"
             for r in entry["rows"])
         blocks.append(
             f"<h3>{_esc(meta.get('inst_id') or entry['file'])} "
-            f"{_esc(meta.get('bar') or '')} · {len(entry['candles'])} 根"
+            f"{_esc(meta.get('bar') or '')} · {_len(entry['candles'])} 根"
             f" K 线 · 单笔数量 {_num(entry['qty'], 6)}"
             f"（名义约 {_num(TARGET_NOTIONAL, 0)}）</h3>"
             f'<p class="empty">来源 {_esc(meta.get("source"))} · '
@@ -675,21 +730,21 @@ def _agents_section(agents: dict) -> str:
                 _esc(p) for p in role["permissions"])
             + "</code>" + note))
     summary_cards = [
-        _kv("记忆条数", f"{agents['memory_count']} 条"),
-        _kv("待审批写请求", f"{agents['pending_approvals']} 条"
+        _kv("记忆条数", f"{_count(agents['memory_count'])} 条"),
+        _kv("待审批写请求", f"{_count(agents['pending_approvals'])} 条"
             + ("（决定用 tools/approvals.py）"
-               if agents["pending_approvals"] else "")),
-        _kv("定时巡检", f"{len(agents['scheduled_jobs'])} 个任务 · "
-            f"未确认告警 {agents['unacknowledged_alerts']} 条"),
+               if _finite_float(agents["pending_approvals"]) else "")),
+        _kv("定时巡检", f"{_len(agents['scheduled_jobs'])} 个任务 · "
+            f"未确认告警 {_count(agents['unacknowledged_alerts'])} 条"),
     ]
     block = ('<div class="grid">' + "".join(role_cards) + "</div>"
              '<div class="grid" style="margin-top:12px">'
              + "".join(summary_cards) + "</div>")
     if agents["approval_requests"]:
         rows = "".join(
-            f"<tr><td>{_esc(r['request_id'][:13])}…</td>"
+            f"<tr><td>{_text(r['request_id'], 13)}…</td>"
             f"<td>{_esc(r['agent_id'])}</td><td>{_esc(r['path'])}</td>"
-            f"<td>{_esc(r['expires_at'][:19])}</td></tr>"
+            f"<td>{_text(r['expires_at'], 19)}</td></tr>"
             for r in agents["approval_requests"])
         block += ('<h3>待审批</h3><div class="tablewrap"><table>'
                   "<tr><th>请求</th><th>智能体</th><th>目标</th>"
@@ -698,9 +753,9 @@ def _agents_section(agents: dict) -> str:
         rows = "".join(
             "<tr>"
             f"<td>{_esc(j['name'])}</td>"
-            f"<td>{'每 ' + str(j['interval_seconds']) + 's' if j['schedule_type'] == 'interval' else '每日 ' + _esc(j['daily_time'])}</td>"
+            f"<td>{'每 ' + _count(j['interval_seconds']) + 's' if j['schedule_type'] == 'interval' else '每日 ' + _esc(j['daily_time'])}</td>"
             f"<td>{'启用' if j['enabled'] else '停用'}</td>"
-            f"<td>{_esc(j['next_run_at'][:19])}</td>"
+            f"<td>{_text(j['next_run_at'], 19)}</td>"
             f"<td>{_esc(j['last_status'] or '未运行')}</td></tr>"
             for j in agents["scheduled_jobs"])
         block += ('<h3>定时巡检</h3><div class="tablewrap"><table>'
@@ -711,9 +766,9 @@ def _agents_section(agents: dict) -> str:
     if agents["recent_tasks"]:
         rows = "".join(
             "<tr>"
-            f"<td>{_esc(t['created_at'][:19])}</td>"
+            f"<td>{_text(t['created_at'], 19)}</td>"
             f"<td>{_esc(t['source'])}</td>"
-            f"<td>{_esc(t['goal'][:60])}</td>"
+            f"<td>{_text(t['goal'], 60)}</td>"
             f"<td>{_esc(t['routed_agent'] or '-')}</td>"
             f"<td>{_esc(t['tool_id'] or '-')}</td>"
             f"<td>{_esc(t['status'])}</td>"
@@ -729,8 +784,8 @@ def _agents_section(agents: dict) -> str:
                   "最近任务在此显示。</p>")
     if agents["recent_memory"]:
         block += "<h3>最近记忆</h3>" + "".join(
-            f'<p class="empty">[{_esc(m["created_at"][:19])}] '
-            f'{_esc(m["content"][:160])}</p>'
+            f'<p class="empty">[{_text(m["created_at"], 19)}] '
+            f'{_text(m["content"], 160)}</p>'
             for m in agents["recent_memory"])
     return head + block + "</section>"
 
@@ -748,10 +803,10 @@ def _goals_section(goals_data: dict) -> str:
         "<tr>"
         f"<td>{_esc(g['title'])}<br><code>{_esc(g['goal_id'])}</code></td>"
         f"<td>{_esc(g['status'])}</td>"
-        f"<td>{g['steps_used']}/{g['max_steps']}</td>"
+        f"<td>{_count(g['steps_used'])}/{_count(g['max_steps'])}</td>"
         f"<td>{_esc(g['cost_used_usd'])}/{_esc(g['max_cost_usd'])} USD</td>"
         f"<td>{_esc(g['verdict'] or '-')}</td>"
-        f"<td>{_esc((g['updated_at'] or '')[:19])}</td></tr>"
+        f"<td>{_text(g['updated_at'], 19)}</td></tr>"
         for g in goals)
     return (head + '<div class="tablewrap"><table><tr><th>目标</th>'
             "<th>状态</th><th>步数</th><th>模拟成本</th><th>验收</th>"
@@ -773,7 +828,7 @@ def _skills_section(skills_data: dict) -> str:
         f"<td>{_esc(s['title'])}<br><code>{_esc(s['name'])}</code></td>"
         f"<td>{_esc(s['description'])}</td>"
         f"<td>{_esc('/'.join(s['triggers']))}</td>"
-        f"<td>{len(s['steps'])} 步</td>"
+        f"<td>{_len(s['steps'])} 步</td>"
         f"<td>{_esc(', '.join(s['capabilities']))}</td></tr>"
         for s in skills)
     return (head + '<div class="tablewrap"><table><tr><th>技能</th>'
@@ -829,16 +884,12 @@ def _knowledge_section(knowledge: dict) -> str:
         f"<td>{_esc(r['source_type'])}</td>"
         f"<td>{_esc(str(r['fetched_at'])[:19])}</td></tr>"
         for r in knowledge.get("recent") or [])
-    return (head + f'<p class="empty">共 {knowledge.get("count", 0)} 条'
+    return (head + f'<p class="empty">共 {_count(knowledge.get("count", 0))} 条'
             f' · {fts} · web.fetch 默认禁用（allowlist+SSRF 防护）'
             '，最近条目：</p>'
             '<div class="tablewrap"><table><tr><th>标题</th>'
             "<th>来源</th><th>类型</th><th>入库时间</th></tr>"
             + rows + "</table></div></section>")
-
-
-def _pct(value) -> str:
-    return "—" if value is None else f"{value:.1%}"
 
 
 def _evaluation_section(evaluation: dict) -> str:
@@ -858,22 +909,22 @@ def _evaluation_section(evaluation: dict) -> str:
     reviews = evaluation.get("reviews") or {}
     avg = evaluation.get("avg_steps")
     block = (
-        f'<p class="empty">任务成功率 {_pct(tasks.get("success_rate"))}'
-        f'（{tasks.get("completed", 0)}/{tasks.get("total", 0)}） · '
-        f'审计通过率 {_pct(audit.get("pass_rate"))}'
-        f'（{audit.get("pass", 0)}/{audit.get("verdicts", 0)}） · '
-        f'目标平均步数 {avg if avg is not None else "暂无数据"} · '
-        f'记忆利用率 {_pct(memory.get("utilization_rate"))}'
-        f'（{memory.get("accessed", 0)}/{memory.get("total", 0)} 条，'
-        f'共召回 {memory.get("recalls", 0)} 次） · '
-        f'复盘 {reviews.get("total", 0)} 条</p>')
+        f'<p class="empty">任务成功率 {_pct_frac(tasks.get("success_rate"))}'
+        f'（{_count(tasks.get("completed", 0))}/{_count(tasks.get("total", 0))}） · '
+        f'审计通过率 {_pct_frac(audit.get("pass_rate"))}'
+        f'（{_count(audit.get("pass", 0))}/{_count(audit.get("verdicts", 0))}） · '
+        f'目标平均步数 {_num(avg, 1) if _finite_float(avg) is not None else "暂无数据"} · '
+        f'记忆利用率 {_pct_frac(memory.get("utilization_rate"))}'
+        f'（{_count(memory.get("accessed", 0))}/{_count(memory.get("total", 0))} 条，'
+        f'共召回 {_count(memory.get("recalls", 0))} 次） · '
+        f'复盘 {_count(reviews.get("total", 0))} 条</p>')
     skills = evaluation.get("skills") or []
     if skills:
         rows = "".join(
             "<tr>"
             f"<td><code>{_esc(s['skill'])}</code></td>"
-            f"<td>{s['successes']}/{s['runs']}</td>"
-            f"<td>{_pct(s.get('success_rate'))}</td>"
+            f"<td>{_count(s['successes'])}/{_count(s['runs'])}</td>"
+            f"<td>{_pct_frac(s.get('success_rate'))}</td>"
             f"<td>{'⚠ 待优化' if s.get('needs_optimization') else '正常'}"
             "</td></tr>"
             for s in skills)
@@ -905,7 +956,7 @@ def _reports_section(reports_data: dict) -> str:
                 '（data/reports/ 为空）。</p></section>')
     rows = "".join(
         f"<tr><td><code>{_esc(r['name'])}</code></td>"
-        f"<td>{r['size_bytes']}</td><td>{_esc(r['modified'])}</td></tr>"
+        f"<td>{_count(r['size_bytes'])}</td><td>{_esc(r['modified'])}</td></tr>"
         for r in reports)
     return (head + intro + '<div class="tablewrap"><table>'
             "<tr><th>报告</th><th>字节</th><th>生成时间</th></tr>"
@@ -929,7 +980,7 @@ def _backups_section(backups_data: dict) -> str:
                 '（data/backups/ 为空）。</p></section>')
     rows = "".join(
         f"<tr><td><code>{_esc(b['name'])}</code></td>"
-        f"<td>{b['size_bytes']}</td><td>{_esc(b['modified'])}</td></tr>"
+        f"<td>{_count(b['size_bytes'])}</td><td>{_esc(b['modified'])}</td></tr>"
         for b in backups)
     return (head + intro + '<div class="tablewrap"><table>'
             "<tr><th>备份文件</th><th>字节</th><th>生成时间</th></tr>"
@@ -951,11 +1002,11 @@ def _benchmark_section(benchmark_data: dict) -> str:
                 '（data/benchmark.json 不存在）。</p></section>')
     rows = "".join(
         f"<tr><td>{_esc(r.get('label'))}</td>"
-        f"<td>{r.get('iterations')}</td>"
-        f"<td>{r.get('p50_ms')}</td><td>{r.get('p95_ms')}</td>"
-        f"<td>{r.get('max_ms')}</td>"
-        f"<td>{r.get('ops_per_sec')}</td>"
-        f"<td>{r.get('errors', 0)}</td></tr>" for r in results)
+        f"<td>{_count(r.get('iterations'))}</td>"
+        f"<td>{_num(r.get('p50_ms'), 3)}</td><td>{_num(r.get('p95_ms'), 3)}</td>"
+        f"<td>{_num(r.get('max_ms'), 3)}</td>"
+        f"<td>{_num(r.get('ops_per_sec'), 1)}</td>"
+        f"<td>{_count(r.get('errors', 0))}</td></tr>" for r in results)
     return (head + intro
             + f'<p class="empty">生成时间 '
               f'{_esc(benchmark_data.get("generated_at"))}</p>'
@@ -973,11 +1024,11 @@ def _queue_section(queue_data: dict) -> str:
                 f'（{_esc(queue_data["error"])}）。</p></section>')
     counts = queue_data.get("counts") or {}
     intro = ('<p class="empty">入队排队、单步 tick 消费（不常驻）· '
-             f"queued {counts.get('queued', 0)} · "
-             f"running {counts.get('running', 0)} · "
-             f"done {counts.get('done', 0)} · "
-             f"failed {counts.get('failed', 0)} · "
-             f"cancelled {counts.get('cancelled', 0)} · "
+             f"queued {_count(counts.get('queued', 0))} · "
+             f"running {_count(counts.get('running', 0))} · "
+             f"done {_count(counts.get('done', 0))} · "
+             f"failed {_count(counts.get('failed', 0))} · "
+             f"cancelled {_count(counts.get('cancelled', 0))} · "
              '<code>py tools\\queue.py submit &lt;任务&gt;</code> 入队 · '
              '<code>tick</code> 执行一个 · 失败进告警中心。</p>')
     tasks = queue_data.get("tasks") or []
@@ -1008,8 +1059,8 @@ def _rules_section(rules_data: dict) -> str:
              '不自动执行）· 动作白名单只读/受控不绕审批门 · '
              '冷却+每日上限防风暴 · '
              '<code>py tools\\rules.py add|list|tick</code> 管理 · '
-             f"启用 {rules_data.get('enabled_count', 0)}/"
-             f"{rules_data.get('total', 0)} 条。</p>")
+             f"启用 {_count(rules_data.get('enabled_count', 0))}/"
+             f"{_count(rules_data.get('total', 0))} 条。</p>")
     rules = rules_data.get("rules") or []
     if not rules:
         return (head + intro + '<p class="empty">尚无自动化规则'
@@ -1019,7 +1070,7 @@ def _rules_section(rules_data: dict) -> str:
         f"<td>{'已启用' if r.get('enabled') else '已禁用'}</td>"
         f"<td>{_esc(r.get('event_type'))}</td>"
         f"<td>{_esc(r.get('action_type'))}</td>"
-        f"<td>{r.get('trigger_count', 0)}</td>"
+        f"<td>{_count(r.get('trigger_count', 0))}</td>"
         f"<td>{_esc(str(r.get('last_triggered_at') or '-')[:19])}</td></tr>"
         for r in rules)
     executions = rules_data.get("executions") or []
@@ -1055,7 +1106,7 @@ def _health_section(health: dict) -> str:
         f"<td>{_esc(a.get('source'))}/{_esc(a.get('category'))}</td>"
         f"<td>{_esc(str(a.get('message') or '')[:160])}</td>"
         f"<td>{'已确认' if a.get('acknowledged') else '未确认'}"
-        f" x{a.get('occurrences', 1)}</td></tr>" for a in alerts[:10])
+        f" x{_count(a.get('occurrences', 1))}</td></tr>" for a in alerts[:10])
     alert_html = (
         '<div class="tablewrap"><table><tr><th>级别</th><th>来源</th>'
         "<th>告警</th><th>状态</th></tr>" + alert_rows
@@ -1083,7 +1134,7 @@ def _audit_section(audit: dict) -> str:
         f"<tr><td>{_esc(r['at'])}</td><td>{_esc(r['agent_id'])}</td>"
         f"<td>{_esc(r['tool_id'])}</td><td>{_esc(r['status'])}</td></tr>"
         for r in audit.get("recent", []))
-    return (head + f'<p class="empty">共 {audit.get("total_rows")} 行，'
+    return (head + f'<p class="empty">共 {_count(audit.get("total_rows"))} 行，'
             '最近 5 条：</p>'
             "<div class=\"tablewrap\"><table><tr><th>时间</th><th>智能体</th><th>工具</th>"
             "<th>状态</th></tr>" + rows + "</table></div></section>")
@@ -1127,14 +1178,16 @@ def _kpi_section(dashboard: dict) -> str:
     status = dashboard["status"]
     cards = [
         ("测试基线 TESTS",
-         f"{status['tests']['static_test_count']}",
+         _count(status['tests']['static_test_count']),
          _esc(status["tests"]["last_recorded_windows_baseline"]
               or "无记录"), ""),
     ]
     accounts = [a for a in dashboard["paper_accounts"] if "status" in a]
     if accounts:
-        equity = sum(a["status"]["equity"] for a in accounts)
-        initial = sum(a["status"]["initial_cash"] for a in accounts)
+        equity = sum(_finite_float(a["status"].get("equity")) or 0.0
+                     for a in accounts)
+        initial = sum(_finite_float(a["status"].get("initial_cash"))
+                      or 0.0 for a in accounts)
         pnl = equity - initial
         cards.append(("模拟权益 EQUITY", _num(equity),
                       f"总盈亏 {_num(pnl)}", ""))
@@ -1145,69 +1198,73 @@ def _kpi_section(dashboard: dict) -> str:
         if "rows" not in entry:
             continue
         meta = entry["meta"]
-        best = max(entry["rows"], key=lambda r: r["total_return_pct"])
-        closes = [c.close for c in entry["candles"]]
+        best = max(entry["rows"],
+                   key=lambda r: _finite_float(
+                       r.get("total_return_pct"))
+                   if _finite_float(r.get("total_return_pct"))
+                   is not None else float("-inf"))
+        closes = [getattr(c, "close", None) for c in entry["candles"]]
         step = max(1, len(closes) // 60)
         cards.append((
             f"{meta.get('inst_id') or entry['file']} 最佳策略",
-            f"{best['total_return_pct']:+.2f}%",
+            _pct_points(best.get("total_return_pct")),
             _esc(best["strategy"]) + " · 模拟回测",
             _sparkline(closes[::step])))
     agents = dashboard.get("agents") or {}
     cards.append(("智能体记忆 MEMORY",
-                  str(agents.get("memory_count", 0)),
+                  _count(agents.get("memory_count", 0)),
                   "长期记忆条数", ""))
     goals = dashboard.get("goals") or {}
     cards.append(("自主目标 GOALS",
-                  str(len(goals.get("goals") or [])),
-                  "已完成 " + str((goals.get("counts") or {}).get(
+                  _len(goals.get("goals") or []),
+                  "已完成 " + _count((goals.get("counts") or {}).get(
                       "completed", 0)) + " 个", ""))
     knowledge = dashboard.get("knowledge") or {}
     cards.append(("知识库 KNOWLEDGE",
-                  str(knowledge.get("count", 0)),
+                  _count(knowledge.get("count", 0)),
                   "条目 · 来源标注", ""))
     evaluation = dashboard.get("evaluation") or {}
     eval_tasks = evaluation.get("tasks") or {}
     cards.append(("任务成功率 SUCCESS",
-                  _pct(eval_tasks.get("success_rate")),
-                  f"复盘 {(evaluation.get('reviews') or {}).get('total', 0)} 条"
+                  _pct_frac(eval_tasks.get("success_rate")),
+                  f"复盘 {_count((evaluation.get('reviews') or {}).get('total', 0))} 条"
                   + (" · 待优化技能 "
-                     + str(len(evaluation.get(
-                         "skills_needing_optimization") or []))
+                     + _len(evaluation.get(
+                         "skills_needing_optimization") or [])
                      if evaluation.get("skills_needing_optimization")
                      else ""), ""))
     health = dashboard.get("health") or {}
     cards.append(("健康分 HEALTH",
-                  str(health.get("score") if health.get("score")
-                      is not None else "-"),
-                  f"未确认告警 {(health.get('alerts') or {}).get('unacknowledged', 0)} 条",
+                  _num(health.get("score"), 0),
+                  f"未确认告警 {_count((health.get('alerts') or {}).get('unacknowledged', 0))} 条",
                   ""))
     backups = dashboard.get("backups") or {}
     cards.append(("数据备份 BACKUP",
-                  str(backups.get("total", 0)),
-                  "最近 " + str(backups.get("latest") or "无"), ""))
+                  _count(backups.get("total", 0)),
+                  "最近 " + _esc(backups.get("latest") or "无"), ""))
     plugins_data = dashboard.get("plugins") or {}
     cards.append(("插件 PLUGINS",
-                  f"{plugins_data.get('enabled_count', 0)}/"
-                  f"{len(plugins_data.get('plugins') or [])}",
+                  f"{_count(plugins_data.get('enabled_count', 0))}/"
+                  f"{_len(plugins_data.get('plugins') or [])}",
                   "已启用/总数 · 默认禁用", ""))
     queue_data = dashboard.get("queue") or {}
     queue_counts = queue_data.get("counts") or {}
     cards.append(("任务队列 QUEUE",
-                  str(queue_counts.get("queued", 0)),
-                  f"排队中 · done {queue_counts.get('done', 0)}"
-                  f" · failed {queue_counts.get('failed', 0)}", ""))
+                  _count(queue_counts.get("queued", 0)),
+                  f"排队中 · done {_count(queue_counts.get('done', 0))}"
+                  f" · failed {_count(queue_counts.get('failed', 0))}",
+                  ""))
     rules_data = dashboard.get("rules") or {}
     cards.append(("自动化规则 RULES",
-                  f"{rules_data.get('enabled_count', 0)}/"
-                  f"{rules_data.get('total', 0)}",
+                  f"{_count(rules_data.get('enabled_count', 0))}/"
+                  f"{_count(rules_data.get('total', 0))}",
                   "已启用/总数 · 默认无规则", ""))
     cards.append(("待审批 APPROVALS",
-                  str(agents.get("pending_approvals", 0)),
+                  _count(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
     audit = status["audit"]
     cards.append(("审计记录 AUDIT",
-                  str(audit.get("total_rows") or 0),
+                  _count(audit.get("total_rows") or 0),
                   "工具审计总行数", ""))
     return '<section class="kpis">' + "".join(
         f'<div class="kpi"><div class="k">{_esc(k)}</div>'
@@ -1232,6 +1289,10 @@ def render_html(dashboard: dict) -> str:
         '<html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,'
         'initial-scale=1">'
+        '<meta http-equiv="Content-Security-Policy" content="'
+        "default-src 'none'; style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; img-src data:; "
+        "base-uri 'none'; form-action 'none'\">"
         "<title>轩哥AI智能体平台 · 本地仪表盘</title>"
         f"<style>{_CSS}</style></head><body><main>"
         + _header(dashboard)

@@ -182,18 +182,47 @@ class PreparedOkxRequest:
 # transport(method, url, headers, body, timeout) -> (status, body_text)
 Transport = Callable[[str, str, Mapping[str, str], str, float],
                      tuple[int, str]]
+# Hard cap on a response body; anything larger is refused unread
+# beyond the cap (a hostile/broken endpoint must not exhaust memory).
+MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 def _urllib_transport(method, url, headers, body, timeout):
     import urllib.request  # local import: no network surface unless enabled
+    if method != "GET":
+        raise OkxEndpointDeniedError("only GET transport exists")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname != "www.okx.com" \
+            or parsed.username or parsed.password \
+            or parsed.port not in (None, 443):
+        raise OkxEndpointDeniedError(
+            "transport URL outside the allowlisted OKX origin refused")
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            # Never follow a redirect: urllib would otherwise re-send
+            # the OK-ACCESS-* credential headers to the redirect
+            # target. A 3xx surfaces as a plain HTTP status instead.
+            return None
+
     request = urllib.request.Request(
         url, data=None, method=method, headers=dict(headers))
+    # ProxyHandler({}) disables environment proxies so credentials
+    # and signed requests cannot be rerouted through http_proxy etc.
+    opener = urllib.request.build_opener(
+        _NoRedirect(), urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read().decode("utf-8", "replace")
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise OkxCallError("OKX response exceeds size cap")
+            return response.status, raw.decode("utf-8", "replace")
+    except OkxCallError:
+        raise
     except Exception as exc:
         status = getattr(exc, "code", None)
         if isinstance(status, int):
+            # Includes 3xx: redirect not followed, body not read.
             return status, ""
         raise OkxCallError(
             f"transport failure: {type(exc).__name__}") from None
@@ -288,6 +317,10 @@ class OkxReadOnlyClient:
                     headers[key] = ""  # drop credential references ASAP
         if status != 200:
             raise OkxCallError(f"OKX returned HTTP {status}")
+        if not isinstance(body_text, str) \
+                or len(body_text.encode("utf-8", "replace")) \
+                > MAX_RESPONSE_BYTES:
+            raise OkxCallError("OKX response exceeds size cap")
         return self._parse(body_text)
 
     @staticmethod

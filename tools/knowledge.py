@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +83,19 @@ def main(argv: list[str] | None = None) -> int:
                 or not target.is_file() or target.is_symlink():
             print("拒绝：仅限仓库内文本文件。", file=sys.stderr)
             return 2
-        content = target.read_text(encoding="utf-8", errors="replace")
+        # Windows: a freshly synced file may be briefly held
+        # exclusively (antivirus/transfer); retry the read a
+        # bounded number of times before giving up.
+        content = None
+        for attempt in range(10):
+            try:
+                content = target.read_text(
+                    encoding="utf-8", errors="replace")
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.3)
         relative = target.relative_to(ROOT).as_posix()
         doc_id = kb.add_document(
             title=args.title or relative, source_label=relative,

@@ -210,7 +210,10 @@ class WriteToolLoopTests(unittest.TestCase):
         # Approval queue + target live under the real project root for
         # the subprocess handler; unique names, cleaned up afterwards.
         self.tag = uuid.uuid4().hex[:12]
-        self.db_relative = f"data/approvals_test_{self.tag}.sqlite3"
+        # Handler only accepts the canonical queue path (security audit
+        # A-04); use it and clean up only this test's own request rows.
+        self.db_relative = "data/approvals.sqlite3"
+        self.db_existed = (PROJECT_ROOT / self.db_relative).exists()
         self.target_relative = f"data/approval_write_test_{self.tag}.md"
         self.addCleanup(self._cleanup_project_files)
         self.gate = WriteApprovalGate(
@@ -218,8 +221,16 @@ class WriteToolLoopTests(unittest.TestCase):
             enabled=True)
 
     def _cleanup_project_files(self):
-        for relative in (self.db_relative, self.target_relative):
-            (PROJECT_ROOT / relative).unlink(missing_ok=True)
+        (PROJECT_ROOT / self.target_relative).unlink(missing_ok=True)
+        db_path = PROJECT_ROOT / self.db_relative
+        if db_path.exists():
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute(
+                    "DELETE FROM write_requests WHERE path = ?",
+                    (self.target_relative,))
+                db.commit()
+            if not self.db_existed:
+                db_path.unlink(missing_ok=True)
 
     def make_loop(self, *, enable_write):
         gateway = create_offline_readonly_tool_gateway(

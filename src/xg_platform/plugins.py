@@ -32,6 +32,9 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PLUGINS_DIR = ROOT / "plugins"
 STATE_FILENAME = "plugin_state.json"
 MAX_PLUGIN_BYTES = 64 * 1024
+MAX_PLUGIN_FILES = 64
+MAX_STATE_BYTES = 64 * 1024
+MAX_ENABLED_ENTRIES = 256
 MAX_TOOLS_PER_PLUGIN = 8
 MAX_OUTPUT_CHARS = 20_000
 MAX_TIMEOUT_SECONDS = 10
@@ -49,10 +52,10 @@ RESERVED_TOOL_PREFIXES = (
     "project.", "okx.", "paper.", "web.", "code.", "test.",
     "doc.", "data.", "report.", "skill:", "plugin.",
 )
-_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
-_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
-_TOOL_ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
-_FIELD_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_TOOL_ID_RE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
+_FIELD_RE = re.compile(r"[a-z][a-z0-9_]*")
 _SCHEMA_TYPES = frozenset({"string", "integer", "boolean"})
 _PLUGIN_FIELDS = frozenset({
     "name", "title", "version", "description", "capabilities", "tools"})
@@ -158,7 +161,7 @@ def _parse_tool(raw: Any, *, plugin_name: str,
             f"plugin {plugin_name} tool has unknown fields: "
             f"{sorted(unknown)}")
     tool_id = _require_str(raw, "tool_id", max_len=80)
-    if not _TOOL_ID_RE.match(tool_id):
+    if not _TOOL_ID_RE.fullmatch(tool_id):
         raise PluginError(
             f"plugin {plugin_name} invalid tool_id {tool_id!r}")
     if tool_id.startswith(RESERVED_TOOL_PREFIXES):
@@ -189,7 +192,7 @@ def _parse_tool(raw: Any, *, plugin_name: str,
             f"{handler!r} is not a built-in trusted handler")
     schema = raw.get("input_schema")
     if not isinstance(schema, dict) or len(schema) > 8 or any(
-            not isinstance(k, str) or not _FIELD_RE.match(k)
+            not isinstance(k, str) or not _FIELD_RE.fullmatch(k)
             or v not in _SCHEMA_TYPES for k, v in schema.items()):
         raise PluginError(
             f"plugin {plugin_name} tool {tool_id} input_schema invalid")
@@ -226,11 +229,11 @@ def parse_plugin(data: Any, *, source: str = "") -> Plugin:
         raise PluginError(
             f"plugin manifest has unknown fields: {sorted(unknown)}")
     name = _require_str(data, "name", max_len=64)
-    if not _NAME_RE.match(name):
+    if not _NAME_RE.fullmatch(name):
         raise PluginError(f"invalid plugin name {name!r}")
     title = _require_str(data, "title", max_len=80)
     version = _require_str(data, "version", max_len=32)
-    if not _VERSION_RE.match(version):
+    if not _VERSION_RE.fullmatch(version):
         raise PluginError(
             f"plugin {name} version must be MAJOR.MINOR.PATCH")
     description = _require_str(data, "description")
@@ -270,14 +273,19 @@ def load_plugins(plugins_dir: Path | None = None) -> dict[str, Plugin]:
     tool_owners: dict[str, str] = {}
     if not directory.is_dir():
         return plugins
-    for path in sorted(directory.glob("*.json")):
+    paths = sorted(directory.glob("*.json"))
+    if len(paths) > MAX_PLUGIN_FILES:
+        raise PluginError(
+            f"too many plugin files (>{MAX_PLUGIN_FILES})")
+    for path in paths:
         if path.name.startswith(".") or path.is_symlink():
             raise PluginError(f"plugin file refused: {path.name}")
         if path.stat().st_size > MAX_PLUGIN_BYTES:
             raise PluginError(f"plugin file too large: {path.name}")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                RecursionError) as exc:
             raise PluginError(
                 f"plugin file unreadable: {path.name}") from exc
         plugin = parse_plugin(data, source=path.name)
@@ -304,13 +312,20 @@ def load_enabled(data_dir: Path) -> frozenset[str]:
     if not path.exists():
         return frozenset()
     try:
+        if path.stat().st_size > MAX_STATE_BYTES:
+            raise PluginError("plugin state file too large")
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except PluginError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+            RecursionError) as exc:
         raise PluginError("plugin state file unreadable") from exc
     enabled = data.get("enabled") if isinstance(data, dict) else None
-    if not isinstance(enabled, list) or any(
-            not isinstance(item, str) or not _NAME_RE.match(item)
-            for item in enabled):
+    if not isinstance(enabled, list) \
+            or len(enabled) > MAX_ENABLED_ENTRIES or any(
+                not isinstance(item, str)
+                or not _NAME_RE.fullmatch(item)
+                for item in enabled):
         raise PluginError("plugin state file invalid")
     return frozenset(enabled)
 

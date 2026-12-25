@@ -27,7 +27,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler, ProxyHandler, Request, build_opener,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = ROOT / "config" / "web_fetch.json"
@@ -69,9 +71,19 @@ class WebFetchConfig:
     max_text_chars: int = 20_000
 
     def __post_init__(self) -> None:
-        domains = frozenset(
-            str(d).strip().casefold() for d in self.allowed_domains)
-        if not domains or any(not _DOMAIN_RE.match(d) for d in domains):
+        # An explicitly empty allowlist is a valid, fail-closed
+        # configuration (nothing may be fetched); it must never be
+        # "helpfully" replaced with the defaults.
+        if isinstance(self.allowed_domains, (str, bytes)) \
+                or self.allowed_domains is None:
+            raise ValueError("allowed_domains must be a set of domains")
+        try:
+            domains = frozenset(
+                str(d).strip().casefold() for d in self.allowed_domains)
+        except TypeError:
+            raise ValueError(
+                "allowed_domains must be a set of domains") from None
+        if any(not _DOMAIN_RE.match(d) for d in domains):
             raise ValueError("allowed_domains must be valid domain names")
         object.__setattr__(self, "allowed_domains", domains)
         if not 1024 <= self.max_bytes <= 4 * 1024 * 1024:
@@ -85,25 +97,34 @@ class WebFetchConfig:
 
     @classmethod
     def from_file(cls, path: Path | None = None) -> "WebFetchConfig":
-        """读 config/web_fetch.json；缺失/损坏一律默认禁用配置。"""
+        """读 config/web_fetch.json；缺失=默认禁用，损坏=空 allowlist 禁用。
+
+        ``allowed_domains: []`` 是显式空集（什么都不许抓），绝不回退
+        到默认域名；字段类型错误/域名非法同样收紧为空集，而不是
+        静默恢复默认 allowlist 后再被环境变量开启 transport。
+        """
         path = Path(path) if path else DEFAULT_CONFIG_PATH
+        if not path.is_file():
+            return cls()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return cls()
+            return cls(allowed_domains=frozenset())
         if not isinstance(data, dict):
-            return cls()
-        domains = data.get("allowed_domains")
+            return cls(allowed_domains=frozenset())
         kwargs: dict[str, Any] = {
             "transport_enabled": data.get("enabled") is True,
         }
-        if isinstance(domains, list) and domains and all(
-                isinstance(d, str) for d in domains):
+        if "allowed_domains" in data:
+            domains = data.get("allowed_domains")
+            if not isinstance(domains, list) or not all(
+                    isinstance(d, str) for d in domains):
+                return cls(allowed_domains=frozenset())
             kwargs["allowed_domains"] = frozenset(domains)
         try:
             return cls(**kwargs)
         except ValueError:
-            return cls()
+            return cls(allowed_domains=frozenset())
 
 
 @dataclass(frozen=True)
@@ -158,7 +179,10 @@ def _urllib_transport(url: str, timeout: float,
         "User-Agent": "XGPlatform-WebFetch/1.0 (readonly)",
         "Accept": "text/html, text/plain, application/json",
     })
-    opener = build_opener(_NoRedirect)
+    # ProxyHandler({}) disables environment proxies (http_proxy /
+    # HTTPS_PROXY ...): a proxy from the environment must not be able
+    # to reroute an allowlisted/SSRF-checked request elsewhere.
+    opener = build_opener(_NoRedirect, ProxyHandler({}))
     try:
         with opener.open(request, timeout=timeout) as response:
             body = response.read(max_bytes + 1)
