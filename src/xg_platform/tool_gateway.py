@@ -53,6 +53,13 @@ class ToolSpec:
                 raise ValueError(
                     "simulated risk is reserved for paper.* tools "
                     "with paper.trade capability")
+        elif self.risk == "write_approved":
+            # Real writes only via the human approval queue, one-shot.
+            if self.tool_id != "project.write_text" \
+                    or self.capability != "project.write":
+                raise ValueError(
+                    "write_approved risk is reserved for "
+                    "project.write_text with project.write capability")
         elif self.risk != "read_only":
             raise ValueError("only read_only tools may be registered")
         if not 1 <= self.max_output_chars <= 100_000:
@@ -216,7 +223,7 @@ class ToolGateway:
             raise ToolDeniedError("unknown tool or trusted agent denied")
         if agent.enabled is not True or spec.capability not in agent.permissions:
             raise ToolDeniedError("agent disabled or capability not granted")
-        if spec.risk not in ("read_only", "simulated"):
+        if spec.risk not in ("read_only", "simulated", "write_approved"):
             raise ToolDeniedError("non-read-only tool denied")
         if tool_id not in self._handler_refs:
             raise ToolDeniedError("no trusted isolated handler is registered")

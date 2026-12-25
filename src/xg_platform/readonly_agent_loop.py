@@ -32,7 +32,13 @@ READONLY_TOOL_IDS = frozenset({
     "project.list_directory",
     "project.read_text",
     "project.read_test_result",
+    "project.search_files",
+    "project.grep_files",
+    "project.git_status",
+    "project.system_info",
 })
+WRITE_CAPABILITY = "project.write"
+WRITE_TOOL_IDS = frozenset({"project.write_text"})
 READONLY_CAPABILITY = "project.read"
 OKX_CAPABILITY = "okx.readonly"
 OKX_TOOL_IDS = frozenset({"okx.query"})
@@ -41,11 +47,13 @@ PAPER_TOOL_IDS = frozenset({"paper.trade"})
 _TOOL_CAPABILITIES = {tool: READONLY_CAPABILITY for tool in READONLY_TOOL_IDS}
 _TOOL_CAPABILITIES.update({tool: OKX_CAPABILITY for tool in OKX_TOOL_IDS})
 _TOOL_CAPABILITIES.update({tool: PAPER_CAPABILITY for tool in PAPER_TOOL_IDS})
+_TOOL_CAPABILITIES.update({tool: WRITE_CAPABILITY for tool in WRITE_TOOL_IDS})
 # Paper tools are simulated (local virtual account only), never read_only
 # in disguise and never a real write path.
 _TOOL_RISKS = {tool: "read_only"
                for tool in READONLY_TOOL_IDS | OKX_TOOL_IDS}
 _TOOL_RISKS.update({tool: "simulated" for tool in PAPER_TOOL_IDS})
+_TOOL_RISKS.update({tool: "write_approved" for tool in WRITE_TOOL_IDS})
 
 _PROJECT_HANDLERS = {
     "project.list_directory": HandlerRef(
@@ -54,7 +62,27 @@ _PROJECT_HANDLERS = {
         "xg_platform.project_readonly_handlers", "read_text"),
     "project.read_test_result": HandlerRef(
         "xg_platform.project_readonly_handlers", "read_test_result"),
+    "project.search_files": HandlerRef(
+        "xg_platform.extended_readonly_handlers", "search_files"),
+    "project.grep_files": HandlerRef(
+        "xg_platform.extended_readonly_handlers", "grep_files"),
+    "project.git_status": HandlerRef(
+        "xg_platform.extended_readonly_handlers", "git_status"),
+    "project.system_info": HandlerRef(
+        "xg_platform.extended_readonly_handlers", "system_info"),
 }
+_WRITE_HANDLERS = {
+    "project.write_text": HandlerRef(
+        "xg_platform.write_approval", "execute_approved_write"),
+}
+_WRITE_SPECS = (
+    ToolSpec("project.write_text",
+             "Execute one human-approved file write from the approval "
+             "queue (pending/rejected/expired requests never write)",
+             WRITE_CAPABILITY, "write_approved",
+             {"request_id": "string", "approval_db": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+)
 _PROJECT_SPECS = (
     ToolSpec("project.list_directory", "List safe project directory entries",
              READONLY_CAPABILITY, "read_only", {"path": "string"},
@@ -64,6 +92,20 @@ _PROJECT_SPECS = (
              max_output_chars=64_000, timeout_seconds=10),
     ToolSpec("project.read_test_result", "Read a bounded test result text file",
              READONLY_CAPABILITY, "read_only", {"path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("project.search_files", "Glob-search project files (bounded)",
+             READONLY_CAPABILITY, "read_only",
+             {"pattern": "string", "path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("project.grep_files", "Literal-text grep in project files",
+             READONLY_CAPABILITY, "read_only",
+             {"query": "string", "path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("project.git_status", "Read-only git status summary",
+             READONLY_CAPABILITY, "read_only", {"path": "string"},
+             max_output_chars=64_000, timeout_seconds=15),
+    ToolSpec("project.system_info", "Read-only system information",
+             READONLY_CAPABILITY, "read_only", {},
              max_output_chars=64_000, timeout_seconds=10),
 )
 
@@ -136,16 +178,20 @@ _PAPER_SPECS = (
 def create_offline_readonly_tool_gateway(
         *, audit_database: str | Path, agents: dict[str, Agent],
         enable_okx_readonly: bool = False,
-        enable_paper_trading: bool = False) -> ToolGateway:
-    """OKX/paper tools register only when explicitly enabled (default off)."""
+        enable_paper_trading: bool = False,
+        enable_write_approval: bool = False) -> ToolGateway:
+    """OKX/paper/write tools register only when explicitly enabled."""
     root = Path(__file__).resolve().parents[2]
     specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ()) \
-        + (_PAPER_SPECS if enable_paper_trading else ())
+        + (_PAPER_SPECS if enable_paper_trading else ()) \
+        + (_WRITE_SPECS if enable_write_approval else ())
     handlers = dict(_PROJECT_HANDLERS)
     if enable_okx_readonly:
         handlers.update(_OKX_HANDLERS)
     if enable_paper_trading:
         handlers.update(_PAPER_HANDLERS)
+    if enable_write_approval:
+        handlers.update(_WRITE_HANDLERS)
     return ToolGateway(
         specs, handlers, audit_database,
         agents=agents, import_root=root,
@@ -174,7 +220,8 @@ class ReadOnlyAgentLoop:
                  tool_gateway: ToolGateway,
                  model_gateway: OfflineModelGateway | None = None,
                  enable_okx_readonly: bool = False,
-                 enable_paper_trading: bool = False):
+                 enable_paper_trading: bool = False,
+                 enable_write_approval: bool = False):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
@@ -183,6 +230,9 @@ class ReadOnlyAgentLoop:
         # until a further explicit decision.
         self.enable_okx_readonly = enable_okx_readonly is True
         self.enable_paper_trading = enable_paper_trading is True
+        # Writes need three gates: this flag, gateway registration, and a
+        # human-approved unexpired queue request checked by the handler.
+        self.enable_write_approval = enable_write_approval is True
 
     def run(self, *, agent_id: str, task_id: str, goal: str, tool_id: str,
             arguments: dict[str, Any],
@@ -204,6 +254,9 @@ class ReadOnlyAgentLoop:
         if tool_id in PAPER_TOOL_IDS and not self.enable_paper_trading:
             return blocked("blocked_paper_not_enabled",
                            "paper.trade 默认禁用，需显式开启后才能模拟交易。")
+        if tool_id in WRITE_TOOL_IDS and not self.enable_write_approval:
+            return blocked("blocked_write_not_enabled",
+                           "project.write_text 默认禁用；启用后仍需人工审批批准。")
         capability = _TOOL_CAPABILITIES[tool_id]
         spec = self.tool_gateway.specs.get(tool_id)
         if spec is None or spec.risk != _TOOL_RISKS[tool_id] \

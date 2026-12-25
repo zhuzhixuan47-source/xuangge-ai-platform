@@ -49,3 +49,8 @@
 - `agent_core.DagScheduler` + `MockPlanner`：子任务 DAG 依赖校验/环检测、拓扑调度、失败重试（max_retries）、跳过策略（skip_dependents/fail_fast/continue）、进度状态机（pending/running/succeeded/failed/skipped + history）。
 - `agent_core.AgentMemoryStore`：SQLite 长期记忆（重要性 0-1、TTL 过期自动清理、标签），关键词（中英文分词）+标签+重要性评分召回，召回计数。
 - `agent_core.CompositeAgentService`：端到端 召回记忆→Mock 分解（执行/汇总/审计三节点）→只读闭环执行（ticket/审计/成本门控不变）→审计 PASS 后自动沉淀经验记忆，下次任务召回注入。写工具仍 fail-closed 且不沉淀记忆。真实模型接入后仅替换规划器分解来源，调度与安全门不变。
+
+## 工具扩展 + 写审批门（2026-12-25，零成本、智能体主线）
+- 只读扩展 `extended_readonly_handlers`：`project.search_files`（glob）、`project.grep_files`（字面量 grep，防 ReDoS）、`project.git_status`（固定 argv、禁 hooks/fsmonitor，无 git/仓库时报 unavailable）、`project.system_info`；全部限定项目根、跳过隐藏/forbidden、符号链接拒绝、结果与扫描有界，接入闭环 allowlist+ticket+审计（能力 `project.read`）。
+- 写审批门 `write_approval.WriteApprovalGate`：默认禁用（enabled=False 时提交/审批/执行全拒绝）。智能体提交写请求（目标/内容/摘要）→ SQLite 审批队列（`data/approvals.sqlite3`）生成 diff 预览与内容/基线哈希 → 人工用 `tools/approvals.py list/show/approve/reject` 决定 → 仅 approved 且未过期（默认 TTL 1 小时）且目标文件自提交后未被改动（base-hash 校验）时可一次性原子执行；pending/rejected/expired/已执行一律不写，全部状态变化留 `write_audit` 审计。写目标限项目内文本后缀，隐藏/forbidden/符号链接/越界拒绝，上限 256KB。
+- 闭环接入：工具 `project.write_text`、能力 `project.write`（engineering 已授予但 agent 默认禁用）、新风险级 `write_approved`（网关硬限制仅该工具+能力可用）；网关注册与 loop 均需显式 `enable_write_approval=True`，handler 执行前再查审批队列状态，未批准在子进程内拒绝并留工具审计。

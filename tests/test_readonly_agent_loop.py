@@ -88,7 +88,9 @@ class ReadOnlyAgentLoopTests(unittest.TestCase):
     def test_write_tool_rejected_before_ticket_or_model(self):
         result = self.run_loop(tool_id="project.write_text",
                                arguments={"path": "x.md"})
-        self.assertEqual(result.status, "blocked_tool_not_allowlisted")
+        # Write tool exists but is default-disabled pending human
+        # approval; still refused before any ticket or model call.
+        self.assertEqual(result.status, "blocked_write_not_enabled")
         self.assertFalse(result.execution_started)
         self.assertEqual(self.audit_rows(), [])
         self.assertEqual(self.model_gateway.requests_started, 0)

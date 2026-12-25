@@ -28,6 +28,12 @@ _ALLOWED = {
     "xg_platform.okx_readonly:okx_readonly_query",
     # Paper trading handler: simulated fills only, no real-order path.
     "xg_platform.paper_trading:paper_trade",
+    "xg_platform.extended_readonly_handlers:search_files",
+    "xg_platform.extended_readonly_handlers:grep_files",
+    "xg_platform.extended_readonly_handlers:git_status",
+    "xg_platform.extended_readonly_handlers:system_info",
+    # Approved-write handler: re-checks human approval queue state.
+    "xg_platform.write_approval:execute_approved_write",
 }
 
 
