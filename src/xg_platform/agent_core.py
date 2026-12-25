@@ -172,6 +172,21 @@ class AgentMemoryStore:
             return int(db.execute(
                 "SELECT COUNT(*) FROM agent_memories").fetchone()[0])
 
+    def recent(self, limit: int = 10) -> list[MemoryRecord]:
+        """最近沉淀的记忆（不计召回、不改访问计数）。"""
+        if not 1 <= limit <= 50:
+            raise ValueError("limit must be within [1, 50]")
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT * FROM agent_memories ORDER BY created_at DESC, "
+                "id DESC LIMIT ?", (limit,)).fetchall()
+        return [MemoryRecord(
+            memory_id=row["id"], content=row["content"],
+            tags=tuple(json.loads(row["tags_json"])),
+            importance=float(row["importance"]), source=row["source"],
+            created_at=row["created_at"],
+            expires_at=row["expires_at"]) for row in rows]
+
 
 # ------------------------------------------------------------ 任务信封
 @dataclass(frozen=True)

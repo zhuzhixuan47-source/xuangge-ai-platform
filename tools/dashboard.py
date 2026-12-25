@@ -8,7 +8,9 @@
 Writes one self-contained HTML file (inline CSS/SVG/JS only: no CDN, no
 fonts, no external scripts, no server) to ``data/dashboard.html`` by default and
 prints its path; open it in any browser, offline. Content: platform
-status (reusing ``platform_status.collect_status``), paper-trading
+status (reusing ``platform_status.collect_status``), agent command
+section (roles / recent tasks / memory / pending approvals / scheduler,
+read-only), paper-trading
 accounts from ``data/paper_trading/*.json``, multi-strategy backtest
 comparison over ``data/candles/*.json`` (``strategies.compare_strategies``
 plus a pure-SVG price curve), and the recent tool-audit summary when an
@@ -23,7 +25,9 @@ import argparse
 import html
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -115,8 +119,85 @@ def collect_backtests(data_dir: Path) -> list[dict]:
     return results
 
 
+def _ro_query(db_path: Path, query: str, params: tuple = ()):
+    """Read-only sqlite query; None when DB/table missing or corrupt."""
+    if not db_path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(
+                f"file:{db_path}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute(query, params)]
+    except sqlite3.Error:
+        return None
+
+
+def collect_agents(data_dir: Path,
+                   registry_path: Path | None = None) -> dict:
+    """Agent command section data; every source degrades gracefully."""
+    from xg_platform.agent_chat import pending_approvals
+    from xg_platform.registry import load_registry
+
+    roles = []
+    registry_error = None
+    try:
+        agents = load_registry(
+            registry_path or ROOT / "config" / "agents.json")
+        role_labels = {"commander": "总经理", "engineering": "研发工程",
+                       "safety_supervisor": "审计员"}
+        for agent in agents.values():
+            note = ""
+            if agent.id == "engineering" and not agent.enabled:
+                note = "本地 CLI 会话只读启用（仅 project.read）"
+            roles.append({
+                "id": agent.id, "name": agent.name,
+                "role": role_labels.get(agent.id, "专业智能体"),
+                "mode": agent.mode, "enabled": agent.enabled,
+                "permissions": list(agent.permissions), "note": note})
+    except Exception as exc:  # corrupt registry: degrade, never crash
+        registry_error = type(exc).__name__
+
+    memory_rows = _ro_query(
+        data_dir / "agent_memory.sqlite3",
+        "SELECT COUNT(*) AS n FROM agent_memories")
+    recent_memory = _ro_query(
+        data_dir / "agent_memory.sqlite3",
+        "SELECT content, created_at FROM agent_memories "
+        "ORDER BY created_at DESC LIMIT 3") or []
+    state_db = data_dir / "agent_state.sqlite3"
+    tasks = _ro_query(
+        state_db,
+        "SELECT task_id, source, goal, routed_agent, tool_id, status, "
+        "verdict, created_at FROM agent_tasks "
+        "ORDER BY created_at DESC LIMIT 5")
+    jobs = _ro_query(
+        state_db,
+        "SELECT job_id, name, schedule_type, interval_seconds, "
+        "daily_time, enabled, next_run_at, last_status "
+        "FROM scheduled_jobs ORDER BY next_run_at") or []
+    alerts = _ro_query(
+        state_db,
+        "SELECT COUNT(*) AS n FROM scheduler_alerts "
+        "WHERE acknowledged=0")
+    approvals = pending_approvals(data_dir)
+    return {
+        "roles": roles,
+        "registry_error": registry_error,
+        "memory_count": memory_rows[0]["n"] if memory_rows else 0,
+        "recent_memory": recent_memory,
+        "recent_tasks": tasks or [],
+        "tasks_available": tasks is not None,
+        "pending_approvals": approvals["pending"],
+        "approval_requests": approvals["requests"],
+        "scheduled_jobs": jobs,
+        "unacknowledged_alerts": alerts[0]["n"] if alerts else 0,
+    }
+
+
+
 def collect_dashboard(data_dir: Path | None = None,
-                      audit_db: str | None = None) -> dict:
+                      audit_db: str | None = None,
+                      registry_path: Path | None = None) -> dict:
     data_dir = Path(data_dir) if data_dir else ROOT / "data"
     if audit_db is None:
         for name in ("tool_audit.sqlite3", "audit.sqlite3"):
@@ -127,6 +208,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
         "status": collect_status(audit_db),
+        "agents": collect_agents(data_dir, registry_path),
         "paper_accounts": collect_paper_accounts(data_dir),
         "backtests": collect_backtests(data_dir),
     }
@@ -422,6 +504,84 @@ def _backtest_section(backtests: list[dict]) -> str:
     return head + "".join(blocks) + "</section>"
 
 
+def _agents_section(agents: dict) -> str:
+    head = '<section class="card"><h2>智能体指挥区</h2>'
+    if agents.get("registry_error"):
+        return (head + f'<p class="note">智能体注册表读取失败'
+                f'（{_esc(agents["registry_error"])}），已跳过。</p>'
+                "</section>")
+    role_cards = []
+    for role in agents["roles"]:
+        state = _badge(role["enabled"], "已启用", "配置未启用")
+        note = f"<br>{_esc(role['note'])}" if role["note"] else ""
+        role_cards.append(_kv(
+            f"{role['role']} · {role['name']}（{role['id']}）",
+            state + f" {_esc(role['mode'])}<br><code>"
+            + "</code> <code>".join(
+                _esc(p) for p in role["permissions"])
+            + "</code>" + note))
+    summary_cards = [
+        _kv("记忆条数", f"{agents['memory_count']} 条"),
+        _kv("待审批写请求", f"{agents['pending_approvals']} 条"
+            + ("（决定用 tools/approvals.py）"
+               if agents["pending_approvals"] else "")),
+        _kv("定时巡检", f"{len(agents['scheduled_jobs'])} 个任务 · "
+            f"未确认告警 {agents['unacknowledged_alerts']} 条"),
+    ]
+    block = ('<div class="grid">' + "".join(role_cards) + "</div>"
+             '<div class="grid" style="margin-top:12px">'
+             + "".join(summary_cards) + "</div>")
+    if agents["approval_requests"]:
+        rows = "".join(
+            f"<tr><td>{_esc(r['request_id'][:13])}…</td>"
+            f"<td>{_esc(r['agent_id'])}</td><td>{_esc(r['path'])}</td>"
+            f"<td>{_esc(r['expires_at'][:19])}</td></tr>"
+            for r in agents["approval_requests"])
+        block += ('<h3>待审批</h3><div class="tablewrap"><table>'
+                  "<tr><th>请求</th><th>智能体</th><th>目标</th>"
+                  "<th>过期</th></tr>" + rows + "</table></div>")
+    if agents["scheduled_jobs"]:
+        rows = "".join(
+            "<tr>"
+            f"<td>{_esc(j['name'])}</td>"
+            f"<td>{'每 ' + str(j['interval_seconds']) + 's' if j['schedule_type'] == 'interval' else '每日 ' + _esc(j['daily_time'])}</td>"
+            f"<td>{'启用' if j['enabled'] else '停用'}</td>"
+            f"<td>{_esc(j['next_run_at'][:19])}</td>"
+            f"<td>{_esc(j['last_status'] or '未运行')}</td></tr>"
+            for j in agents["scheduled_jobs"])
+        block += ('<h3>定时巡检</h3><div class="tablewrap"><table>'
+                  "<tr><th>任务</th><th>周期</th><th>状态</th>"
+                  "<th>下次运行</th><th>上次结果</th></tr>"
+                  + rows + "</table></div>")
+    block += "<h3>最近任务</h3>"
+    if agents["recent_tasks"]:
+        rows = "".join(
+            "<tr>"
+            f"<td>{_esc(t['created_at'][:19])}</td>"
+            f"<td>{_esc(t['source'])}</td>"
+            f"<td>{_esc(t['goal'][:60])}</td>"
+            f"<td>{_esc(t['routed_agent'] or '-')}</td>"
+            f"<td>{_esc(t['tool_id'] or '-')}</td>"
+            f"<td>{_esc(t['status'])}</td>"
+            f"<td>{_esc(t['verdict'] or '-')}</td></tr>"
+            for t in agents["recent_tasks"])
+        block += ('<div class="tablewrap"><table><tr><th>时间</th>'
+                  "<th>来源</th><th>目标</th><th>路由</th><th>工具</th>"
+                  "<th>状态</th><th>审计</th></tr>"
+                  + rows + "</table></div>")
+    else:
+        block += ('<p class="empty">暂无任务历史。用 '
+                  '<code>py tools\agent_chat.py</code> 对话派单后，'
+                  "最近任务在此显示。</p>")
+    if agents["recent_memory"]:
+        block += "<h3>最近记忆</h3>" + "".join(
+            f'<p class="empty">[{_esc(m["created_at"][:19])}] '
+            f'{_esc(m["content"][:160])}</p>'
+            for m in agents["recent_memory"])
+    return head + block + "</section>"
+
+
+
 def _audit_section(audit: dict) -> str:
     head = '<section class="card"><h2>最近审计</h2>'
     if not audit.get("database"):
@@ -504,6 +664,13 @@ def _kpi_section(dashboard: dict) -> str:
             f"{best['total_return_pct']:+.2f}%",
             _esc(best["strategy"]) + " · 模拟回测",
             _sparkline(closes[::step])))
+    agents = dashboard.get("agents") or {}
+    cards.append(("智能体记忆 MEMORY",
+                  str(agents.get("memory_count", 0)),
+                  "长期记忆条数", ""))
+    cards.append(("待审批 APPROVALS",
+                  str(agents.get("pending_approvals", 0)),
+                  "写请求待人工决定", ""))
     audit = status["audit"]
     cards.append(("审计记录 AUDIT",
                   str(audit.get("total_rows") or 0),
@@ -536,6 +703,7 @@ def render_html(dashboard: dict) -> str:
         + _header(dashboard)
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
+        + _agents_section(dashboard["agents"])
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])

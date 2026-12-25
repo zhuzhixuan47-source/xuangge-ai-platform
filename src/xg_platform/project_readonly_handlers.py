@@ -67,6 +67,8 @@ def list_directory(arguments: dict) -> str:
     if set(arguments) - {"path"}:
         raise ReadOnlyHandlerError("unsupported arguments")
     relative_path = arguments.get("path", "")
+    if relative_path == ".":
+        relative_path = ""
     path = _resolve_project_path(relative_path)
     if not path.is_dir():
         raise ReadOnlyHandlerError("requested path is not a directory")

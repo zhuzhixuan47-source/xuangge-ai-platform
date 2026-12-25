@@ -1,0 +1,547 @@
+"""智能体本地对话入口（规则理解 + 复合任务服务，全离线）。
+
+自然语言输入先经确定性规则路由（Mock 理解层）：识别领域角色与
+只读工具，交给 CompositeAgentService 分解/执行/审计/沉淀记忆。
+真实模型接入后只替换理解层（route_task），执行与安全门不变：
+写意图一律拒绝自动执行（走人工审批门）、未启用专业智能体只给
+规划状态、OKX/模拟交易不在对话层开启。
+
+本地 CLI 显式调用时，engineering 执行器以会话级最小权限启用
+（仅 project.read，内存覆盖、不改 config/agents.json 持久配置）；
+其余智能体保持注册表状态。任务历史落 data/agent_state.sqlite3，
+供仪表盘与 /tasks 查询。
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .agent_core import (
+    AgentMemoryStore, CompositeAgentService, CoordinationAudit,
+    MultiAgentCoordinator,
+)
+from .agent_runtime import AgentRuntime, SafePlanningAgent
+from .agent_scheduler import AgentScheduler, ScheduledJob
+from .orchestrator import DOMAIN_AGENT
+from .readonly_agent_loop import (
+    ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
+)
+from .registry import load_registry
+
+ROOT = Path(__file__).resolve().parents[2]
+MAX_INPUT_CHARS = 4000
+
+# 领域关键词 -> orchestrator 领域。顺序即优先级：写意图与交易先拦。
+_WRITE_WORDS = ("写文件", "写入", "修改文件", "改代码", "删除", "新建文件",
+                "创建文件", "覆盖", "编辑文件", "write file", "delete ")
+_QUANT_WORDS = ("btc", "eth", "okx", "行情", "交易", "下单", "做多",
+                "做空", "回测", "k线", "k 线", "合约", "仓位")
+_COMPUTER_WORDS = ("打开应用", "点击", "鼠标", "键盘", "桌面操作",
+                   "自动化操作电脑")
+_BUSINESS_WORDS = ("营销", "文案", "商业", "运营", "推广")
+_INTEL_WORDS = ("新闻", "情报", "舆情", "全球动态")
+_AUDIT_WORDS = ("审计", "复核", "安全检查", "审查")
+_ENGINEERING_WORDS = ("代码", "文件", "目录", "项目", "测试", "git",
+                      "系统", "搜索", "查找", "读取", "查看", "巡检",
+                      "状态", "结构", "readme", "grep", "配置")
+_GREETINGS = {"你好", "您好", "hi", "hello", "在吗", "兄弟"}
+_PATH_RE = re.compile(
+    r"(?<![\w.-])((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+"
+    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg))(?![\w.-])")
+_DIR_RE = re.compile(
+    r"(?<![\w.-])((?:src|tests|docs|config|tools|data)"
+    r"(?:/[A-Za-z0-9_-]+)*/?)(?![\w.-])")
+_QUOTED_RE = re.compile(r"[「\"'“]([^」\"'”]{1,120})[」\"'”]")
+
+
+@dataclass(frozen=True)
+class RoutedTask:
+    goal: str
+    domain: str
+    routed_agent: str       # 规则路由到的角色智能体
+    executor_agent: str     # 实际只读执行器（engineering）
+    tool_id: str | None     # None = 不执行（问候/写意图/未启用领域）
+    arguments: dict[str, Any]
+    action: str             # execute | greet | blocked_write | planned_only
+    reason: str
+
+
+def _extract_path(text: str) -> str | None:
+    match = _PATH_RE.search(text)
+    if match:
+        return match.group(1)
+    if "readme" in text.casefold():
+        return "README.md"
+    match = _DIR_RE.search(text)
+    if match:
+        return match.group(1).rstrip("/")
+    return None
+
+
+def _extract_query(text: str) -> str | None:
+    match = _QUOTED_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    for marker in ("包含", "关键词", "grep", "搜索", "查找", "找一下"):
+        idx = text.casefold().find(marker)
+        if idx >= 0:
+            rest = text[idx + len(marker):].strip(" ：:的")
+            token = re.split(r"[\s，。；;]+", rest)[0] if rest else ""
+            if token:
+                return token[:120]
+    return None
+
+
+def route_task(text: str) -> RoutedTask:
+    """确定性规则理解层：领域路由 + 只读工具选择。"""
+    goal = (text or "").strip()
+    if not goal:
+        raise ValueError("task text must not be empty")
+    if len(goal) > MAX_INPUT_CHARS:
+        raise ValueError("task text exceeds size limit")
+    lowered = goal.casefold()
+    if lowered in _GREETINGS:
+        return RoutedTask(goal, "general", "commander", "engineering",
+                          None, {}, "greet", "问候，不执行任务")
+    if any(word in lowered for word in _WRITE_WORDS):
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering", None, {},
+            "blocked_write",
+            "写意图不在对话层自动执行：须提交写请求并经人工审批"
+            "（tools/approvals.py），未批准一律不写")
+    for words, domain in ((_QUANT_WORDS, "quant"),
+                          (_COMPUTER_WORDS, "computer"),
+                          (_BUSINESS_WORDS, "business"),
+                          (_INTEL_WORDS, "intelligence")):
+        if any(word in lowered for word in words):
+            agent = DOMAIN_AGENT[domain]
+            return RoutedTask(
+                goal, domain, agent, "engineering", None, {},
+                "planned_only",
+                f"已路由到 {agent}，该专业智能体当前未启用，"
+                "只规划不执行（交易/外部能力需单独批准开启）")
+    audit_focus = any(word in lowered for word in _AUDIT_WORDS)
+    path = _extract_path(goal)
+    if "git" in lowered:
+        tool, args = "project.git_status", {"path": ""}
+    elif any(w in lowered for w in ("系统信息", "电脑配置", "系统状态",
+                                    "cpu", "磁盘")):
+        tool, args = "project.system_info", {}
+    elif any(w in lowered for w in ("测试结果", "test result")) \
+            and path:
+        tool, args = "project.read_test_result", {"path": path}
+    elif any(w in lowered for w in ("grep", "包含", "关键词")):
+        query = _extract_query(goal)
+        if query:
+            tool, args = "project.grep_files", \
+                {"query": query, "path": "src"}
+        else:
+            tool, args = "project.list_directory", {"path": ""}
+    elif any(w in lowered for w in ("搜索文件", "查找文件", "找文件",
+                                    "glob")):
+        pattern = _extract_query(goal) or "*.py"
+        if "*" not in pattern and "." not in pattern:
+            pattern = f"*{pattern}*"
+        tool, args = "project.search_files", \
+            {"pattern": pattern, "path": ""}
+    elif path and "." in Path(path).name:
+        tool, args = "project.read_text", {"path": path}
+    elif path:
+        tool, args = "project.list_directory", {"path": path}
+    elif any(w in lowered for w in ("巡检", "健康检查", "项目状态",
+                                    "状态检查")):
+        tool, args = "project.list_directory", {"path": ""}
+    elif any(w in lowered for w in _ENGINEERING_WORDS) or audit_focus:
+        tool, args = "project.list_directory", {"path": ""}
+    else:
+        # 通用任务：总经理接单，以项目目录只读巡检作为可执行落点。
+        tool, args = "project.list_directory", {"path": ""}
+    domain = "engineering" if any(
+        w in lowered for w in _ENGINEERING_WORDS) or audit_focus \
+        else "general"
+    routed = "safety_supervisor" if audit_focus else DOMAIN_AGENT[domain]
+    return RoutedTask(
+        goal, domain, routed, "engineering", tool, args, "execute",
+        "总经理派单 → engineering 只读执行 → 审计员复核"
+        if routed != "engineering" else
+        "engineering 只读执行 → 审计员复核")
+
+
+# ------------------------------------------------------------ 任务历史
+class AgentTaskStore:
+    """对话/定时任务历史（仪表盘最近任务与 /tasks 的数据源）。"""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS agent_tasks (
+                    task_id TEXT PRIMARY KEY, source TEXT NOT NULL,
+                    goal TEXT NOT NULL, routed_agent TEXT,
+                    executor_agent TEXT, tool_id TEXT,
+                    status TEXT NOT NULL, verdict TEXT,
+                    summary TEXT NOT NULL, output_preview TEXT NOT NULL,
+                    audit_id TEXT, created_at TEXT NOT NULL)
+            """)
+            db.commit()
+
+    def record(self, *, task_id: str, source: str, goal: str,
+               routed_agent: str | None, executor_agent: str | None,
+               tool_id: str | None, status: str, verdict: str | None,
+               summary: str, output: str = "",
+               audit_id: str | None = None,
+               now: datetime | None = None) -> None:
+        stamp = (now or datetime.now().astimezone()).isoformat()
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO agent_tasks VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, source, goal[:1000], routed_agent,
+                 executor_agent, tool_id, status, verdict,
+                 summary[:2000], output[:2000], audit_id, stamp))
+            db.commit()
+
+    def recent(self, limit: int = 10) -> list[dict]:
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be within [1, 100]")
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute(
+                "SELECT * FROM agent_tasks ORDER BY created_at DESC, "
+                "task_id DESC LIMIT ?", (limit,))]
+
+    def count(self) -> int:
+        with closing(sqlite3.connect(self.db_path)) as db:
+            return int(db.execute(
+                "SELECT COUNT(*) FROM agent_tasks").fetchone()[0])
+
+
+def pending_approvals(data_dir: Path) -> dict:
+    """只读查看审批队列（不创建 DB、不做决定）。"""
+    db_path = Path(data_dir) / "approvals.sqlite3"
+    if not db_path.is_file():
+        return {"queue_exists": False, "pending": 0, "requests": []}
+    try:
+        with closing(sqlite3.connect(
+                f"file:{db_path}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT request_id, agent_id, path, summary, status, "
+                "expires_at FROM write_requests WHERE status='pending' "
+                "ORDER BY created_at LIMIT 20").fetchall()
+    except sqlite3.Error as exc:
+        return {"queue_exists": True, "pending": 0, "requests": [],
+                "error": type(exc).__name__}
+    return {"queue_exists": True, "pending": len(rows),
+            "requests": [dict(r) for r in rows]}
+
+
+# ------------------------------------------------------------ 对话服务
+@dataclass(frozen=True)
+class ChatReply:
+    task_id: str
+    action: str
+    status: str
+    routed_agent: str
+    tool_id: str | None
+    verdict: str | None
+    summary: str
+    output: str
+    audit_id: str | None
+    recalled_memories: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "task_id": self.task_id, "action": self.action,
+            "status": self.status, "routed_agent": self.routed_agent,
+            "tool_id": self.tool_id, "verdict": self.verdict,
+            "summary": self.summary, "output": self.output,
+            "audit_id": self.audit_id,
+            "recalled_memories": self.recalled_memories,
+        }
+
+    def render(self) -> str:
+        lines = [
+            f"[路由] {self.routed_agent}"
+            + (f" · 工具 {self.tool_id}" if self.tool_id else "")
+            + f" · 状态 {self.status}"
+            + (f" · 审计 {self.verdict}" if self.verdict else ""),
+            self.summary,
+        ]
+        if self.recalled_memories:
+            lines.append(f"（召回 {self.recalled_memories} 条相关记忆）")
+        if self.output:
+            preview = self.output
+            if len(preview) > 3000:
+                preview = preview[:3000] + "\n…（产出已截断）"
+            lines.append("--- 产出 ---")
+            lines.append(preview)
+        if self.audit_id:
+            lines.append(f"审计记录: {self.audit_id}")
+        return "\n".join(lines)
+
+
+class AgentChatService:
+    """本地对话服务：命令 + 自然语言任务 + 定时巡检执行入口。"""
+
+    def __init__(self, *, root: Path, data_dir: Path,
+                 registry_path: Path,
+                 enable_session_executor: bool = True):
+        self.root = Path(root)
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.registry_path = Path(registry_path)
+        self.config_agents = load_registry(self.registry_path)
+        self.runtime = AgentRuntime(self.registry_path)
+        self.session_executor_enabled = False
+        if enable_session_executor:
+            engineering = self.runtime.agents.get("engineering")
+            if engineering is not None:
+                # 会话级最小权限覆盖：只读执行，不改持久配置，
+                # 不授予 project.write/okx/paper 任何能力。
+                self.runtime.agents["engineering"] = replace(
+                    engineering, enabled=True,
+                    permissions=("project.read",))
+                self.runtime.handlers["engineering"] = SafePlanningAgent()
+                self.session_executor_enabled = True
+        self.memory = AgentMemoryStore(
+            self.data_dir / "agent_memory.sqlite3")
+        self.coord_audit = CoordinationAudit(
+            self.data_dir / "coordination_audit.sqlite3")
+        self.coordinator = MultiAgentCoordinator(
+            self.runtime, self.coord_audit)
+        gateway = create_offline_readonly_tool_gateway(
+            audit_database=self.data_dir / "tool_audit.sqlite3",
+            agents=self.runtime.agents)
+        self.loop = ReadOnlyAgentLoop(
+            agent_runtime=self.runtime, tool_gateway=gateway)
+        self.composite = CompositeAgentService(
+            runtime=self.runtime, readonly_loop=self.loop,
+            memory=self.memory, coordinator=self.coordinator)
+        self.tasks = AgentTaskStore(self.data_dir / "agent_state.sqlite3")
+        self.scheduler = AgentScheduler(
+            self.data_dir / "agent_state.sqlite3")
+
+    # ------------------------------------------------------ 自然语言
+    def handle_text(self, text: str, *, source: str = "chat") -> ChatReply:
+        routed = route_task(text)
+        task_id = f"chat-{uuid.uuid4().hex[:12]}"
+        if routed.action == "greet":
+            return ChatReply(
+                task_id, "greet", "completed", routed.routed_agent,
+                None, None,
+                "你好，兄弟。我是轩哥AI智能体平台的本地对话入口。"
+                "直接说任务（如「查看项目结构」「读取 README.md」"
+                "「搜索包含 Guardian 的文件」），或用 /help 看命令。",
+                "", None)
+        if routed.action != "execute":
+            status = "blocked_write" if routed.action == "blocked_write" \
+                else "planned_not_executable"
+            self.tasks.record(
+                task_id=task_id, source=source, goal=routed.goal,
+                routed_agent=routed.routed_agent,
+                executor_agent=None, tool_id=None, status=status,
+                verdict=None, summary=routed.reason)
+            return ChatReply(
+                task_id, routed.action, status, routed.routed_agent,
+                None, None, routed.reason, "", None)
+        if not self.session_executor_enabled:
+            summary = ("engineering 执行器未启用（会话级只读执行未开启），"
+                       "任务只规划不执行。")
+            self.tasks.record(
+                task_id=task_id, source=source, goal=routed.goal,
+                routed_agent=routed.routed_agent, executor_agent=None,
+                tool_id=routed.tool_id, status="planned_not_executable",
+                verdict=None, summary=summary)
+            return ChatReply(
+                task_id, "planned_only", "planned_not_executable",
+                routed.routed_agent, routed.tool_id, None, summary,
+                "", None)
+        result = self.composite.run_composite(
+            task_id=task_id, goal=routed.goal,
+            tool_id=routed.tool_id or "", arguments=routed.arguments,
+            executor_agent=routed.executor_agent, tags=["chat"])
+        summary = f"{routed.reason}。{result.summary}"
+        self.tasks.record(
+            task_id=task_id, source=source, goal=routed.goal,
+            routed_agent=routed.routed_agent,
+            executor_agent=routed.executor_agent,
+            tool_id=routed.tool_id, status=result.status,
+            verdict=result.verdict, summary=summary,
+            output=result.output, audit_id=result.audit_id)
+        return ChatReply(
+            task_id, "execute", result.status, routed.routed_agent,
+            routed.tool_id, result.verdict, summary, result.output,
+            result.audit_id,
+            recalled_memories=len(result.recalled_memory_ids))
+
+    # ------------------------------------------------------ 定时巡检
+    def run_scheduled_job(self, job: ScheduledJob) -> dict:
+        """调度器 runner：只读巡检走复合服务，失败留协调审计。"""
+        task_id = f"sched-{job.job_id}-{uuid.uuid4().hex[:8]}"
+        result = self.composite.run_composite(
+            task_id=task_id, goal=job.goal, tool_id=job.tool_id,
+            arguments=dict(job.arguments),
+            executor_agent="engineering", tags=["scheduled", job.job_id])
+        self.tasks.record(
+            task_id=task_id, source=f"schedule:{job.job_id}",
+            goal=job.goal, routed_agent="commander",
+            executor_agent="engineering", tool_id=job.tool_id,
+            status=result.status, verdict=result.verdict,
+            summary=result.summary, output=result.output,
+            audit_id=result.audit_id)
+        if result.status != "completed":
+            self.coord_audit.record(
+                "scheduled_task_alert", from_role="general_manager",
+                to_role="auditor", envelope_id=task_id,
+                detail=f"job={job.job_id} status={result.status} "
+                       f"{result.summary[:300]}")
+        return {"status": result.status, "summary": result.summary,
+                "audit_id": result.audit_id, "verdict": result.verdict}
+
+    def tick_scheduler(self, *, now: datetime | None = None) -> list:
+        return self.scheduler.tick(self.run_scheduled_job, now=now)
+
+    # ------------------------------------------------------ 命令
+    def handle_command(self, text: str) -> str | None:
+        """处理 /命令；非命令返回 None。"""
+        stripped = (text or "").strip()
+        if not stripped.startswith("/"):
+            return None
+        parts = stripped[1:].split(maxsplit=1)
+        command = parts[0].casefold() if parts else ""
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        if command in ("help", "h", "?"):
+            return (
+                "命令：/status 平台与角色状态 · /memory [关键词] 记忆 · "
+                "/approvals 待审批写请求（只读查看，决定用 "
+                "tools/approvals.py）· /tasks 最近任务 · "
+                "/schedule 定时任务 · /exit 退出\n"
+                "自然语言示例：查看项目结构 / 读取 README.md / "
+                "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
+                "做一次项目巡检")
+        if command == "status":
+            return self._status_text()
+        if command == "memory":
+            return self._memory_text(argument)
+        if command == "approvals":
+            return self._approvals_text()
+        if command == "tasks":
+            return self._tasks_text()
+        if command == "schedule":
+            return self._schedule_text()
+        if command in ("exit", "quit"):
+            return "__EXIT__"
+        return f"未知命令 /{command}，用 /help 查看。"
+
+    def _status_text(self) -> str:
+        lines = ["轩哥AI智能体平台 · 本地对话入口状态"]
+        for agent_id in ("commander", "engineering", "safety_supervisor"):
+            config = self.config_agents.get(agent_id)
+            if config is None:
+                continue
+            state = "已启用" if config.enabled else "配置未启用"
+            if agent_id == "engineering" \
+                    and self.session_executor_enabled:
+                state += " · 本会话只读执行已启用（仅 project.read）"
+            lines.append(f"- {config.name}({agent_id})：{state}，"
+                         f"权限 {', '.join(config.permissions)}")
+        others = [a for a in self.config_agents.values()
+                  if a.id not in ("commander", "engineering",
+                                  "safety_supervisor")]
+        lines.append("- 其他专业智能体：" + "、".join(
+            f"{a.name}({'启用' if a.enabled else '未启用'})"
+            for a in others))
+        approvals = pending_approvals(self.data_dir)
+        lines.append(f"记忆 {self.memory.count()} 条 · "
+                     f"任务历史 {self.tasks.count()} 条 · "
+                     f"待审批写请求 {approvals['pending']} 条")
+        jobs = self.scheduler.list_jobs()
+        enabled = [j for j in jobs if j.enabled]
+        lines.append(f"定时任务 {len(jobs)} 个（启用 {len(enabled)}）"
+                     + (f"，下次 {min(j.next_run_at for j in enabled)}"
+                        if enabled else ""))
+        lines.append("安全门：写操作需人工审批 · OKX/模拟交易未开启 · "
+                     "生产 Listener/SCM 未启动 · Mock 规划器零成本")
+        return "\n".join(lines)
+
+    def _memory_text(self, query: str) -> str:
+        if query:
+            records = self.memory.recall(query, limit=10)
+            head = f"记忆召回「{query}」{len(records)} 条："
+        else:
+            records = self.memory.recent(10)
+            head = f"长期记忆共 {self.memory.count()} 条，最近 {len(records)} 条："
+        if not records:
+            return head + "\n（暂无）"
+        return head + "\n" + "\n".join(
+            f"- [{r.created_at[:19]}] {r.content[:160]}"
+            f"（标签 {', '.join(r.tags) or '无'}）" for r in records)
+
+    def _approvals_text(self) -> str:
+        approvals = pending_approvals(self.data_dir)
+        if not approvals["queue_exists"]:
+            return "审批队列尚不存在，待审批写请求 0 条。"
+        if approvals.get("error"):
+            return f"审批队列读取失败（{approvals['error']}）。"
+        if not approvals["requests"]:
+            return "待审批写请求 0 条。"
+        lines = [f"待审批写请求 {approvals['pending']} 条"
+                 "（决定请用 tools/approvals.py）："]
+        lines += [
+            f"- {r['request_id']} {r['agent_id']} -> {r['path']} "
+            f"过期 {r['expires_at']} {r['summary']}"
+            for r in approvals["requests"]]
+        return "\n".join(lines)
+
+    def _tasks_text(self) -> str:
+        tasks = self.tasks.recent(10)
+        if not tasks:
+            return "暂无任务历史。"
+        return "最近任务：\n" + "\n".join(
+            f"- [{t['created_at'][:19]}] ({t['source']}) {t['goal'][:60]} "
+            f"→ {t['status']}"
+            + (f" / 审计 {t['verdict']}" if t["verdict"] else "")
+            for t in tasks)
+
+    def _schedule_text(self) -> str:
+        jobs = self.scheduler.list_jobs()
+        if not jobs:
+            return ("暂无定时任务。用 tools/agent_scheduler.py add "
+                    "添加只读巡检，tick --once 推进一格。")
+        lines = ["定时任务："]
+        for job in jobs:
+            schedule = f"每 {job.interval_seconds}s" \
+                if job.schedule_type == "interval" \
+                else f"每日 {job.daily_time}"
+            lines.append(
+                f"- {job.job_id}「{job.name}」{schedule} · "
+                f"{'启用' if job.enabled else '停用'} · "
+                f"下次 {job.next_run_at} · 上次 {job.last_status or '未运行'}")
+        alerts = self.scheduler.alerts(unacknowledged_only=True)
+        if alerts:
+            lines.append(f"未确认告警 {len(alerts)} 条，最近："
+                         f"{alerts[0]['message'][:160]}")
+        return "\n".join(lines)
+
+
+def build_chat_service(*, root: Path | None = None,
+                       data_dir: Path | None = None,
+                       registry_path: Path | None = None,
+                       enable_session_executor: bool = True
+                       ) -> AgentChatService:
+    root = Path(root) if root else ROOT
+    return AgentChatService(
+        root=root,
+        data_dir=Path(data_dir) if data_dir else root / "data",
+        registry_path=Path(registry_path) if registry_path
+        else root / "config" / "agents.json",
+        enable_session_executor=enable_session_executor)

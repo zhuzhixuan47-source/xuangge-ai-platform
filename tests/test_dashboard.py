@@ -53,7 +53,10 @@ class DashboardTests(unittest.TestCase):
                        "模拟账户", "未启用", "策略回测对比", "暂无数据",
                        "最近审计", "暂无审计", "非实盘", "生成时间",
                        "COMMAND DECK", "测试基线 TESTS", "模拟权益",
-                       "审计记录 AUDIT", 'id="clock"'):
+                       "审计记录 AUDIT", 'id="clock"',
+                       "智能体指挥区", "总经理", "审计员",
+                       "记忆条数", "待审批写请求", "最近任务",
+                       "智能体记忆 MEMORY", "待审批 APPROVALS"):
             self.assertIn(marker, page)
 
     def test_no_external_resources(self):
@@ -111,6 +114,44 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("paper.trade", page)
         self.assertIn("quant_research", page)
         self.assertIn("共 1 行", page)
+
+    def test_agent_section_with_tasks_memory_approvals_scheduler(self):
+        from xg_platform.agent_chat import AgentTaskStore
+        from xg_platform.agent_core import AgentMemoryStore
+        from xg_platform.agent_scheduler import AgentScheduler
+        AgentMemoryStore(self.data / "agent_memory.sqlite3").remember(
+            "项目巡检经验", tags=["experience"])
+        AgentTaskStore(self.data / "agent_state.sqlite3").record(
+            task_id="t1", source="chat", goal="查看项目结构",
+            routed_agent="engineering", executor_agent="engineering",
+            tool_id="project.list_directory", status="completed",
+            verdict="PASS", summary="ok", audit_id="a1")
+        AgentScheduler(self.data / "agent_state.sqlite3").add_job(
+            name="每日项目巡检", goal="做一次项目巡检",
+            tool_id="project.list_directory", arguments={"path": ""},
+            daily_time="09:00")
+        with closing(sqlite3.connect(
+                self.data / "approvals.sqlite3")) as db:
+            db.execute(
+                "CREATE TABLE write_requests (request_id TEXT, "
+                "agent_id TEXT, path TEXT, summary TEXT, status TEXT, "
+                "created_at TEXT, expires_at TEXT)")
+            db.execute(
+                "INSERT INTO write_requests VALUES ('r1','engineering',"
+                "'docs/x.md','改文档','pending','2026-12-25T00:00:00',"
+                "'2026-12-25T01:00:00')")
+            db.commit()
+        page = self._render()
+        for marker in ("智能体指挥区", "项目巡检经验", "查看项目结构",
+                       "每日项目巡检", "docs/x.md", "1 条"):
+            self.assertIn(marker, page)
+
+    def test_agent_section_corrupt_state_degrades(self):
+        (self.data / "agent_state.sqlite3").write_bytes(b"not a db")
+        (self.data / "agent_memory.sqlite3").write_bytes(b"not a db")
+        page = self._render()
+        self.assertIn("智能体指挥区", page)
+        self.assertIn("暂无任务历史", page)
 
     def test_generate_writes_file_and_cli_runs(self):
         output = dashboard.generate(self.data)
