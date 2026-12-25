@@ -26,6 +26,8 @@ _ALLOWED = {
     "xg_platform.project_readonly_handlers:read_test_result",
     # OKX read-only handler: transport disabled by default, fail-closed.
     "xg_platform.okx_readonly:okx_readonly_query",
+    # Paper trading handler: simulated fills only, no real-order path.
+    "xg_platform.paper_trading:paper_trade",
 }
 
 

@@ -26,3 +26,10 @@
 - 凭据只从环境变量 OKX_API_KEY / OKX_API_SECRET / OKX_PASSPHRASE 读取，不落盘、不进日志/错误；transport 默认禁用，未发真实请求。后续开启顺序：只读 Key（永不开提现）→ 模拟盘 → 小额实盘（单独批准+风控+kill switch）。
 - 闭环接入：工具 `okx.query`、能力 `okx.readonly`（quant_research 已授予但 agent 默认禁用）；网关注册与 loop 均需显式 enable_okx_readonly=True，handler 本身 transport 禁用、fail-closed 返回 not_enabled。
 - `tools/platform_status.py`：一条命令自查测试基线、Guardian/闭环/provider/OKX 启用状态与最近审计摘要（--json / --audit-db），只读、不联网、不打印凭据值。
+
+## 模拟交易层 paper trading（2026-12-25，零成本、全离线）
+- `paper_trading.PaperAccount`：本地虚拟永续合约账户（初始资金可配），市价/限价/止损/止盈模拟撮合，taker/maker 手续费与滑点模型，持仓/已实现与未实现盈亏、保证金占用、简化强平价估算与强制平仓。模块无网络代码、不导入 OKX 连接器，代码层无真实下单路径。
+- 风控 `RiskLimits`：单笔/总名义仓位上限、最大杠杆上限（默认 20x）、保证金充足校验、单日亏损熔断（熔断后只许减仓/平仓，跨日重置）、kill switch（API engage/release 或文件标志，停所有新开仓单，挂单触发时亦拦截）；所有风控拒绝留审计（audit 事件 risk_rejected）。
+- 策略接口 `Strategy` 协议 + 示例 `MovingAverageCross`（快慢均线金叉开多、死叉平仓）；`generate_sample_candles` 本地确定性合成 K 线（种子固定，不联网）；`run_backtest` 输出收益/最大回撤/胜率/手续费/风控拒绝数报告，同输入结果确定。
+- 闭环接入：工具 `paper.trade`、能力 `paper.trade`（quant_research 已授予但 agent 默认禁用）、风险级 `simulated`（网关硬限制：仅 paper.* 工具 + paper.trade 能力可用，真实写工具仍拒绝注册）；网关注册与 loop 均需显式 enable_paper_trading=True，模拟下单走一次性 ticket + 审计；虚拟账户状态存本地 data/paper_trading/<account>.json（账户名白名单校验防路径穿越）。
+- 后续顺序不变：模拟交易验证策略与风控 → OKX 只读 Key → 模拟盘 → 小额实盘（单独批准+风控+kill switch，永不开提现）。

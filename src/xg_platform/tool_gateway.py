@@ -45,7 +45,15 @@ class ToolSpec:
     def __post_init__(self) -> None:
         if not self.tool_id or not self.description or not self.capability:
             raise ValueError("tool identity, description and capability are required")
-        if self.risk != "read_only":
+        if self.risk == "simulated":
+            # Simulated tools mutate only a local virtual account; they
+            # must never be a disguise for a real write/exchange tool.
+            if not self.tool_id.startswith("paper.") \
+                    or self.capability != "paper.trade":
+                raise ValueError(
+                    "simulated risk is reserved for paper.* tools "
+                    "with paper.trade capability")
+        elif self.risk != "read_only":
             raise ValueError("only read_only tools may be registered")
         if not 1 <= self.max_output_chars <= 100_000:
             raise ValueError("invalid output limit")
@@ -208,7 +216,7 @@ class ToolGateway:
             raise ToolDeniedError("unknown tool or trusted agent denied")
         if agent.enabled is not True or spec.capability not in agent.permissions:
             raise ToolDeniedError("agent disabled or capability not granted")
-        if spec.risk != "read_only":
+        if spec.risk not in ("read_only", "simulated"):
             raise ToolDeniedError("non-read-only tool denied")
         if tool_id not in self._handler_refs:
             raise ToolDeniedError("no trusted isolated handler is registered")

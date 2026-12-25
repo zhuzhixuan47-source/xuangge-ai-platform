@@ -36,8 +36,16 @@ READONLY_TOOL_IDS = frozenset({
 READONLY_CAPABILITY = "project.read"
 OKX_CAPABILITY = "okx.readonly"
 OKX_TOOL_IDS = frozenset({"okx.query"})
+PAPER_CAPABILITY = "paper.trade"
+PAPER_TOOL_IDS = frozenset({"paper.trade"})
 _TOOL_CAPABILITIES = {tool: READONLY_CAPABILITY for tool in READONLY_TOOL_IDS}
 _TOOL_CAPABILITIES.update({tool: OKX_CAPABILITY for tool in OKX_TOOL_IDS})
+_TOOL_CAPABILITIES.update({tool: PAPER_CAPABILITY for tool in PAPER_TOOL_IDS})
+# Paper tools are simulated (local virtual account only), never read_only
+# in disguise and never a real write path.
+_TOOL_RISKS = {tool: "read_only"
+               for tool in READONLY_TOOL_IDS | OKX_TOOL_IDS}
+_TOOL_RISKS.update({tool: "simulated" for tool in PAPER_TOOL_IDS})
 
 _PROJECT_HANDLERS = {
     "project.list_directory": HandlerRef(
@@ -107,15 +115,37 @@ _OKX_SPECS = (
 )
 
 
+_PAPER_HANDLERS = {
+    "paper.trade": HandlerRef("xg_platform.paper_trading", "paper_trade"),
+}
+_PAPER_SPECS = (
+    ToolSpec("paper.trade",
+             "Paper trading simulation (local virtual account, simulated "
+             "fills only; no real exchange order path)",
+             PAPER_CAPABILITY, "simulated",
+             {"action": "string", "account": "string", "symbol": "string",
+              "side": "string", "order_type": "string", "qty": "string",
+              "price": "string", "limit_price": "string",
+              "leverage": "string", "reduce_only": "boolean",
+              "fast": "string", "slow": "string", "candles": "string",
+              "seed": "string"},
+             max_output_chars=64_000, timeout_seconds=30),
+)
+
+
 def create_offline_readonly_tool_gateway(
         *, audit_database: str | Path, agents: dict[str, Agent],
-        enable_okx_readonly: bool = False) -> ToolGateway:
-    """OKX tools register only when explicitly enabled (default off)."""
+        enable_okx_readonly: bool = False,
+        enable_paper_trading: bool = False) -> ToolGateway:
+    """OKX/paper tools register only when explicitly enabled (default off)."""
     root = Path(__file__).resolve().parents[2]
-    specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ())
+    specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ()) \
+        + (_PAPER_SPECS if enable_paper_trading else ())
     handlers = dict(_PROJECT_HANDLERS)
     if enable_okx_readonly:
         handlers.update(_OKX_HANDLERS)
+    if enable_paper_trading:
+        handlers.update(_PAPER_HANDLERS)
     return ToolGateway(
         specs, handlers, audit_database,
         agents=agents, import_root=root,
@@ -143,7 +173,8 @@ class ReadOnlyAgentLoop:
     def __init__(self, *, agent_runtime: AgentRuntime,
                  tool_gateway: ToolGateway,
                  model_gateway: OfflineModelGateway | None = None,
-                 enable_okx_readonly: bool = False):
+                 enable_okx_readonly: bool = False,
+                 enable_paper_trading: bool = False):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
@@ -151,6 +182,7 @@ class ReadOnlyAgentLoop:
         # and this loop flag; the connector transport stays disabled
         # until a further explicit decision.
         self.enable_okx_readonly = enable_okx_readonly is True
+        self.enable_paper_trading = enable_paper_trading is True
 
     def run(self, *, agent_id: str, task_id: str, goal: str, tool_id: str,
             arguments: dict[str, Any],
@@ -169,12 +201,15 @@ class ReadOnlyAgentLoop:
         if tool_id in OKX_TOOL_IDS and not self.enable_okx_readonly:
             return blocked("blocked_okx_not_enabled",
                            "okx.readonly 默认禁用，需显式开启后才能查询。")
+        if tool_id in PAPER_TOOL_IDS and not self.enable_paper_trading:
+            return blocked("blocked_paper_not_enabled",
+                           "paper.trade 默认禁用，需显式开启后才能模拟交易。")
         capability = _TOOL_CAPABILITIES[tool_id]
         spec = self.tool_gateway.specs.get(tool_id)
-        if spec is None or spec.risk != "read_only" \
+        if spec is None or spec.risk != _TOOL_RISKS[tool_id] \
                 or spec.capability != capability:
             return blocked("blocked_tool_not_readonly",
-                           f"工具规格不是只读 {capability}，已拒绝。")
+                           f"工具规格与 {capability} 不符，已拒绝。")
 
         # 2) AgentRuntime permission + planning gate (tool capability).
         plan = self.agent_runtime.dispatch(
@@ -204,6 +239,13 @@ class ReadOnlyAgentLoop:
                                f"模型网关拒绝（{type(exc).__name__}），未执行工具。")
             model_text = gateway_result.response.text
             charge = str(gateway_result.charged_usd)
+
+        if tool_id in PAPER_TOOL_IDS:
+            # Gateway requires exact-schema arguments; fill neutral
+            # defaults for omitted optional paper fields.
+            defaults = {"string": "", "integer": 0, "boolean": False}
+            arguments = {key: arguments.get(key, defaults[kind])
+                         for key, kind in spec.input_schema.items()}
 
         # 4) One-use approval ticket + audited isolated execution.
         try:

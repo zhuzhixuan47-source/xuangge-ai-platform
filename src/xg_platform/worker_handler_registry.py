@@ -1,4 +1,4 @@
-﻿"""Closed child-process Handler ID registry. Entries are trusted static code only."""
+"""Closed child-process Handler ID registry. Entries are trusted static code only."""
 from types import MappingProxyType
 
 STATIC_HANDLER_REGISTRY = MappingProxyType({
@@ -6,6 +6,7 @@ STATIC_HANDLER_REGISTRY = MappingProxyType({
     "xg_platform.project_readonly_handlers:read_text": ("xg_platform.project_readonly_handlers", "read_text"),
     "xg_platform.project_readonly_handlers:read_test_result": ("xg_platform.project_readonly_handlers", "read_test_result"),
     "xg_platform.okx_readonly:okx_readonly_query": ("xg_platform.okx_readonly", "okx_readonly_query"),
+    "xg_platform.paper_trading:paper_trade": ("xg_platform.paper_trading", "paper_trade"),
     "tests.worker_handlers:return_text": ("tests.worker_handlers", "return_text"),
     "tests.worker_handlers:write_stdout_noise": ("tests.worker_handlers", "write_stdout_noise"),
     "tests.worker_handlers:too_slow": ("tests.worker_handlers", "too_slow"),
