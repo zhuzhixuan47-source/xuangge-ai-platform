@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agent_runtime import AgentRuntime
+from .observability import AUDIT_CHAINS, chain_values, ensure_chain_columns
 from .readonly_agent_loop import ReadOnlyAgentLoop
 
 ROLE_GENERAL_MANAGER = "general_manager"
@@ -238,18 +239,31 @@ class CoordinationAudit:
                     event TEXT NOT NULL, from_role TEXT, to_role TEXT,
                     envelope_id TEXT, detail TEXT NOT NULL)
             """)
+            ensure_chain_columns(
+                db, "coordination_audit",
+                AUDIT_CHAINS["coordination_audit"][1])
             db.commit()
 
     def record(self, event: str, *, from_role: str = "",
                to_role: str = "", envelope_id: str = "",
                detail: str = "") -> None:
-        with closing(sqlite3.connect(self.path)) as db:
+        stamp = _now().isoformat()
+        detail = detail[:2000]
+        with closing(sqlite3.connect(self.path,
+                                     isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            seq, prev_hash, row_hash = chain_values(
+                db, "coordination_audit",
+                {"at": stamp, "event": event, "from_role": from_role,
+                 "to_role": to_role, "envelope_id": envelope_id,
+                 "detail": detail})
             db.execute(
                 "INSERT INTO coordination_audit"
-                "(at,event,from_role,to_role,envelope_id,detail) "
-                "VALUES (?,?,?,?,?,?)",
-                (_now().isoformat(), event, from_role, to_role,
-                 envelope_id, detail[:2000]))
+                "(at,event,from_role,to_role,envelope_id,detail,"
+                "chain_seq,prev_hash,row_hash) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (stamp, event, from_role, to_role,
+                 envelope_id, detail, seq, prev_hash, row_hash))
             db.commit()
 
     def events(self) -> list[dict]:

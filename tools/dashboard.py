@@ -250,6 +250,18 @@ def collect_evaluation(data_dir: Path) -> dict:
                 "reviews": {"total": 0, "recent": []}}
 
 
+def collect_health_section(data_dir: Path) -> dict:
+    """Health score + alerts; missing/corrupt degrades gracefully."""
+    try:
+        from xg_platform.observability import collect_health
+        return collect_health(ROOT, data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"score": None, "status": "unknown", "checks": [],
+                "issues": [], "alerts": {"alerts": [],
+                "unacknowledged": 0, "critical_unacknowledged": 0},
+                "error": type(exc).__name__}
+
+
 def collect_reports(data_dir: Path) -> dict:
     """Generated Markdown reports under data/reports/; degrades."""
     folder = data_dir / "reports"
@@ -279,6 +291,7 @@ def collect_dashboard(data_dir: Path | None = None,
                 audit_db = str(data_dir / name)
                 break
     return {
+        "health": collect_health_section(data_dir),
         "goals": collect_goals(data_dir),
         "knowledge": collect_knowledge(data_dir),
         "evaluation": collect_evaluation(data_dir),
@@ -812,6 +825,39 @@ def _reports_section(reports_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _health_section(health: dict) -> str:
+    head = '<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>'
+    health = health or {}
+    if health.get("error"):
+        return (head + '<p class="note">健康检查读取失败'
+                f'（{_esc(health["error"])}）。</p></section>')
+    icons = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
+    checks = "".join(
+        f"<tr><td>{icons.get(c['status'], '?')} {_esc(c['name'])}</td>"
+        f"<td>{_esc(c['detail'])}</td></tr>"
+        for c in health.get("checks") or [])
+    alerts = (health.get("alerts") or {}).get("alerts") or []
+    alert_rows = "".join(
+        f"<tr><td>{_esc(a.get('severity'))}</td>"
+        f"<td>{_esc(a.get('source'))}/{_esc(a.get('category'))}</td>"
+        f"<td>{_esc(str(a.get('message') or '')[:160])}</td>"
+        f"<td>{'已确认' if a.get('acknowledged') else '未确认'}"
+        f" x{a.get('occurrences', 1)}</td></tr>" for a in alerts[:10])
+    alert_html = (
+        '<div class="tablewrap"><table><tr><th>级别</th><th>来源</th>'
+        "<th>告警</th><th>状态</th></tr>" + alert_rows
+        + "</table></div>") if alert_rows else \
+        '<p class="empty">告警中心暂无告警。✅</p>'
+    return (head
+            + f'<p class="empty">健康分 <b>{_esc(health.get("score"))}'
+              f'/100</b>（{_esc(health.get("status"))}）· '
+              '审计哈希链校验 · <code>py tools\\health.py</code> 自检 · '
+              '确认告警 <code>/alerts ack &lt;id&gt;</code></p>'
+            + '<div class="tablewrap"><table><tr><th>检查项</th>'
+              "<th>结果</th></tr>" + checks + "</table></div>"
+            + alert_html + "</section>")
+
+
 def _audit_section(audit: dict) -> str:
     head = '<section class="card"><h2>最近审计</h2>'
     if not audit.get("database"):
@@ -917,6 +963,12 @@ def _kpi_section(dashboard: dict) -> str:
                          "skills_needing_optimization") or []))
                      if evaluation.get("skills_needing_optimization")
                      else ""), ""))
+    health = dashboard.get("health") or {}
+    cards.append(("健康分 HEALTH",
+                  str(health.get("score") if health.get("score")
+                      is not None else "-"),
+                  f"未确认告警 {(health.get('alerts') or {}).get('unacknowledged', 0)} 条",
+                  ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -952,6 +1004,7 @@ def render_html(dashboard: dict) -> str:
         + _header(dashboard)
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
+        + _health_section(dashboard.get("health") or {})
         + _agents_section(dashboard["agents"])
         + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})

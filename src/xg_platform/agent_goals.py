@@ -26,6 +26,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 
+from .observability import AlertStore
+
 GOAL_PENDING = "pending"
 GOAL_RUNNING = "running"
 GOAL_COMPLETED = "completed"
@@ -426,6 +428,17 @@ class GoalRunner:
                     status=status, verdict=verdict, summary=summary,
                     goal=goal.title, steps=steps_used)
                 review_id = record.review_id
+            if status in (GOAL_FAILED, GOAL_BUDGET_EXCEEDED,
+                          GOAL_ACCEPTANCE_FAILED):
+                try:
+                    AlertStore(self.store.db_path).raise_alert(
+                        source="goals", category=status,
+                        severity="critical"
+                        if status == GOAL_BUDGET_EXCEEDED else "warning",
+                        message=f"目标「{goal.title}」{status}：{summary[:300]}",
+                        dedupe_key=f"goal:{goal_id}:{status}")
+                except Exception:
+                    pass  # 告警失败不拖垮目标循环，审计仍在
             self.store.audit(
                 goal_id, "goal_run_finished",
                 f"status={status} verdict={verdict} "

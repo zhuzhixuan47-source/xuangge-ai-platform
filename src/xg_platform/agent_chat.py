@@ -33,6 +33,8 @@ from .agent_improvement import (
 from .agent_runtime import AgentRuntime, SafePlanningAgent
 from .agent_scheduler import AgentScheduler, ScheduledJob
 from .knowledge_base import KnowledgeBase
+from .observability import (AlertStore, collect_alerts,
+                            collect_health, format_health)
 from .orchestrator import DOMAIN_AGENT
 from .readonly_agent_loop import (
     ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
@@ -473,6 +475,16 @@ class AgentChatService:
             tool_id=routed.tool_id, status=result.status,
             verdict=result.verdict, summary=summary,
             output=result.output, audit_id=result.audit_id)
+        if result.status != "completed":
+            try:
+                AlertStore(self.data_dir / "agent_state.sqlite3") \
+                    .raise_alert(
+                        source="chat", category="task_failed",
+                        severity="warning",
+                        message=f"任务失败 {task_id}：{summary[:300]}",
+                        dedupe_key=f"task:{task_id}")
+            except Exception:
+                pass
         return ChatReply(
             task_id, "execute", result.status, routed.routed_agent,
             routed.tool_id, result.verdict, summary, result.output,
@@ -627,7 +639,8 @@ class AgentChatService:
                 "/approvals 待审批写请求（只读查看，决定用 "
                 "tools/approvals.py）· /tasks 最近任务 · "
                 "/schedule 定时任务 · /evaluate 能力评估 · "
-                "/reviews 最近复盘 · /exit 退出\n"
+                "/reviews 最近复盘 · /health 健康检查 · "
+                "/alerts [ack <id>] 告警中心 · /exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
                 "做一次项目巡检")
@@ -649,9 +662,36 @@ class AgentChatService:
             return format_evaluation(collect_evaluation(self.data_dir))
         if command == "reviews":
             return self._reviews_text()
+        if command == "health":
+            return format_health(collect_health(
+                self.root, self.data_dir, raise_alerts=True))
+        if command == "alerts":
+            return self._alerts_text(argument)
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _alerts_text(self, argument: str) -> str:
+        store = AlertStore(self.data_dir / "agent_state.sqlite3")
+        parts = argument.split(maxsplit=1)
+        if parts and parts[0] == "ack" and len(parts) == 2:
+            ok = store.acknowledge(parts[1].strip())
+            return (f"告警 {parts[1].strip()} 已确认。" if ok
+                    else "未找到该未确认告警（可能已确认）。")
+        data = collect_alerts(self.data_dir)
+        if not data["alerts"]:
+            return "告警中心：暂无告警。✅"
+        lines = [f"告警中心：未确认 {data['unacknowledged']} 条"
+                 f"（critical {data['critical_unacknowledged']}），"
+                 "确认用 /alerts ack <alert_id>"]
+        for alert in data["alerts"][:10]:
+            state = "已确认" if alert.get("acknowledged") else "未确认"
+            lines.append(
+                f"- [{alert.get('severity')}/{state}] "
+                f"{alert.get('alert_id')} ({alert.get('source')}/"
+                f"{alert.get('category')}) x{alert.get('occurrences', 1)} "
+                f"{str(alert.get('message') or '')[:160]}")
+        return "\n".join(lines)
 
     def _reviews_text(self) -> str:
         records = self.improvement.store.recent(10)

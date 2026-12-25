@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from .observability import AUDIT_CHAINS, chain_values, ensure_chain_columns
 from .registry import Agent
 from .isolated_worker import (
     HandlerRef, IsolatedWorkerExecutor, WorkerError, WorkerResult,
@@ -169,6 +170,8 @@ class ToolGateway:
             columns = {row[1] for row in db.execute("PRAGMA table_info(tool_audit)")}
             if "finished_at" not in columns:
                 db.execute("ALTER TABLE tool_audit ADD COLUMN finished_at TEXT")
+            ensure_chain_columns(db, "tool_audit",
+                                 AUDIT_CHAINS["tool_audit"][1])
 
     @staticmethod
     def _validated_agent_snapshot(agents: Mapping[str, Agent]) -> Mapping[str, Agent]:
@@ -287,13 +290,20 @@ class ToolGateway:
             with self._lock, closing(sqlite3.connect(
                 self.audit_database, isolation_level=None
             )) as db:
+                seq, prev_hash, row_hash = chain_values(db, "tool_audit", {
+                    "audit_id": audit_id, "at": started_at,
+                    "agent_id": agent_id, "tool_id": spec.tool_id,
+                    "capability": spec.capability,
+                    "arguments_digest": approval.arguments_digest})
                 db.execute(
                     """INSERT INTO tool_audit
                     (audit_id, at, agent_id, tool_id, capability,
-                     arguments_digest, status, output_chars)
-                    VALUES (?, ?, ?, ?, ?, ?, 'started', 0)""",
+                     arguments_digest, status, output_chars,
+                     chain_seq, prev_hash, row_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, 'started', 0, ?, ?, ?)""",
                     (audit_id, started_at, agent_id, spec.tool_id,
-                     spec.capability, approval.arguments_digest),
+                     spec.capability, approval.arguments_digest,
+                     seq, prev_hash, row_hash),
                 )
         except sqlite3.Error as exc:
             raise ToolAuditError("audit start write failed; Worker was not started") from exc

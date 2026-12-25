@@ -34,6 +34,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .observability import AUDIT_CHAINS, chain_values, ensure_chain_columns
 from .project_readonly_handlers import (
     _ALLOWED_TEXT_SUFFIXES, _FORBIDDEN, PROJECT_ROOT, ReadOnlyHandlerError,
 )
@@ -221,6 +222,8 @@ class WriteApprovalGate:
                     actor TEXT NOT NULL,
                     detail TEXT NOT NULL
                 )""")
+            ensure_chain_columns(db, "write_audit",
+                                 AUDIT_CHAINS["write_audit"][1])
 
     # -- internals -----------------------------------------------------
     def _require_enabled(self) -> None:
@@ -263,10 +266,18 @@ class WriteApprovalGate:
 
     def _audit(self, db, request_id: str, event: str, actor: str,
                detail: str, stamp: datetime) -> None:
+        audit_id = str(uuid.uuid4())
+        detail = detail[:500]
+        seq, prev_hash, row_hash = chain_values(db, "write_audit", {
+            "audit_id": audit_id, "at": stamp.isoformat(),
+            "request_id": request_id, "event": event,
+            "actor": actor, "detail": detail})
         db.execute(
-            "INSERT INTO write_audit VALUES (?, ?, ?, ?, ?, ?)",
-            (str(uuid.uuid4()), stamp.isoformat(), request_id, event,
-             actor, detail[:500]))
+            "INSERT INTO write_audit (audit_id, at, request_id, event,"
+            " actor, detail, chain_seq, prev_hash, row_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (audit_id, stamp.isoformat(), request_id, event,
+             actor, detail, seq, prev_hash, row_hash))
 
     @staticmethod
     def _row_dict(row) -> dict:
