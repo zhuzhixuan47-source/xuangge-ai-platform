@@ -70,3 +70,9 @@
 - 执行走 CompositeAgentService（分解/审计/记忆沉淀），逐步 ticket+审计；对话入口按触发词匹配技能（写/交易意图仍先拦截），`/skills` 查看列表。
 - 管理 CLI：`py tools\skills.py list|show <name>|run <name> --param k=v`。
 - 仪表盘新增「智能体技能 SKILLS」区（技能/描述/触发词/步骤/能力，坏包降级提示）。
+
+## 自主任务循环（2026-12-25，零成本、智能体主线）
+- `agent_goals.GoalStore/GoalRunner`：目标 = 描述 + 验收标准 + 预算上限（步数 ≤50 硬顶、模拟成本 ≤5 USD 硬顶），状态机 pending→running→completed/failed/budget_exceeded/acceptance_failed，落 `data/agent_state.sqlite3`（agent_goals/goal_steps/goal_audit）。
+- 自主循环：Mock 规划器按连接词分解子任务 → 逐个经对话/复合服务执行（ticket/审计/成本门控不变，写意图仍拦截）→ 每步评估决定 continue/adjust（换表述重试）/complete/fail；步数与成本预算执行前硬检查，超限自动停并上报，绝不无界循环；每步最低模拟记账保证预算收敛。
+- 完成判定：审计员规则复核（步骤成功 + 审计记录 + 验收标记须出现在产出中），验收失败不标记完成、不沉淀记忆；完成才沉淀经验记忆。已完成目标不可重跑，失败/超限/验收失败可调预算重跑。
+- CLI：`py tools\goals.py create --title .. --description .. --accept 标记 --max-steps 10 --max-cost 0.10` / `list` / `run <id>` / `status <id>`；仪表盘新增「自主目标 GOALS」区与 KPI 卡。

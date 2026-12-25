@@ -195,6 +195,22 @@ def collect_agents(data_dir: Path,
 
 
 
+def collect_goals(data_dir: Path) -> dict:
+    """Goal section data; missing/corrupt DB degrades gracefully."""
+    rows = _ro_query(
+        data_dir / "agent_state.sqlite3",
+        "SELECT goal_id, title, status, steps_used, max_steps, "
+        "cost_used_usd, max_cost_usd, verdict, updated_at "
+        "FROM agent_goals ORDER BY created_at DESC LIMIT 10")
+    if rows is None:
+        return {"goals": [], "available": False,
+                "counts": {}}
+    counts = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    return {"goals": rows, "available": True, "counts": counts}
+
+
 def collect_skills(skills_dir: Path | None = None) -> dict:
     """Skill packages for the dashboard; invalid packs degrade to note."""
     try:
@@ -216,6 +232,7 @@ def collect_dashboard(data_dir: Path | None = None,
                 audit_db = str(data_dir / name)
                 break
     return {
+        "goals": collect_goals(data_dir),
         "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -594,6 +611,28 @@ def _agents_section(agents: dict) -> str:
 
 
 
+def _goals_section(goals_data: dict) -> str:
+    head = '<section class="card"><h2>自主目标 GOALS</h2>'
+    goals = (goals_data or {}).get("goals") or []
+    if not goals:
+        return (head + '<p class="empty">暂无目标。用 '
+                '<code>py tools\\goals.py create</code> 创建，'
+                '<code>run</code> 自主推进（步数/成本预算硬上限）。'
+                '</p></section>')
+    rows = "".join(
+        "<tr>"
+        f"<td>{_esc(g['title'])}<br><code>{_esc(g['goal_id'])}</code></td>"
+        f"<td>{_esc(g['status'])}</td>"
+        f"<td>{g['steps_used']}/{g['max_steps']}</td>"
+        f"<td>{_esc(g['cost_used_usd'])}/{_esc(g['max_cost_usd'])} USD</td>"
+        f"<td>{_esc(g['verdict'] or '-')}</td>"
+        f"<td>{_esc((g['updated_at'] or '')[:19])}</td></tr>"
+        for g in goals)
+    return (head + '<div class="tablewrap"><table><tr><th>目标</th>'
+            "<th>状态</th><th>步数</th><th>模拟成本</th><th>验收</th>"
+            "<th>更新</th></tr>" + rows + "</table></div></section>")
+
+
 def _skills_section(skills_data: dict) -> str:
     head = '<section class="card"><h2>智能体技能 SKILLS</h2>'
     if skills_data.get("error"):
@@ -703,6 +742,11 @@ def _kpi_section(dashboard: dict) -> str:
     cards.append(("智能体记忆 MEMORY",
                   str(agents.get("memory_count", 0)),
                   "长期记忆条数", ""))
+    goals = dashboard.get("goals") or {}
+    cards.append(("自主目标 GOALS",
+                  str(len(goals.get("goals") or [])),
+                  "已完成 " + str((goals.get("counts") or {}).get(
+                      "completed", 0)) + " 个", ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -739,6 +783,7 @@ def render_html(dashboard: dict) -> str:
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
         + _agents_section(dashboard["agents"])
+        + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
