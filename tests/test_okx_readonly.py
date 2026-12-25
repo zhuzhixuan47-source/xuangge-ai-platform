@@ -273,7 +273,7 @@ class PlatformStatusTests(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(ROOT / "tools" / "platform_status.py"),
                  "--json", "--audit-db", str(audit)],
-                capture_output=True, text=True, timeout=60)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             status = json.loads(proc.stdout)
             self.assertEqual(status["audit"]["total_rows"], 1)

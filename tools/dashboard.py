@@ -447,6 +447,10 @@ def _status_section(status: dict) -> str:
         _kv("OKX 闭环工具（okx.query）",
             _badge(loop["okx_enabled_by_default"],
                    "默认启用", "默认未启用")),
+        _kv("代码沙箱（code.run/test.run）",
+            _badge(loop.get("sandbox_enabled_by_default", False),
+                   "默认启用", "默认未启用")
+            + "<br>AST allowlist · 隔离子进程 · 超时/输出上限"),
         _kv("运行环境", f"{_esc(status['os'])} · Python "
                         f"{_esc(status['python'])}"),
     ]
@@ -850,7 +854,16 @@ def generate(data_dir: Path | None = None,
     return output
 
 
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=None,
                         help="data directory (default: <repo>/data)")

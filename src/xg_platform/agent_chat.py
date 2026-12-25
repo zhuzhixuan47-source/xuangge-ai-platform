@@ -116,6 +116,25 @@ def route_task(text: str) -> RoutedTask:
     if lowered in _GREETINGS:
         return RoutedTask(goal, "general", "commander", "engineering",
                           None, {}, "greet", "问候，不执行任务")
+    code_match = re.match(
+        r"^(?:运行代码|执行代码|跑代码|run code)\s*[:：]\s*(.+)$",
+        goal, re.S | re.I)
+    if code_match:
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering",
+            "code.run", {"code": code_match.group(1).strip()[:4000]},
+            "execute",
+            "代码沙箱执行（AST allowlist+隔离子进程，需显式开启）"
+            "→ 审计员复核")
+    test_match = re.match(
+        r"^(?:跑测试|运行测试|run tests?)\s*[:：]?\s*"
+        r"(tests/test_[A-Za-z0-9_]+\.py)\s*$", goal, re.I)
+    if test_match:
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering",
+            "test.run", {"path": test_match.group(1)}, "execute",
+            "沙箱运行项目测试（白名单 tests/，需显式开启）"
+            "→ 审计员复核")
     if any(word in lowered for word in _WRITE_WORDS):
         return RoutedTask(
             goal, "engineering", "engineering", "engineering", None, {},
@@ -308,7 +327,8 @@ class AgentChatService:
     def __init__(self, *, root: Path, data_dir: Path,
                  registry_path: Path,
                  enable_session_executor: bool = True,
-                 enable_web_fetch: bool = False):
+                 enable_web_fetch: bool = False,
+                 enable_code_sandbox: bool = False):
         self.root = Path(root)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -321,8 +341,10 @@ class AgentChatService:
             if engineering is not None:
                 # 会话级最小权限覆盖：只读执行，不改持久配置，
                 # 不授予 project.write/okx/paper 任何能力。
-                permissions = ("project.read", "web.read") \
-                    if enable_web_fetch else ("project.read",)
+                permissions = ("project.read",) \
+                    + (("web.read",) if enable_web_fetch else ()) \
+                    + (("code.run", "tests.run")
+                       if enable_code_sandbox else ())
                 self.runtime.agents["engineering"] = replace(
                     engineering, enabled=True,
                     permissions=permissions)
@@ -335,13 +357,16 @@ class AgentChatService:
         self.coordinator = MultiAgentCoordinator(
             self.runtime, self.coord_audit)
         self.enable_web_fetch = enable_web_fetch is True
+        self.enable_code_sandbox = enable_code_sandbox is True
         gateway = create_offline_readonly_tool_gateway(
             audit_database=self.data_dir / "tool_audit.sqlite3",
             agents=self.runtime.agents,
-            enable_web_fetch=self.enable_web_fetch)
+            enable_web_fetch=self.enable_web_fetch,
+            enable_code_sandbox=self.enable_code_sandbox)
         self.loop = ReadOnlyAgentLoop(
             agent_runtime=self.runtime, tool_gateway=gateway,
-            enable_web_fetch=self.enable_web_fetch)
+            enable_web_fetch=self.enable_web_fetch,
+            enable_code_sandbox=self.enable_code_sandbox)
         self.knowledge = KnowledgeBase(
             self.data_dir / "knowledge.sqlite3")
         self.composite = CompositeAgentService(
@@ -611,6 +636,7 @@ class AgentChatService:
                         if enabled else ""))
         lines.append("安全门：写操作需人工审批 · OKX/模拟交易未开启 · "
                      f"web.fetch {'已开启' if self.enable_web_fetch else '未开启'} · "
+                     f"代码沙箱 {'已开启' if self.enable_code_sandbox else '未开启'} · "
                      "生产 Listener/SCM 未启动 · Mock 规划器零成本")
         return "\n".join(lines)
 
@@ -678,7 +704,8 @@ def build_chat_service(*, root: Path | None = None,
                        data_dir: Path | None = None,
                        registry_path: Path | None = None,
                        enable_session_executor: bool = True,
-                       enable_web_fetch: bool = False
+                       enable_web_fetch: bool = False,
+                       enable_code_sandbox: bool = False
                        ) -> AgentChatService:
     root = Path(root) if root else ROOT
     return AgentChatService(
@@ -687,4 +714,5 @@ def build_chat_service(*, root: Path | None = None,
         registry_path=Path(registry_path) if registry_path
         else root / "config" / "agents.json",
         enable_session_executor=enable_session_executor,
-        enable_web_fetch=enable_web_fetch)
+        enable_web_fetch=enable_web_fetch,
+        enable_code_sandbox=enable_code_sandbox)

@@ -303,7 +303,7 @@ print("CHILD_LATCH=OK")
 '''
         result = subprocess.run(
             [sys.executable, "-c", child_code, str(self.path)],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
         self.assertIn("CHILD_LATCH=OK", result.stdout)

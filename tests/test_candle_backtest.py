@@ -146,7 +146,7 @@ class StrategyBacktestTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "backtest_report.py"),
              "--sample", "--json"],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = json.loads(proc.stdout)
         self.assertEqual(len(report["comparison"]), 7)
@@ -160,7 +160,7 @@ class StrategyBacktestTests(unittest.TestCase):
                 [sys.executable,
                  str(ROOT / "tools" / "backtest_report.py"),
                  "--file", str(path)],
-                capture_output=True, text=True, timeout=120)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("ma_cross", proc.stdout)
         self.assertIn("参数敏感性", proc.stdout)

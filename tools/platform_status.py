@@ -53,7 +53,7 @@ def _components() -> dict:
     from xg_platform.openai_compatible_provider import (
         OpenAICompatibleConfig)
     from xg_platform.readonly_agent_loop import (
-        OKX_TOOL_IDS, READONLY_TOOL_IDS)
+        OKX_TOOL_IDS, READONLY_TOOL_IDS, SANDBOX_TOOL_IDS)
 
     provider = OpenAICompatibleConfig()
     okx = OkxReadOnlyConfig()
@@ -74,6 +74,8 @@ def _components() -> dict:
             "project_tools": sorted(READONLY_TOOL_IDS),
             "okx_tools": sorted(OKX_TOOL_IDS),
             "okx_enabled_by_default": False,
+            "sandbox_tools": sorted(SANDBOX_TOOL_IDS),
+            "sandbox_enabled_by_default": False,
         },
         "model_provider": {
             "base_url": provider.base_url,
@@ -170,7 +172,16 @@ def _print_human(status: dict) -> None:
         print(f"审计: {audit.get('detail')}")
 
 
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true",
                         help="emit JSON instead of human text")

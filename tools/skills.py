@@ -31,7 +31,16 @@ def _parse_params(items: list[str]) -> dict[str, str]:
     return params
 
 
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skills-dir", default=None)
     parser.add_argument("--data-dir", default=None)

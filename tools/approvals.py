@@ -24,7 +24,16 @@ from xg_platform.write_approval import (  # noqa: E402
 )
 
 
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     parser = argparse.ArgumentParser(description="写请求审批队列")
     parser.add_argument("--db", default=str(ROOT / "data" / "approvals.sqlite3"),
                         help="approval queue sqlite path")

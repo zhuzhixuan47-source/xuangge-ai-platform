@@ -39,6 +39,9 @@ READONLY_TOOL_IDS = frozenset({
 })
 WEB_CAPABILITY = "web.read"
 WEB_TOOL_IDS = frozenset({"web.fetch"})
+CODE_CAPABILITY = "code.run"
+TEST_CAPABILITY = "tests.run"
+SANDBOX_TOOL_IDS = frozenset({"code.run", "test.run"})
 WRITE_CAPABILITY = "project.write"
 WRITE_TOOL_IDS = frozenset({"project.write_text"})
 READONLY_CAPABILITY = "project.read"
@@ -51,12 +54,15 @@ _TOOL_CAPABILITIES.update({tool: OKX_CAPABILITY for tool in OKX_TOOL_IDS})
 _TOOL_CAPABILITIES.update({tool: PAPER_CAPABILITY for tool in PAPER_TOOL_IDS})
 _TOOL_CAPABILITIES.update({tool: WRITE_CAPABILITY for tool in WRITE_TOOL_IDS})
 _TOOL_CAPABILITIES.update({tool: WEB_CAPABILITY for tool in WEB_TOOL_IDS})
+_TOOL_CAPABILITIES.update({"code.run": CODE_CAPABILITY,
+                           "test.run": TEST_CAPABILITY})
 # Paper tools are simulated (local virtual account only), never read_only
 # in disguise and never a real write path.
 _TOOL_RISKS = {tool: "read_only"
                for tool in READONLY_TOOL_IDS | OKX_TOOL_IDS | WEB_TOOL_IDS}
 _TOOL_RISKS.update({tool: "simulated" for tool in PAPER_TOOL_IDS})
 _TOOL_RISKS.update({tool: "write_approved" for tool in WRITE_TOOL_IDS})
+_TOOL_RISKS.update({tool: "sandboxed" for tool in SANDBOX_TOOL_IDS})
 
 _PROJECT_HANDLERS = {
     "project.list_directory": HandlerRef(
@@ -128,6 +134,8 @@ class SubprocessReadOnlyExecutor:
         # Explicit web.fetch enable flag only; no credentials pass through.
         if os.environ.get("XG_ENABLE_WEB_FETCH") == "1":
             env["XG_ENABLE_WEB_FETCH"] = "1"
+        if os.environ.get("XG_ENABLE_CODE_SANDBOX") == "1":
+            env["XG_ENABLE_CODE_SANDBOX"] = "1"
         try:
             proc = subprocess.run(
                 [sys.executable, str(self._entry), handler_id,
@@ -193,18 +201,40 @@ _WEB_SPECS = (
 )
 
 
+_SANDBOX_HANDLERS = {
+    "code.run": HandlerRef("xg_platform.code_sandbox", "code_run"),
+    "test.run": HandlerRef("xg_platform.code_sandbox", "test_run"),
+}
+_SANDBOX_SPECS = (
+    ToolSpec("code.run",
+             "Run a Python snippet in an isolated sandbox (AST "
+             "allowlist, no network/files, timeout; disabled by default)",
+             CODE_CAPABILITY, "sandboxed",
+             {"code": "string", "timeout_seconds": "integer"},
+             max_output_chars=16_000, timeout_seconds=15),
+    ToolSpec("test.run",
+             "Run one allowlisted project test file (tests/test_*.py) "
+             "with bounded timeout; disabled by default",
+             TEST_CAPABILITY, "sandboxed",
+             {"path": "string", "timeout_seconds": "integer"},
+             max_output_chars=16_000, timeout_seconds=30),
+)
+
+
 def create_offline_readonly_tool_gateway(
         *, audit_database: str | Path, agents: dict[str, Agent],
         enable_okx_readonly: bool = False,
         enable_paper_trading: bool = False,
         enable_write_approval: bool = False,
-        enable_web_fetch: bool = False) -> ToolGateway:
-    """OKX/paper/write/web tools register only when explicitly enabled."""
+        enable_web_fetch: bool = False,
+        enable_code_sandbox: bool = False) -> ToolGateway:
+    """OKX/paper/write/web/sandbox tools register only when enabled."""
     root = Path(__file__).resolve().parents[2]
     specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ()) \
         + (_PAPER_SPECS if enable_paper_trading else ()) \
         + (_WRITE_SPECS if enable_write_approval else ()) \
-        + (_WEB_SPECS if enable_web_fetch else ())
+        + (_WEB_SPECS if enable_web_fetch else ()) \
+        + (_SANDBOX_SPECS if enable_code_sandbox else ())
     handlers = dict(_PROJECT_HANDLERS)
     if enable_okx_readonly:
         handlers.update(_OKX_HANDLERS)
@@ -214,6 +244,8 @@ def create_offline_readonly_tool_gateway(
         handlers.update(_WRITE_HANDLERS)
     if enable_web_fetch:
         handlers.update(_WEB_HANDLERS)
+    if enable_code_sandbox:
+        handlers.update(_SANDBOX_HANDLERS)
     return ToolGateway(
         specs, handlers, audit_database,
         agents=agents, import_root=root,
@@ -244,7 +276,8 @@ class ReadOnlyAgentLoop:
                  enable_okx_readonly: bool = False,
                  enable_paper_trading: bool = False,
                  enable_write_approval: bool = False,
-                 enable_web_fetch: bool = False):
+                 enable_web_fetch: bool = False,
+                 enable_code_sandbox: bool = False):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
@@ -259,6 +292,9 @@ class ReadOnlyAgentLoop:
         # Web fetch needs this flag + gateway registration + handler
         # transport enable (env/config); default all off.
         self.enable_web_fetch = enable_web_fetch is True
+        # Code sandbox needs this flag + gateway registration + handler
+        # enable (env/config); default all off.
+        self.enable_code_sandbox = enable_code_sandbox is True
 
     def run(self, *, agent_id: str, task_id: str, goal: str, tool_id: str,
             arguments: dict[str, Any],
@@ -283,6 +319,9 @@ class ReadOnlyAgentLoop:
         if tool_id in WEB_TOOL_IDS and not self.enable_web_fetch:
             return blocked("blocked_web_not_enabled",
                            "web.fetch 默认禁用，需显式开启后才能抓取网页。")
+        if tool_id in SANDBOX_TOOL_IDS and not self.enable_code_sandbox:
+            return blocked("blocked_sandbox_not_enabled",
+                           "code.run/test.run 默认禁用，需显式开启沙箱。")
         if tool_id in WRITE_TOOL_IDS and not self.enable_write_approval:
             return blocked("blocked_write_not_enabled",
                            "project.write_text 默认禁用；启用后仍需人工审批批准。")
@@ -322,7 +361,7 @@ class ReadOnlyAgentLoop:
             model_text = gateway_result.response.text
             charge = str(gateway_result.charged_usd)
 
-        if tool_id in PAPER_TOOL_IDS:
+        if tool_id in PAPER_TOOL_IDS or tool_id in SANDBOX_TOOL_IDS:
             # Gateway requires exact-schema arguments; fill neutral
             # defaults for omitted optional paper fields.
             defaults = {"string": "", "integer": 0, "boolean": False}

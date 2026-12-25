@@ -161,7 +161,7 @@ class DashboardTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "dashboard.py"),
              "--data-dir", str(self.data)],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("dashboard.html", proc.stdout)
 

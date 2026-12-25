@@ -126,7 +126,7 @@ class SkillExecutionTests(unittest.TestCase):
                              (["show", "code_review"], "代码审查")):
             proc = subprocess.run(
                 [sys.executable, str(ROOT / "tools" / "skills.py"),
-                 *argv], capture_output=True, text=True, timeout=120)
+                 *argv], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(marker, proc.stdout)
 

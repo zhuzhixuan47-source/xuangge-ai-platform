@@ -36,6 +36,9 @@ _ALLOWED = {
     "xg_platform.write_approval:execute_approved_write",
     # Web fetch handler: allowlist+SSRF checks, transport default off.
     "xg_platform.web_fetch:web_fetch",
+    # Code sandbox handlers: AST-checked, isolated, default disabled.
+    "xg_platform.code_sandbox:code_run",
+    "xg_platform.code_sandbox:test_run",
 }
 
 

@@ -56,7 +56,16 @@ def render(meta: dict, rows: list[dict], sensitivity: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--file", help="candle JSON from fetch_candles.py")

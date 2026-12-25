@@ -175,14 +175,14 @@ class WriteApprovalGateTests(unittest.TestCase):
         cli = [sys.executable, str(ROOT / "tools" / "approvals.py"),
                "--db", str(self.db)]
         listed = subprocess.run(cli + ["list"], capture_output=True,
-                                text=True, timeout=60)
+                                text=True, encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertIn(req["request_id"], listed.stdout)
         shown = subprocess.run(cli + ["show", req["request_id"]],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         self.assertIn("+new line", shown.stdout)
         approved = subprocess.run(cli + ["approve", req["request_id"]],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual(approved.returncode, 0, approved.stderr)
         self.assertEqual(self.gate.get(req["request_id"])["status"],
                          "approved")

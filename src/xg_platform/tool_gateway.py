@@ -60,6 +60,14 @@ class ToolSpec:
                 raise ValueError(
                     "write_approved risk is reserved for "
                     "project.write_text with project.write capability")
+        elif self.risk == "sandboxed":
+            # Sandboxed execution only for code.run/test.run with their
+            # dedicated capabilities; never a disguise for shell/write.
+            if (self.tool_id, self.capability) not in (
+                    ("code.run", "code.run"), ("test.run", "tests.run")):
+                raise ValueError(
+                    "sandboxed risk is reserved for code.run/test.run "
+                    "with code.run/tests.run capability")
         elif self.risk != "read_only":
             raise ValueError("only read_only tools may be registered")
         if not 1 <= self.max_output_chars <= 100_000:
@@ -223,7 +231,8 @@ class ToolGateway:
             raise ToolDeniedError("unknown tool or trusted agent denied")
         if agent.enabled is not True or spec.capability not in agent.permissions:
             raise ToolDeniedError("agent disabled or capability not granted")
-        if spec.risk not in ("read_only", "simulated", "write_approved"):
+        if spec.risk not in ("read_only", "simulated", "write_approved",
+                             "sandboxed"):
             raise ToolDeniedError("non-read-only tool denied")
         if tool_id not in self._handler_refs:
             raise ToolDeniedError("no trusted isolated handler is registered")

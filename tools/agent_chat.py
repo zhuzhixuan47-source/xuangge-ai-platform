@@ -42,6 +42,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="agents registry (default: config/agents.json)")
     parser.add_argument("--no-session-executor", action="store_true",
                         help="不启用会话级只读执行器（只规划）")
+    parser.add_argument("--enable-code-sandbox", action="store_true",
+                        help="显式开启代码沙箱 code.run/test.run"
+                             "（AST allowlist+隔离；handler 仍需 "
+                             "XG_ENABLE_CODE_SANDBOX=1 或 "
+                             "config/code_sandbox.json enabled）")
     parser.add_argument("--enable-web-fetch", action="store_true",
                         help="显式开启 web.fetch（allowlist+SSRF 防护；"
                              "handler 仍需 XG_ENABLE_WEB_FETCH=1 或 "
@@ -52,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
         data_dir=Path(args.data_dir) if args.data_dir else None,
         registry_path=Path(args.registry) if args.registry else None,
         enable_session_executor=not args.no_session_executor,
-        enable_web_fetch=args.enable_web_fetch)
+        enable_web_fetch=args.enable_web_fetch,
+        enable_code_sandbox=args.enable_code_sandbox)
 
     task = " ".join(args.task).strip()
     if task:

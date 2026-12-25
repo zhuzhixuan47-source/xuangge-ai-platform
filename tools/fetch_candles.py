@@ -23,7 +23,16 @@ from xg_platform.candle_data import (  # noqa: E402
     CandleDataError, fetch_candles, save_candles)
 
 
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inst", action="append", dest="insts",
                         help="instrument, repeatable "

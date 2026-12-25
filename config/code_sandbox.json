@@ -1,0 +1,6 @@
+{
+  "enabled": false,
+  "timeout_seconds": 5,
+  "max_output_chars": 8000,
+  "test_timeout_seconds": 25
+}

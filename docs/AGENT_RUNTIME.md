@@ -82,3 +82,10 @@
 - 三层门控默认全关：闭环 `enable_web_fetch` + 网关注册显式开启 + handler transport 需 `XG_ENABLE_WEB_FETCH=1` 或 `config/web_fetch.json` 中 `enabled: true`；未开启时静态校验后 fail-closed 返回 `not_enabled`，不发请求。对话入口 `py tools\agent_chat.py --enable-web-fetch 抓取 <URL>` 显式开启会话级 web.read，抓取成功自动沉淀知识库。
 - `knowledge_base.KnowledgeBase`：SQLite `data/knowledge.sqlite3`，抓取/文档内容入库（标题/来源 URL 或文档标签/来源类型/摘要/抓取时间/内容哈希去重），FTS5 全文检索（不可用自动降级 LIKE），结果带来源标注。对话入口 `/knowledge [关键词]` 检索、「根据知识库…」自然语言引用来源回答（本地检索不联网）；管理 CLI `py tools\knowledge.py list|search|add-file|fetch --enable`（add-file 仅仓库内文本，fetch 无 --enable 拒绝）。
 - 仪表盘新增「知识库 KNOWLEDGE」区与 KPI 卡（条目数/FTS 状态/最近条目来源），缺失/损坏优雅降级。
+
+## 代码执行沙箱（2026-12-25，零成本、智能体主线）
+- `code_sandbox` + 工具 `code.run`（能力 `code.run`，engineering 已授予但 agent 默认禁用）/`test.run`（能力 `tests.run`）：新风险级 `sandboxed`（网关硬限制仅该两工具+对应能力可用，伪装 shell/写工具拒绝注册）。三层门控默认全关：闭环 `enable_code_sandbox` + 网关注册显式开启 + handler 需 `XG_ENABLE_CODE_SANDBOX=1` 或 `config/code_sandbox.json` 中 `enabled: true`（仓库配置默认关）；未开启先静态校验再 fail-closed 返回 `not_enabled`，不执行。
+- `code.run` 静态 AST 检查：导入仅纯计算 allowlist（math/json/re/collections 等），os/subprocess/socket/pathlib 等危险导入、open/eval/exec/__import__/getattr 等危险名称、一切下划线属性与 str.format 逃逸一律拒绝；代码上限 4000 字符。
+- 执行隔离：独立子进程（`-I -B`）、临时沙箱工作目录、最小环境无凭据透传、超时硬上限 10s（默认 5s）超时杀进程、输出上限 8000 字符截断、受限 builtins（无 open/eval/exec/input）、audit hook 拦截 socket/subprocess/os.system/写文件，Unix 另加 CPU/内存/文件大小资源限制。进程级隔离非虚拟机级，残余风险靠 allowlist+默认禁用收窄。
+- `test.run`：仅 `tests/test_*.py` 白名单相对路径（越界/不存在拒绝），固定 argv 跑 unittest，超时有界（默认/上限 25s），返回 Ran/OK/FAILED 摘要与失败列表，走一次性 ticket + 审计。
+- 对话入口：「运行代码：<代码>」路由 code.run、「跑测试 tests/test_x.py」路由 test.run；`py tools\agent_chat.py --enable-code-sandbox` 显式开启会话级 code.run/tests.run（handler 仍需 env/config 开启）。仪表盘平台状态新增代码沙箱卡（默认未启用）。
