@@ -6,6 +6,7 @@ production TPM/Win32/SCM composition and must never start a real service.
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import Future
 from enum import Enum
 from typing import Any
 
@@ -32,6 +33,42 @@ from .guardian_service_host import GuardianServiceHost, GuardianServiceHostRepor
 
 class GuardianCompositionError(RuntimeError):
     pass
+
+
+def _fence_before_future_completion(inner: Future, should_fence, fence) -> Future:
+    """Return a Future that completes only after any required fence ran.
+
+    concurrent.futures wakes result() waiters before done-callbacks run, so
+    fencing from a plain done-callback races the waiter: it can observe the
+    failure while host/readiness state has not advanced yet. Completing this
+    outer Future from inside the callback, after fence(), makes the fenced
+    state happen-before any waiter on the returned Future wakes.
+    """
+    outer: Future = Future()
+
+    def _complete(done: Future) -> None:
+        try:
+            if should_fence():
+                fence()
+        finally:
+            if outer.done():
+                return
+            if done.cancelled():
+                outer.cancel()
+                return
+            error = done.exception()
+            if error is not None:
+                outer.set_exception(error)
+            else:
+                outer.set_result(done.result())
+
+    def _propagate_cancel(done: Future) -> None:
+        if done.cancelled():
+            inner.cancel()
+
+    outer.add_done_callback(_propagate_cancel)
+    inner.add_done_callback(_complete)
+    return outer
 
 
 class CompositionReadiness(str, Enum):
@@ -263,11 +300,19 @@ class GuardianCompositionRoot:
                     raise GuardianCompositionError("Dispatcher was not composed after both recovery gates")
                 submission=dispatcher.dispatch(ticket,session,payload)
                 if submission.future is not None:
-                    def fence_host_if_owner_worker_failed(_future):
-                        if (self._owner_fence.owner_thread_state is not OwnerThreadState.READY
-                                or not self._owner_fence.owner_thread_alive):
-                            self._host.owner_fence_lost()
-                    submission.future.add_done_callback(fence_host_if_owner_worker_failed)
+                    # The returned Future must not complete before the host
+                    # fence is observable: a waiter that sees the handler
+                    # failure must already see host FENCED, readiness FENCED
+                    # and the listener stopped. The fence runs on the owner
+                    # thread inside the inner future's callback; it blocks
+                    # only on the lifecycle lock, which dispatch() releases
+                    # without waiting on the future, so no deadlock cycle.
+                    def owner_worker_failed():
+                        return (self._owner_fence.owner_thread_state is not OwnerThreadState.READY
+                                or not self._owner_fence.owner_thread_alive)
+                    fenced_future=_fence_before_future_completion(
+                        submission.future, owner_worker_failed, self._host.owner_fence_lost)
+                    return DispatchSubmission(submission.result, fenced_future)
                 return submission
         except GuardianRuntimeError as exc:
             raise GuardianCompositionError(

@@ -51,7 +51,7 @@ class Generation:
 class Listener:
     def __init__(self): self.started=[];self.stopped=0;self.stop_error=None
     def start(self,instance,generation): self.started.append((instance,generation))
-    def stop(self):
+    def stop(self,timeout_seconds=5.0):
         self.stopped+=1
         if self.stop_error: raise self.stop_error
 

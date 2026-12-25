@@ -70,13 +70,38 @@ class GuardianAdditionalReadinessGate(Protocol):
     def owner_fence_lost(self) -> None: ...
 
 
+class GuardianListenerState(str, Enum):
+    STOPPED = "STOPPED"
+    STARTING = "STARTING"
+    ACCEPTING = "ACCEPTING"
+    STOPPING = "STOPPING"
+    FAILED = "FAILED"
+
+
 class GuardianIpcListener(Protocol):
+    """Production listener contract (G-01).
+
+    stop() MUST be bounded by timeout_seconds: stop accepting first, then
+    fence/drain in-flight connections within the budget, and raise unless
+    STOPPED is confirmed. It must never block unboundedly. state/accepting/
+    in_flight_connections make the physical accept surface observable.
+    """
+
+    @property
+    def state(self) -> GuardianListenerState: ...
+
+    @property
+    def accepting(self) -> bool: ...
+
+    @property
+    def in_flight_connections(self) -> int: ...
+
     def start(self, guardian_instance_id: str, owner_generation: int) -> None:
         """Start accepting bounded IPC only for the supplied current epoch."""
         ...
 
-    def stop(self) -> None:
-        """Idempotently stop and drain listener activity; raise unless STOPPED is confirmed."""
+    def stop(self, timeout_seconds: float = 5.0) -> None:
+        """Idempotently stop and drain within timeout_seconds; raise unless STOPPED is confirmed."""
         ...
 
 
@@ -103,7 +128,10 @@ class GuardianServiceHost:
         supervisor: GuardianRecoverySupervisor,
         listener: GuardianIpcListener,
         readiness_gate: GuardianAdditionalReadinessGate | None = None,
+        listener_stop_timeout_seconds: float = 5.0,
     ) -> None:
+        if not (0 < listener_stop_timeout_seconds <= 60):
+            raise ValueError("listener_stop_timeout_seconds must be in (0, 60]")
         for name, obj, methods in (
             ("owner_fence", owner_fence, ("acquire",)),
             ("supervisor", supervisor, ("start", "retry_reconciliation", "stop_accepting",
@@ -129,6 +157,9 @@ class GuardianServiceHost:
         # Serializes start/retry/stop. A durable owner fence, not this lock,
         # remains the cross-process exclusivity mechanism.
         self._lifecycle_lock = threading.RLock()
+        self._listener_stop_timeout = float(listener_stop_timeout_seconds)
+        self._listener_stop_thread: threading.Thread | None = None
+        self._listener_stop_error: BaseException | None = None
 
     @property
     def state(self) -> GuardianServiceHostState:
@@ -299,6 +330,46 @@ class GuardianServiceHost:
                     raise
                 raise GuardianServiceHostError("Guardian recovery retry failed closed") from exc
 
+
+    def _stop_listener_bounded(self, timeout_seconds: float | None = None) -> None:
+        """Call listener.stop with a hard timeout escape (G-01).
+
+        Even a listener that ignores its timeout budget cannot block the
+        lifecycle lock unboundedly: the call runs on a daemon thread and we
+        raise once the budget expires, retaining _listener_started so the
+        unconfirmed state stays observable and retryable. A retry joins the
+        same in-flight stop instead of spawning a second one.
+        """
+        budget = self._listener_stop_timeout if timeout_seconds is None else float(timeout_seconds)
+        thread = self._begin_listener_stop(budget)
+        self._finish_listener_stop(thread, budget)
+
+    def _begin_listener_stop(self, budget: float) -> threading.Thread:
+        if not (0 < budget <= 60):
+            raise ValueError("listener stop timeout must be in (0, 60]")
+        thread = self._listener_stop_thread
+        if thread is None or not thread.is_alive():
+            self._listener_stop_error = None
+            def _run():
+                try:
+                    self._listener.stop(timeout_seconds=budget)
+                except BaseException as exc:  # surfaced to the caller below
+                    self._listener_stop_error = exc
+            thread = threading.Thread(target=_run, name="guardian-listener-stop", daemon=True)
+            self._listener_stop_thread = thread
+            thread.start()
+        return thread
+
+    def _finish_listener_stop(self, thread: threading.Thread, budget: float) -> None:
+        thread.join(budget)
+        if thread.is_alive():
+            raise GuardianServiceHostError(
+                "IPC listener stop timed out; STOPPED is unconfirmed and listener state is UNKNOWN")
+        self._listener_stop_thread = None
+        if self._listener_stop_error is not None:
+            error, self._listener_stop_error = self._listener_stop_error, None
+            raise error
+
     def _activate_listener(self) -> None:
         with self._state_lock:
             lease = self._lease
@@ -319,7 +390,7 @@ class GuardianServiceHost:
             try:
                 # stop() is required to be idempotent and its successful return
                 # is the injected contract's explicit shutdown confirmation.
-                self._listener.stop()
+                self._stop_listener_bounded()
             except BaseException as stop_error:
                 with self._state_lock:
                     self._listener_started = True
@@ -340,7 +411,7 @@ class GuardianServiceHost:
             lease.assert_current()
         except Exception:
             try:
-                self._listener.stop()
+                self._stop_listener_bounded()
                 with self._state_lock:
                     self._listener_started = False
                     self._state = GuardianServiceHostState.FENCED
@@ -358,27 +429,44 @@ class GuardianServiceHost:
             with self._state_lock:
                 self._state = GuardianServiceHostState.FENCED
                 listener_started = self._listener_started
+            # Initiate the physical listener stop first (G-03), but publish
+            # the fence to the dispatch gate while its bounded drain runs:
+            # readiness must be observable immediately, not only after the
+            # drain, because a future done-callback running this method
+            # races waiters on that future. Every step is attempted even
+            # if an earlier one fails, so a gate/supervisor failure can
+            # never skip stopping the accept surface.
+            stop_thread = None
+            if listener_started:
+                try:
+                    stop_thread = self._begin_listener_stop(self._listener_stop_timeout)
+                except Exception:
+                    stop_thread = None
             if self._readiness_gate is not None:
                 try:
                     self._readiness_gate.owner_fence_lost()
                 except Exception:
                     pass
-            try:
-                self._supervisor.stop_accepting()
-            except Exception:
-                pass
-            if listener_started:
+            if stop_thread is not None:
                 try:
-                    self._listener.stop()
+                    self._finish_listener_stop(stop_thread, self._listener_stop_timeout)
                     with self._state_lock:
                         self._listener_started = False
                 except Exception:
                     # Retain the lease reference and fenced state; do not claim
                     # listener shutdown or permit a replacement owner.
                     pass
+            try:
+                self._supervisor.stop_accepting()
+            except Exception:
+                pass
             return self.report()
 
-    def stop(self) -> GuardianServiceHostReport:
+    def stop(self, timeout_seconds: float | None = None) -> GuardianServiceHostReport:
+        """Stop order (G-03): listener (physical accept surface) first, then
+        readiness gate, then supervisor, then lease release. Every step is
+        attempted even if an earlier step fails; failures are aggregated and
+        the lease is retained unless every step confirmed."""
         with self._lifecycle_lock:
             with self._state_lock:
                 if self._state is GuardianServiceHostState.STOPPED:
@@ -388,28 +476,33 @@ class GuardianServiceHost:
                 self._state = GuardianServiceHostState.STOPPING
                 lease = self._lease
                 listener_started = self._listener_started
+            errors: list[tuple[str, BaseException]] = []
+            if listener_started:
+                try:
+                    self._stop_listener_bounded(timeout_seconds)
+                except BaseException as exc:
+                    errors.append(("IPC listener stop is unconfirmed", exc))
+                else:
+                    with self._state_lock:
+                        self._listener_started = False
             if self._readiness_gate is not None:
                 try:
                     self._readiness_gate.stop_accepting()
-                except Exception as exc:
-                    with self._state_lock:
-                        self._state = GuardianServiceHostState.FAILED
-                    raise GuardianServiceHostError("additional readiness gate did not confirm stop") from exc
+                except BaseException as exc:
+                    errors.append(("additional readiness gate did not confirm stop", exc))
             try:
                 self._supervisor.stop_accepting()
-            except Exception:
+            except BaseException as exc:
+                errors.append(("Supervisor did not confirm stop", exc))
+            if errors:
                 with self._state_lock:
                     self._state = GuardianServiceHostState.FAILED
-                raise GuardianServiceHostError("Supervisor did not confirm stop")
-            if listener_started:
-                try:
-                    self._listener.stop()
-                except Exception as exc:
-                    with self._state_lock:
-                        self._state = GuardianServiceHostState.FAILED
-                    raise GuardianServiceHostError("IPC listener stop is unconfirmed; owner lease retained") from exc
-                with self._state_lock:
-                    self._listener_started = False
+                for _name, exc in errors:
+                    if not isinstance(exc, Exception):
+                        raise exc
+                detail = "; ".join(f"{name} ({type(exc).__name__}: {exc})" for name, exc in errors)
+                raise GuardianServiceHostError(
+                    f"Guardian host stop incomplete: {detail}; owner lease retained") from errors[0][1]
             if lease is not None:
                 try:
                     lease.assert_current()

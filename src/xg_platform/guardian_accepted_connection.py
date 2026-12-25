@@ -69,14 +69,18 @@ class GuardianOfflineAcceptedConnection:
     @property
     def transport(self):
         self._assert_thread()
-        if self._state is not AcceptedConnectionState.AUTHENTICATED:
+        with self._lock:
+            state = self._state
+        if state is not AcceptedConnectionState.AUTHENTICATED:
             raise GuardianConnectionError("authenticated connection is required before transport use")
         return self._transport
 
     @property
     def offline_connection(self):
         self._assert_thread()
-        if self._state is not AcceptedConnectionState.AUTHENTICATED:
+        with self._lock:
+            state = self._state
+        if state is not AcceptedConnectionState.AUTHENTICATED:
             raise GuardianConnectionError("authenticated Guardian connection is not available")
         return self._offline_connection
 
@@ -96,7 +100,12 @@ class GuardianOfflineAcceptedConnection:
                 timeout_seconds=connect_timeout_seconds,
                 cancel_event=cancel_event,
             )
+            # G-02: a supervisor close() may have won while connect was in
+            # flight. Never resurrect a CLOSING/CLOSED connection.
             with self._lock:
+                if self._state is not AcceptedConnectionState.CONNECTING:
+                    raise GuardianConnectionError(
+                        "accepted connection was closed during connect; aborting authentication")
                 self._state = AcceptedConnectionState.CONNECTED
             # Construct the impersonation guard after accept, on the actual
             # dedicated connection thread, never on a service startup thread.
@@ -104,19 +113,39 @@ class GuardianOfflineAcceptedConnection:
             if (not isinstance(orchestrator, GuardianOfflineConnectionOrchestrator)
                     and not callable(getattr(orchestrator, "begin_offline_connection", None))):
                 raise GuardianConnectionError("offline Guardian orchestrator contract is incomplete")
+            with self._lock:
+                if self._state is not AcceptedConnectionState.CONNECTED:
+                    raise GuardianConnectionError(
+                        "accepted connection was closed before authentication; aborting")
             binding_id = secrets.token_hex(16)
             offline = orchestrator.begin_offline_connection(
                 pipe_handle=self._owner.handle,
                 guardian_connection_binding_id=binding_id,
             )
             with self._lock:
-                self._binding_id = binding_id
-                self._offline_connection = offline
-                self._state = AcceptedConnectionState.AUTHENTICATED
+                if self._state is not AcceptedConnectionState.CONNECTED:
+                    publish = False
+                else:
+                    publish = True
+                    self._binding_id = binding_id
+                    self._offline_connection = offline
+                    self._state = AcceptedConnectionState.AUTHENTICATED
+            if not publish:
+                # Close won after the session was minted: revoke it instead
+                # of publishing on a closing/closed handle (G-02).
+                try:
+                    offline.close()
+                except BaseException:
+                    pass
+                raise GuardianConnectionError(
+                    "accepted connection was closed during authentication; session revoked")
             return offline
         except BaseException as exc:
             with self._lock:
-                self._state = AcceptedConnectionState.FAILED
+                # Do not overwrite a close() outcome (CLOSING/CLOSED).
+                if self._state not in (AcceptedConnectionState.CLOSING,
+                                       AcceptedConnectionState.CLOSED):
+                    self._state = AcceptedConnectionState.FAILED
             try:
                 self.close()
             except BaseException as cleanup_error:

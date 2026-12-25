@@ -67,7 +67,7 @@ class _Listener:
     def start(self, guardian_instance_id, owner_generation):
         self.events.append(("listener_start", guardian_instance_id, owner_generation))
 
-    def stop(self):
+    def stop(self, timeout_seconds=5.0):
         self.events.append("listener_stop")
 
 

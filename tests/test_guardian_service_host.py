@@ -126,7 +126,7 @@ class FakeListener:
         if self.start_after_side_effect_error:
             raise self.start_after_side_effect_error
 
-    def stop(self):
+    def stop(self, timeout_seconds=5.0):
         self.stop_calls += 1
         if self.stop_error:
             raise self.stop_error
