@@ -33,3 +33,8 @@
 - 策略接口 `Strategy` 协议 + 示例 `MovingAverageCross`（快慢均线金叉开多、死叉平仓）；`generate_sample_candles` 本地确定性合成 K 线（种子固定，不联网）；`run_backtest` 输出收益/最大回撤/胜率/手续费/风控拒绝数报告，同输入结果确定。
 - 闭环接入：工具 `paper.trade`、能力 `paper.trade`（quant_research 已授予但 agent 默认禁用）、风险级 `simulated`（网关硬限制：仅 paper.* 工具 + paper.trade 能力可用，真实写工具仍拒绝注册）；网关注册与 loop 均需显式 enable_paper_trading=True，模拟下单走一次性 ticket + 审计；虚拟账户状态存本地 data/paper_trading/<account>.json（账户名白名单校验防路径穿越）。
 - 后续顺序不变：模拟交易验证策略与风控 → OKX 只读 Key → 模拟盘 → 小额实盘（单独批准+风控+kill switch，永不开提现）。
+
+## 真实 K 线导入与多策略回测（2026-12-25，零成本）
+- `candle_data` + `tools/fetch_candles.py`：从 OKX 公开端点 `GET /api/v5/market/candles` 拉 BTC/ETH 永续历史 K 线（免 Key、不碰账户），`after` 游标分页、页间限速、未确认 K 线丢弃防重绘；落 `data/candles/<INST>_<BAR>.json` 并标注来源/抓取时间。instrument/bar 白名单校验，transport 可注入做离线 Mock 测试。
+- `strategies`：均线交叉（paper_trading）、RSI 均值回归（Wilder RSI，超卖买入/恢复退出）、Donchian 突破（通道突破买入/跌破退出），均只做多、走同一模拟账户与风控；`compare_strategies` 同数据集对比（含 buy-and-hold 参考行），`parameter_sensitivity` 输出 11 组参数敏感性小表。
+- `tools/backtest_report.py --file data/candles/BTC-USDT-SWAP_1H.json`（或 `--sample` 合成数据）输出对比表，`--json` 机读。历史模拟不代表未来收益；真实数据回测在 Cameron 电脑运行。
