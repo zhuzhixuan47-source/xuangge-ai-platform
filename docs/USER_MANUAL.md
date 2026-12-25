@@ -1,0 +1,306 @@
+# 轩哥AI智能体平台 · 用户手册
+
+> 给 Cameron 的使用手册：不用懂代码，照着命令就能自己玩起来。
+> 平台默认**零成本、离线**运行：不发真实模型请求、不花钱、不接真实交易。
+> 第一次用，先跑一键引导：`py tools\quickstart.py`
+
+---
+
+## 1. 快速开始（5 分钟上手）
+
+在项目目录打开 PowerShell / CMD，依次试：
+
+```powershell
+py tools\quickstart.py            # 一键体检 + 健康分 + 演示一轮任务 + 命令速查
+py tools\agent_chat.py            # 进入对话，直接用中文下任务
+py tools\dashboard.py             # 生成仪表盘，然后浏览器打开 data\dashboard.html
+py tools\console.py               # 本地 Web 控制台，浏览器打开打印的带 token 地址
+```
+
+对话里可以这样说（自然语言，不用记命令）：
+
+- 「查看项目结构」「读取 README.md」「解析刚才那个文件」（记得上文）
+- 「先查看项目结构，再查看系统信息」（复合指令自动拆分）
+- 「做一次项目巡检」「搜索包含 Guardian 的文件」「查看 git 状态」
+- 「生成报告」「根据知识库，写操作怎么审批」
+- 缺参数时它会反问你（比如只说「读取文件」），不会乱猜；说「算了」取消。
+- 说「不要生成报告，查看 git 状态」只执行后半句。
+
+对话内命令（斜杠开头）：`/help` 看全部，常用的有 `/status` 状态、
+`/skills` 技能、`/queue` 队列、`/health` 健康、`/alerts` 告警、
+`/approvals` 待审批、`/memory` 记忆、`/knowledge` 知识库、
+`/evaluate` 能力评估、`/backup` 备份、`/rules` 自动化规则、
+`/context` 对话上下文、`/new` 新会话、`/exit` 退出。
+
+一次性任务不用进交互：`py tools\agent_chat.py 查看项目结构`。
+加 `--json` 输出机器可读结果；`--session <名字>` 区分不同会话上下文。
+
+## 2. 对话入口（agent_chat）
+
+- 入口：`py tools\agent_chat.py`（交互）或后面直接跟任务（一次性）。
+- 背后是多智能体协作：**总经理**拆任务调度，**研发工程**等角色执行，
+  **审计员**只读复核给 PASS/FAIL，结果沉淀进长期记忆，下次能召回。
+- 每轮任务都过安全门：只读工具一次性票据 + 审计记录 + 成本门；
+  写文件意图会被拦截转审批（见第 11 节），不会直接改你的文件。
+- 可选开关（默认关，需你显式加）：`--enable-web-fetch` 允许抓取
+  白名单网页、`--enable-code-sandbox` 允许沙箱跑代码/测试、
+  `--no-session-executor` 只出计划不执行。
+
+## 3. 本地 Web 控制台（console）
+
+```powershell
+py tools\console.py               # 随机端口；也可 --port 8766 指定
+```
+
+- 启动后打印一个带 token 的地址，复制到浏览器打开（**不要分享这个地址**）。
+- 页面是科技感指挥舱：健康分、告警、待审批、最近任务、目标、记忆、
+  技能、插件一屏看全，30 秒自动刷新。
+- 能在页面里发对话、确认告警、批准/拒绝写请求（批准要二次确认，
+  且批准只是决定，真正落盘仍由智能体工具一次性完成）。
+- 只绑定 `127.0.0.1`，外网和局域网都进不来；无 token 一律拒绝。
+  它**不是**生产服务，不自启，`Ctrl+C` 即停。
+
+## 4. 仪表盘（dashboard）
+
+```powershell
+py tools\dashboard.py             # 生成 data\dashboard.html
+```
+
+- 自包含静态 HTML（无外部资源，离线可开），深空指挥舱风格。
+- 内容：平台状态灯、健康与告警、任务成功率、目标、技能、插件、
+  队列、规则、知识库、备份、性能基准、策略回测（模拟，非实盘）。
+- 数据缺失或损坏时对应区块降级显示，不会整页崩。
+
+## 5. 技能（skills）
+
+技能是预置的多步只读流程，触发词命中自动执行：
+
+```powershell
+py tools\skills.py list                       # 看有哪些技能
+py tools\skills.py show project_inspection    # 看技能详情
+py tools\skills.py run project_inspection     # 直接跑项目巡检
+```
+
+内置三个：`project_inspection` 项目巡检报告、`code_review` 代码审查（只读）、
+`document_summary` 文档摘要。对话里说「做一次项目巡检」也会触发。
+技能只能声明只读能力，写/交易能力在加载时就被拒绝。
+
+## 6. 自主目标（goals）
+
+给智能体一个目标 + 验收标准，它自己拆步、执行、审计验收：
+
+```powershell
+py tools\goals.py create --title 项目巡检 --description "查看项目结构；查看系统信息" --accept src --accept 系统
+py tools\goals.py list
+py tools\goals.py run <goal_id>
+py tools\goals.py status <goal_id>
+```
+
+- 有步数和模拟成本双预算硬上限，超了自动停并报告，不会无限跑。
+- 验收标记没在产出里出现 = 验收失败，不算完成、不沉淀记忆。
+- 进程被杀遗留的 running 目标：`py tools\goals.py recover` 回收标记，
+  结果未知绝不自动重放。
+
+## 7. 任务队列（queue）
+
+任务排队、按优先级执行，适合攒一批活慢慢干：
+
+```powershell
+py tools\queue.py submit 查看项目结构 --priority 10
+py tools\queue.py list
+py tools\queue.py tick --once     # 单步消费一个任务（不常驻）
+py tools\queue.py status <id>     # 查结果
+py tools\queue.py cancel <id>     # 取消还没跑的任务
+```
+
+对话里对应 `/queue submit <任务>`、`/queue tick`。
+执行仍走全部安全门，队列不构成授权；失败自动进告警中心。
+配合定时调度 tick（第 12 节）就能异步排队干活。
+
+## 8. 自动化规则（rules）
+
+IFTTT 式「当 <事件> 则 <动作>」，默认无规则、零自动执行：
+
+```powershell
+py tools\rules.py add --name 每日备份 --event schedule --daily-at 03:00 --action create_backup
+py tools\rules.py add --name 告警巡检 --event alert_raised --severity critical --action enqueue_task --payload 查看项目结构
+py tools\rules.py list
+py tools\rules.py tick            # 单步评估全部启用规则
+py tools\rules.py disable <id或名称>
+```
+
+- 事件：告警产生、任务失败、健康分低于阈值、定时、队列空闲。
+- 动作白名单：入队任务、生成报告（走审批门）、一键备份、发通知告警。
+  写文件/交易/shell 等越权动作添加时就被拒绝。
+- 有冷却（默认 1 小时）和每日上限防风暴；规则自己产生的告警/失败
+  不会再触发自己。挂计划任务周期跑 `tick` 即自动化。
+
+## 9. 插件（plugins）
+
+```powershell
+py tools\plugins.py list                    # 默认全部禁用
+py tools\plugins.py enable text_tools       # 显式启用示例插件
+py tools\agent_chat.py 字数统计：你好世界 hello
+py tools\agent_chat.py 提取关键词：智能体平台 智能体平台
+py tools\plugins.py disable text_tools
+```
+
+- 插件只能声明只读能力（`project.read`/`memory.read`/`task.summarize`/
+  `text.process`），不能伪装内置工具，处理器必须是平台内置受信注册表，
+  清单不能声明任意代码路径——插件扩展工具定义，不扩代码执行面。
+- 启用后执行仍走票据 + 审计哈希链 + 隔离子进程。
+
+## 10. 健康、告警与评估
+
+```powershell
+py tools\health.py                # 健康分（100 分制）+ 问题清单
+py tools\health.py alerts         # 告警中心
+py tools\health.py ack <alert_id> # 确认告警
+py tools\health.py verify-chains  # 审计哈希链校验（防篡改）
+py tools\evaluate.py              # 任务成功率/审计通过率/技能表现
+py tools\evaluate.py --reviews    # 最近任务复盘
+py tools\platform_status.py       # 平台状态自检
+py tools\benchmark.py --quick     # 性能基准（隔离数据）
+```
+
+健康检查覆盖磁盘、配置、数据库完整性、三条审计哈希链、记忆/知识库、
+未确认告警；问题自动入告警中心。审计记录带哈希链，事后篡改会被发现。
+智能体每次任务自动复盘，同类任务老失败会自动加验证步骤、允许重试。
+
+## 11. 审批与写文件（approvals）
+
+智能体想写文件，必须先提交写请求，你批准了才落盘：
+
+```powershell
+py tools\approvals.py list            # 待审批请求（含 diff 预览）
+py tools\approvals.py show <id>       # 看详情和 diff
+py tools\approvals.py approve <id>    # 批准
+py tools\approvals.py reject <id>     # 拒绝
+py tools\approvals.py policy show     # 始终允许策略
+py tools\approvals.py policy off      # 一键关闭始终允许
+py tools\approvals.py audit <id>      # 查某请求的审计链
+```
+
+- **始终允许**（你已开启）：项目内文本文件 ≤64KB、排除 `config/`、
+  代码与技能/插件目录、状态文件时自动批准；每小时 20 次上限，
+  超限转人工。`.env`/密钥/隐藏/系统路径永远拒绝。
+- 请求有过期时间（默认 1 小时）；目标文件在提交后被改过则拒绝执行
+  （防偷换）；批准后只执行一次，全程审计。
+- Web 控制台里也能批准/拒绝（二次确认）。
+
+## 12. 定时调度（scheduler）
+
+```powershell
+py tools\agent_scheduler.py list
+py tools\agent_scheduler.py init-default   # 每日 09:00 巡检 + 每小时系统信息
+py tools\agent_scheduler.py tick --once    # 单步：规则→定时任务→队列任务
+py tools\agent_scheduler.py alerts
+```
+
+平台自身不常驻：把 `tick --once` 挂到 Windows 计划任务周期运行，
+就实现无人值守巡检 + 规则自动化 + 队列消费。定时任务只允许只读工具，
+失败自动告警。注意：是否挂计划任务由你决定，平台不会自己改系统设置。
+
+## 13. 备份与恢复（backup）
+
+```powershell
+py tools\backup.py create         # 一键备份到 data\backups\（保留最近 7 份）
+py tools\backup.py list
+py tools\backup.py verify <zip>   # 清单哈希校验
+py tools\backup.py drill <zip>    # 恢复演练：解压校验，不碰现网数据
+py tools\backup.py restore <zip> --force   # 真实恢复（先自动备份当前）
+py tools\backup.py cleanup        # 数据清理计划（dry-run，只看不删）
+```
+
+- 备份含关键数据库、配置、技能、插件清单；`.env`/密钥/token 硬排除，
+  绝不入包。包内清单逐文件记 sha256，篡改可检出。
+- 真实恢复必须显式 `--force`，恢复前自动备份当前数据可回滚；
+  恢复前先停平台进程，避免运行中换库。
+- 清理默认只出计划；旧审计只导出归档不删行（删行会断哈希链）。
+
+## 14. 知识库与文档
+
+```powershell
+py tools\knowledge.py list
+py tools\knowledge.py search 审批
+py tools\knowledge.py add-file docs\AGENT_RUNTIME.md
+py tools\documents.py parse docs\AGENT_RUNTIME.md   # 文档大纲/结构
+py tools\documents.py analyze <csv> --column <列>   # CSV 统计/趋势/异常
+py tools\agent_chat.py 生成报告                      # 汇总报告经审批门落盘
+```
+
+对话里问「根据知识库，……」会带引用回答（本地检索，不联网）。
+网页抓取默认禁用：`py tools\knowledge.py fetch <URL> --enable` 需显式
+启用且只允许白名单域名（HTTPS、SSRF 防护）。
+
+## 15. 模型与交易（现状说明）
+
+```powershell
+py tools\model.py status          # provider/路由/预算/key 存在性（不发请求）
+py tools\model.py estimate --task-type planning --text "巡检项目"
+py tools\model.py route-test      # Mock 故障注入验证路由切换
+```
+
+- 真实模型接入已备好多 provider 配置、任务路由、故障切换、成本预估与
+  预算门、Prompt 模板、结构化输出校验；但**传输层硬禁用**，开启需要
+  你单独批准 + 设置环境变量 key（永不在聊天里发 key）。
+- OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
+  策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
+  风险限额、熔断开关，永不开启提币权限）。
+
+## 16. 命令速查表
+
+| 想干什么 | 命令 |
+|---|---|
+| 新手引导/体检 | `py tools\quickstart.py` |
+| 对话下任务 | `py tools\agent_chat.py [任务]` |
+| Web 控制台 | `py tools\console.py` |
+| 仪表盘 | `py tools\dashboard.py` → 打开 `data\dashboard.html` |
+| 技能 | `py tools\skills.py list\|show\|run` |
+| 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover` |
+| 任务队列 | `py tools\queue.py submit\|list\|status\|cancel\|tick` |
+| 自动化规则 | `py tools\rules.py list\|add\|enable\|disable\|remove\|tick` |
+| 插件 | `py tools\plugins.py list\|show\|enable\|disable` |
+| 健康/告警 | `py tools\health.py [alerts\|ack <id>\|verify-chains]` |
+| 审批 | `py tools\approvals.py list\|show\|approve\|reject\|policy` |
+| 备份 | `py tools\backup.py create\|list\|verify\|drill\|restore\|cleanup` |
+| 定时调度 | `py tools\agent_scheduler.py list\|init-default\|tick --once` |
+| 知识库 | `py tools\knowledge.py list\|search\|add-file\|fetch` |
+| 文档/数据 | `py tools\documents.py parse\|analyze\|report` |
+| 评估/复盘 | `py tools\evaluate.py [--reviews]` |
+| 平台状态 | `py tools\platform_status.py` |
+| 模型状态 | `py tools\model.py status\|estimate\|route-test` |
+| 性能基准 | `py tools\benchmark.py --quick` |
+| 跑全部测试 | `set PYTHONPATH=src&& py -m unittest discover -s tests` |
+
+## 17. 安全边界（铁律）
+
+- **默认零成本离线**：Mock 模型，不发真实请求、不产生 API 费用。
+- **不启动生产服务**：Guardian Listener / Windows SCM 服务未启动，
+  启动需你单独明确批准；本地控制台只是手动运行的本机页面。
+- **模型输出不构成授权**：再聪明的回复也不能绕过能力边界、审批门、
+  票据与审计；审计员只读复核，不能当执行器。
+- **写文件走审批门**：始终允许仅限项目内小文本（见第 11 节），
+  密钥/隐藏/系统路径永远拒绝，每次写入有审计哈希链。
+- **凭据只走环境变量**：key 永不写进代码/配置/聊天；状态工具只报
+  「存在/不存在」，不显示值。备份硬排除密钥类文件。
+- **交易分阶段**：只读 → 模拟 → 小额实盘（明确批准+限额+熔断），
+  永不开启提币权限；回测结果不构成投资建议。
+- **未知不重放**：进程崩溃/结果未知时标记待审计，绝不自动重跑，
+  防止重复执行造成二次伤害。
+- 已知残余风险见 `docs/SECURITY_AUDIT_R1.md`，接真实模型/开启沙箱/
+  网页抓取/实盘前须处理对应项。
+
+## 18. 常见问题
+
+- **中文乱码？** 所有 CLI 已强制 UTF-8 输出；若终端仍乱码，
+  先执行 `chcp 65001` 再跑命令。
+- **健康分不是 100？** `py tools\health.py` 看哪项扣分；
+  常见是未确认告警（`alerts` 查看、`ack` 确认）或数据库未初始化
+  （跑一次对话任务即生成）。
+- **任务被拦截？** 多半是写意图或未启用能力：看回复里的原因，
+  写文件去审批（第 11 节），插件先 `enable`，网页/沙箱加显式开关。
+- **想停掉自动化？** `py tools\rules.py disable <名称>`、
+  `py tools\approvals.py policy off`、插件 `disable`，都是即时生效。
+- **数据在哪？** 全部在项目 `data\` 目录（SQLite + JSON），
+  备份在 `data\backups\`，报告在 `data\reports\`。

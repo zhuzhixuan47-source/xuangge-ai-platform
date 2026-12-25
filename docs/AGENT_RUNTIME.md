@@ -160,3 +160,8 @@
 - Prompt 工程 `prompt_engineering`：总经理/审计员系统提示模板（角色隔离与铁律：输出永不构成授权、审计员只读给 PASS/FAIL/NOT TESTED、不确定明说、零成本优先）；`assemble_context` 组装任务+验收标准+长期记忆召回+知识库命中（带引用），总长预算截断（系统提示与任务永不截断、超限报错，参考数据逐条装入），记忆/知识视为不可信数据定界包裹并中和伪造定界符防提示注入。
 - 结构化输出校验：JSON schema 子集（type/required/properties/additionalProperties/enum/items/minItems/minLength），预置 `PLAN_SCHEMA`/`AUDIT_VERDICT_SCHEMA`；`parse_structured_output` 有界修复（剥代码围栏、截取 JSON 对象、去尾逗号）后校验，`call_with_repair` 校验失败把错误回喂重试（硬上限），最终失败抛错绝不返回未校验数据。
 - CLI `py tools\model.py status|estimate|route-test [--json]`（UTF-8 stdio）：status 看 provider/路由/预算/key 存在性；estimate `--task-type/--text|--input-tokens/--max-output-tokens/--spent-today/--spent-month` 做预算检查（超限退出码 2）；route-test `--fail <provider>` 注入 Mock 故障验证切换（不发真实请求）。健康检查配置有效性新增 model_providers.json 解析校验。
+
+## 用户手册与新手引导（2026-12-26，零成本、智能体主线）
+- `docs/USER_MANUAL.md` 中文用户手册：快速开始、对话入口、本地 Web 控制台、仪表盘、技能、自主目标、任务队列、自动化规则、插件、健康/告警/评估、审批与始终允许、定时调度、备份恢复、知识库与文档、模型与交易现状、命令速查表、安全边界铁律、常见问题。命令与实际 CLI 逐项核对，测试校验手册引用工具真实存在防漂移。
+- `tools/quickstart.py` 一键引导（UTF-8 stdio）：环境体检（Python 3.12+/源码/注册表/策略/技能/插件/手册/对话入口，必需项缺失退出码 1）+ 健康分与问题清单 + 演示一轮只读任务「查看项目结构」（走 AgentChatService 既有安全门，`--no-demo` 可跳过，环境不合格不跑演示）+ 分组命令速查；`--json` 机器可读，`--root/--data-dir` 可指定。离线零成本，不启动 Listener/SCM，不发网络请求，不读凭据值；演示会在 data/ 留任务历史与审计痕迹。
+- README 重写为干净 UTF-8 中文（历史文件为乱码）：更新测试基线 1444/1444、快速开始、能力清单、安全边界、文档索引，保持标题结构。

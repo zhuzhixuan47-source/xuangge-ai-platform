@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""轩哥AI智能体平台新手引导：一键体检 + 演示 + 命令速查（离线、零成本）。
+
+    py tools\\quickstart.py             体检 + 健康分 + 演示一轮只读任务
+    py tools\\quickstart.py --no-demo   只体检，不跑演示任务
+    py tools\\quickstart.py --json      机器可读输出
+
+只做本地检查与一轮只读演示任务（走对话入口既有安全门：ticket/审计/
+审批门不变）；不启动 Listener/SCM，不发网络请求，不读凭据值。
+演示任务会在 data/ 下留下任务历史与审计记录，属正常运行痕迹。
+完整说明见 docs/USER_MANUAL.md。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+
+def _utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+# 命令速查目录：(分组, [(命令, 说明), ...])。与 docs/USER_MANUAL.md 同口径，
+# 测试会校验手册含关键命令，避免文档与工具漂移。
+COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("上手三件套", (
+        ("py tools\\quickstart.py", "一键体检+演示+命令速查（就是本工具）"),
+        ("py tools\\agent_chat.py", "对话入口（交互模式，自然语言下任务）"),
+        ("py tools\\console.py", "本地 Web 控制台（仅 127.0.0.1，带 token 地址）"),
+        ("py tools\\dashboard.py", "生成科技感仪表盘 data\\dashboard.html"),
+    )),
+    ("日常使用", (
+        ("py tools\\agent_chat.py 查看项目结构", "一次性自然语言任务"),
+        ("py tools\\skills.py list", "技能列表（巡检/代码审查/文档摘要）"),
+        ("py tools\\goals.py list", "自主目标列表"),
+        ("py tools\\queue.py list", "任务队列（排队/优先级/结果）"),
+        ("py tools\\rules.py list", "自动化规则（事件→受控动作）"),
+        ("py tools\\plugins.py list", "插件列表（默认禁用，显式启用）"),
+        ("py tools\\knowledge.py list", "知识库条目"),
+        ("py tools\\documents.py parse README.md", "解析文档结构"),
+        ("py tools\\evaluate.py", "智能体能力评估与复盘"),
+    )),
+    ("安全与运维", (
+        ("py tools\\health.py", "健康分与问题清单"),
+        ("py tools\\health.py alerts", "告警中心"),
+        ("py tools\\health.py verify-chains", "审计哈希链校验（防篡改）"),
+        ("py tools\\approvals.py list", "待审批写请求（批准/拒绝）"),
+        ("py tools\\approvals.py policy show", "始终允许写策略查看"),
+        ("py tools\\backup.py create", "一键备份（密钥硬排除）"),
+        ("py tools\\backup.py list", "备份清单"),
+        ("py tools\\platform_status.py", "平台状态自检"),
+        ("py tools\\model.py status", "模型 provider/路由/预算状态（不发请求）"),
+        ("py tools\\benchmark.py --quick", "性能基准（隔离数据）"),
+    )),
+)
+
+# 环境体检项：(相对路径, 说明, 是否必需)
+_ENV_CHECKS: tuple[tuple[str, str, bool], ...] = (
+    ("src/xg_platform", "平台源码", True),
+    ("config/agents.json", "智能体注册表", True),
+    ("config/write_policy.json", "始终允许写策略", False),
+    ("skills", "技能定义目录", False),
+    ("plugins", "插件清单目录", False),
+    ("docs/USER_MANUAL.md", "用户手册", False),
+    ("tools/agent_chat.py", "对话入口", True),
+)
+
+
+def collect_quickstart(root: Path | None = None,
+                       data_dir: Path | None = None,
+                       *, demo: bool = True) -> dict:
+    """体检 + 健康分 + 可选演示一轮只读任务。离线、零成本、不联网。"""
+    root = Path(root) if root else ROOT
+    data_dir = Path(data_dir) if data_dir else root / "data"
+
+    version = sys.version_info
+    env_checks: list[dict] = [{
+        "name": "Python 版本",
+        "ok": version >= (3, 12),
+        "required": True,
+        "detail": f"{platform.python_version()}（需要 3.12+）",
+    }]
+    for relative, label, required in _ENV_CHECKS:
+        exists = (root / relative).exists()
+        env_checks.append({
+            "name": label, "ok": exists, "required": required,
+            "detail": relative + ("" if exists else " 缺失"),
+        })
+    env_ok = all(c["ok"] for c in env_checks if c["required"])
+
+    health: dict | None = None
+    try:
+        from xg_platform.observability import collect_health
+        health = collect_health(root, data_dir)
+    except Exception as exc:  # 体检不因健康聚合失败而崩溃
+        health = {"score": None, "status": "unknown",
+                  "issues": [f"健康检查失败：{type(exc).__name__}"]}
+
+    demo_result: dict | None = None
+    if demo and env_ok:
+        try:
+            from xg_platform.agent_chat import AgentChatService
+            service = AgentChatService(
+                root=root, data_dir=data_dir,
+                registry_path=root / "config" / "agents.json",
+                session_id="quickstart")
+            reply = service.handle_text("查看项目结构")
+            demo_result = {
+                "task": "查看项目结构",
+                "status": reply.status,
+                "routed_agent": reply.routed_agent,
+                "tool_id": reply.tool_id,
+                "verdict": reply.verdict,
+                "summary": reply.summary,
+                "audit_id": reply.audit_id,
+                "suggestions": list(reply.suggestions),
+            }
+        except Exception as exc:
+            demo_result = {"task": "查看项目结构", "status": "error",
+                           "summary": f"演示失败：{type(exc).__name__}: {exc}"}
+
+    return {
+        "root": str(root),
+        "env_ok": env_ok,
+        "env_checks": env_checks,
+        "health": {"score": health.get("score"),
+                   "status": health.get("status"),
+                   "issues": [
+                       (f"{issue.get('name')}：{issue.get('detail')}"
+                        if isinstance(issue, dict) else str(issue))
+                       for issue in (health.get("issues") or [])]},
+        "demo": demo_result,
+        "commands": [
+            {"group": group,
+             "items": [{"command": cmd, "description": desc}
+                       for cmd, desc in items]}
+            for group, items in COMMAND_CATALOG
+        ],
+        "manual": "docs/USER_MANUAL.md",
+        "safety": ("默认零成本离线运行：不发真实模型请求、不启动生产 "
+                   "Listener/SCM、不接真实交易；写文件走审批门，"
+                   "详见手册「安全边界」一节。"),
+    }
+
+
+def format_quickstart(data: dict) -> str:
+    lines = ["=" * 56,
+             "轩哥AI智能体平台 · 新手引导",
+             "=" * 56,
+             "",
+             "【1】环境体检"]
+    for check in data["env_checks"]:
+        icon = "✅" if check["ok"] else ("❌" if check["required"] else "⚠️")
+        lines.append(f"{icon} {check['name']}：{check['detail']}")
+    health = data["health"]
+    lines += ["",
+              "【2】平台健康",
+              f"健康分 {health['score']}/100（{health['status']}）"
+              if health["score"] is not None else "健康分未知"]
+    for issue in health["issues"][:5]:
+        lines.append(f"⚠️ {issue}")
+    if health["issues"]:
+        lines.append("处理：py tools\\health.py 看详情，"
+                     "py tools\\health.py alerts 看告警。")
+    demo = data.get("demo")
+    lines += ["", "【3】演示一轮只读任务"]
+    if demo is None:
+        lines.append("（已跳过演示；去掉 --no-demo 可看智能体实际干活）")
+    else:
+        lines.append(f"任务「{demo['task']}」→ 状态 {demo['status']}"
+                     + (f" · 工具 {demo['tool_id']}" if demo.get("tool_id")
+                        else "")
+                     + (f" · 审计 {demo['verdict']}"
+                        if demo.get("verdict") else ""))
+        lines.append(str(demo.get("summary") or "")[:300])
+        for suggestion in demo.get("suggestions") or []:
+            lines.append(f"下一步建议：{suggestion}")
+    lines += ["", "【4】命令速查（完整手册 docs\\USER_MANUAL.md）"]
+    for group in data["commands"]:
+        lines.append(f"— {group['group']} —")
+        for item in group["items"]:
+            lines.append(f"  {item['command']:<42} {item['description']}")
+    lines += ["",
+              "【安全边界】" + data["safety"],
+              "",
+              "现在试试：py tools\\agent_chat.py 然后直接说「做一次项目巡检」。"]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
+    parser = argparse.ArgumentParser(
+        description="一键体检+演示+命令速查（离线、零成本）")
+    parser.add_argument("--root", default=None,
+                        help="项目根目录（默认本仓库）")
+    parser.add_argument("--data-dir", default=None,
+                        help="数据目录（默认 <root>/data）")
+    parser.add_argument("--no-demo", action="store_true",
+                        help="只体检，不跑演示任务")
+    parser.add_argument("--json", action="store_true",
+                        help="机器可读 JSON 输出")
+    args = parser.parse_args(argv)
+    data = collect_quickstart(
+        Path(args.root) if args.root else None,
+        Path(args.data_dir) if args.data_dir else None,
+        demo=not args.no_demo)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(format_quickstart(data))
+    return 0 if data["env_ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
