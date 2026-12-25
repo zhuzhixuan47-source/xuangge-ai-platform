@@ -103,7 +103,7 @@ class StrategyBacktestTests(unittest.TestCase):
         second = compare_strategies(self.candles)
         self.assertEqual(first, second)
         names = [r["strategy"] for r in first]
-        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), 7)  # 3 long + 3 long/short + ref
         self.assertTrue(any(n.startswith("ma_cross") for n in names))
         self.assertTrue(any(n.startswith("rsi") for n in names))
         self.assertTrue(any(n.startswith("breakout") for n in names))
@@ -149,7 +149,7 @@ class StrategyBacktestTests(unittest.TestCase):
             capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = json.loads(proc.stdout)
-        self.assertEqual(len(report["comparison"]), 4)
+        self.assertEqual(len(report["comparison"]), 7)
         self.assertEqual(len(report["sensitivity"]), 11)
 
     def test_backtest_report_file_cli(self):

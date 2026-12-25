@@ -1,10 +1,12 @@
 """Backtest strategies and comparison (offline simulation only).
 
-Long-only example strategies on the paper-trading framework:
-moving-average cross (in ``paper_trading``), RSI mean reversion, and
-Donchian breakout. ``compare_strategies`` runs them on one dataset;
-``parameter_sensitivity`` sweeps small parameter grids. All results are
-simulated; nothing here can place a real order.
+Example strategies on the paper-trading framework: moving-average
+cross (in ``paper_trading``), RSI mean reversion, and Donchian
+breakout. Each supports ``direction="long"`` (default) and
+``direction="both"`` (long/short, flips on reversal).
+``compare_strategies`` runs long-only and long/short variants on one
+dataset; ``parameter_sensitivity`` sweeps small parameter grids. All
+results are simulated; nothing here can place a real order.
 """
 from __future__ import annotations
 
@@ -17,18 +19,26 @@ from xg_platform.paper_trading import (
 
 class RsiMeanReversion:
     """Buy when RSI falls to/below oversold; close when it recovers to
-    the exit level. Wilder-smoothed RSI."""
+    the exit level. Wilder-smoothed RSI. ``direction="both"`` mirrors:
+    short at/above ``overbought``, cover at ``100 - exit_level``;
+    entries flip any opposite position in one order."""
 
     def __init__(self, *, period: int = 14, oversold: float = 30.0,
-                 exit_level: float = 55.0, qty: float = 0.1,
-                 leverage: float = 1.0, symbol: str = "BTC-USDT-SWAP"):
+                 exit_level: float = 55.0, overbought: float = 70.0,
+                 qty: float = 0.1, leverage: float = 1.0,
+                 symbol: str = "BTC-USDT-SWAP", direction: str = "long"):
         if period < 2:
             raise ValueError("period must be >= 2")
         if not 0 < oversold < exit_level < 100:
             raise ValueError("require 0 < oversold < exit_level < 100")
+        if not exit_level < overbought < 100:
+            raise ValueError("require exit_level < overbought < 100")
+        if direction not in ("long", "both"):
+            raise ValueError("direction must be 'long' or 'both'")
         self.period, self.oversold = period, oversold
-        self.exit_level = exit_level
+        self.exit_level, self.overbought = exit_level, overbought
         self.qty, self.leverage, self.symbol = qty, leverage, symbol
+        self.direction = direction
         self._prev_close: float | None = None
         self._avg_gain: float | None = None
         self._avg_loss: float | None = None
@@ -66,24 +76,36 @@ class RsiMeanReversion:
         if rsi is None:
             return None
         pos = account.positions.get(self.symbol)
-        if rsi <= self.oversold and (pos is None or pos.qty <= 0):
-            return Signal("buy", self.qty, self.leverage)
-        if rsi >= self.exit_level and pos is not None and pos.qty > 0:
-            return Signal("close", abs(pos.qty), pos.leverage)
+        held = pos.qty if pos is not None else 0.0
+        if rsi <= self.oversold and held <= 0:
+            return Signal("buy", self.qty + abs(held), self.leverage)
+        if self.direction == "both" and rsi >= self.overbought \
+                and held >= 0:
+            return Signal("sell", self.qty + abs(held), self.leverage)
+        if held > 0 and rsi >= self.exit_level:
+            return Signal("close", abs(held), pos.leverage)
+        if held < 0 and rsi <= 100.0 - self.exit_level:
+            return Signal("close", abs(held), pos.leverage)
         return None
 
 
 class Breakout:
     """Donchian breakout: buy on a close above the prior ``lookback``
-    highs; close on a fall below the prior ``exit_lookback`` lows."""
+    highs; close on a fall below the prior ``exit_lookback`` lows.
+    ``direction="both"`` mirrors: short below the prior ``lookback``
+    lows, cover above the prior ``exit_lookback`` highs; entries flip
+    any opposite position in one order."""
 
     def __init__(self, *, lookback: int = 20, exit_lookback: int = 10,
                  qty: float = 0.1, leverage: float = 1.0,
-                 symbol: str = "BTC-USDT-SWAP"):
+                 symbol: str = "BTC-USDT-SWAP", direction: str = "long"):
         if lookback < 2 or exit_lookback < 1:
             raise ValueError("lookbacks too small")
+        if direction not in ("long", "both"):
+            raise ValueError("direction must be 'long' or 'both'")
         self.lookback, self.exit_lookback = lookback, exit_lookback
         self.qty, self.leverage, self.symbol = qty, leverage, symbol
+        self.direction = direction
         self._highs: list[float] = []
         self._lows: list[float] = []
 
@@ -91,15 +113,23 @@ class Breakout:
                   account: PaperAccount) -> Signal | None:
         signal = None
         pos = account.positions.get(self.symbol)
+        held = pos.qty if pos is not None else 0.0
         if len(self._highs) >= self.lookback:
             channel_high = max(self._highs[-self.lookback:])
-            channel_low = min(self._lows[-self.exit_lookback:])
-            if candle.close > channel_high and (
-                    pos is None or pos.qty <= 0):
-                signal = Signal("buy", self.qty, self.leverage)
-            elif candle.close < channel_low and pos is not None \
-                    and pos.qty > 0:
-                signal = Signal("close", abs(pos.qty), pos.leverage)
+            channel_low = min(self._lows[-self.lookback:])
+            exit_low = min(self._lows[-self.exit_lookback:])
+            exit_high = max(self._highs[-self.exit_lookback:])
+            if candle.close > channel_high and held <= 0:
+                signal = Signal("buy", self.qty + abs(held),
+                                self.leverage)
+            elif self.direction == "both" \
+                    and candle.close < channel_low and held >= 0:
+                signal = Signal("sell", self.qty + abs(held),
+                                self.leverage)
+            elif held > 0 and candle.close < exit_low:
+                signal = Signal("close", abs(held), pos.leverage)
+            elif held < 0 and candle.close > exit_high:
+                signal = Signal("close", abs(held), pos.leverage)
         self._highs.append(candle.high)
         self._lows.append(candle.low)
         return signal
@@ -110,10 +140,19 @@ def default_strategies(symbol: str = "BTC-USDT-SWAP", qty: float = 0.1,
     return [
         ("ma_cross(5,20)", MovingAverageCross(
             fast=5, slow=20, qty=qty, leverage=leverage, symbol=symbol)),
+        ("ma_cross_ls(5,20)", MovingAverageCross(
+            fast=5, slow=20, qty=qty, leverage=leverage, symbol=symbol,
+            direction="both")),
         ("rsi_reversion(14,30,55)", RsiMeanReversion(
             qty=qty, leverage=leverage, symbol=symbol)),
+        ("rsi_reversion_ls(14,30,70)", RsiMeanReversion(
+            qty=qty, leverage=leverage, symbol=symbol,
+            direction="both")),
         ("breakout(20,10)", Breakout(
             qty=qty, leverage=leverage, symbol=symbol)),
+        ("breakout_ls(20,10)", Breakout(
+            qty=qty, leverage=leverage, symbol=symbol,
+            direction="both")),
     ]
 
 

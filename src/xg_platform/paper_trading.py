@@ -444,14 +444,22 @@ class Strategy(Protocol):
 
 
 class MovingAverageCross:
-    """Long when fast MA crosses above slow MA; close on cross down."""
+    """Long when fast MA crosses above slow MA; close on cross down.
+
+    ``direction="both"`` also shorts on cross down and flips the whole
+    position in one order on each reversal.
+    """
 
     def __init__(self, *, fast: int = 5, slow: int = 20, qty: float = 0.1,
-                 leverage: float = 1.0, symbol: str = "BTC-USDT-SWAP"):
+                 leverage: float = 1.0, symbol: str = "BTC-USDT-SWAP",
+                 direction: str = "long"):
         if not 1 <= fast < slow:
             raise ValueError("require 1 <= fast < slow")
+        if direction not in ("long", "both"):
+            raise ValueError("direction must be 'long' or 'both'")
         self.fast, self.slow = fast, slow
         self.qty, self.leverage, self.symbol = qty, leverage, symbol
+        self.direction = direction
         self._closes: list[float] = []
         self._prev_diff: float | None = None
 
@@ -467,10 +475,16 @@ class MovingAverageCross:
         if prev is None:
             return None
         pos = account.positions.get(self.symbol)
-        if prev <= 0 < diff and (pos is None or pos.qty <= 0):
-            return Signal("buy", self.qty, self.leverage)
-        if prev >= 0 > diff and pos is not None and pos.qty > 0:
-            return Signal("close", abs(pos.qty), pos.leverage)
+        held = pos.qty if pos is not None else 0.0
+        if prev <= 0 < diff and held <= 0:
+            # Flip: cover any short plus open the long in one order.
+            return Signal("buy", self.qty + abs(held), self.leverage)
+        if prev >= 0 > diff:
+            if self.direction == "both" and held >= 0:
+                return Signal("sell", self.qty + abs(held),
+                              self.leverage)
+            if held > 0:
+                return Signal("close", abs(held), pos.leverage)
         return None
 
 
@@ -500,7 +514,11 @@ def run_backtest(strategy: Strategy, candles: list[Candle], *,
     equity_curve: list[float] = []
     rejected = 0
     for candle in candles:
-        account.on_price(symbol, candle.close)
+        # Daily-loss breaker resets per calendar day: real candles carry
+        # ms timestamps; synthetic ones are hourly indices.
+        day = str(candle.ts // 86_400_000 if candle.ts > 10**11
+                  else candle.ts // 24)
+        account.on_price(symbol, candle.close, day=day)
         signal = strategy.on_candle(candle, account)
         if signal is not None:
             try:
@@ -508,9 +526,22 @@ def run_backtest(strategy: Strategy, candles: list[Candle], *,
                     if symbol in account.positions:
                         account.close_position(symbol)
                 else:
-                    account.place_order(
-                        symbol=symbol, side=signal.side, qty=signal.qty,
-                        leverage=signal.leverage)
+                    pos = account.positions.get(symbol)
+                    held = pos.qty if pos is not None else 0.0
+                    if held and (held > 0) != (signal.side == "buy") \
+                            and signal.qty > abs(held):
+                        # Flip = close + open as separate orders, so
+                        # each leg faces the single-order cap and risk
+                        # checks on its own.
+                        account.close_position(symbol)
+                        account.place_order(
+                            symbol=symbol, side=signal.side,
+                            qty=signal.qty - abs(held),
+                            leverage=signal.leverage)
+                    else:
+                        account.place_order(
+                            symbol=symbol, side=signal.side,
+                            qty=signal.qty, leverage=signal.leverage)
             except RiskRejectedError:
                 rejected += 1
         equity_curve.append(account.equity())

@@ -36,7 +36,7 @@
 
 ## 真实 K 线导入与多策略回测（2026-12-25，零成本）
 - `candle_data` + `tools/fetch_candles.py`：从 OKX 公开端点 `GET /api/v5/market/candles` 拉 BTC/ETH 永续历史 K 线（免 Key、不碰账户），`after` 游标分页、页间限速、未确认 K 线丢弃防重绘；落 `data/candles/<INST>_<BAR>.json` 并标注来源/抓取时间。instrument/bar 白名单校验，transport 可注入做离线 Mock 测试。
-- `strategies`：均线交叉（paper_trading）、RSI 均值回归（Wilder RSI，超卖买入/恢复退出）、Donchian 突破（通道突破买入/跌破退出），均只做多、走同一模拟账户与风控；`compare_strategies` 同数据集对比（含 buy-and-hold 参考行），`parameter_sensitivity` 输出 11 组参数敏感性小表。
+- `strategies`：均线交叉（paper_trading）、RSI 均值回归（Wilder RSI，超卖买入/恢复退出）、Donchian 突破（通道突破买入/跌破退出），均支持 `direction="long"`（默认只做多）与 `direction="both"` 多空双向（趋势向下开空、反转一单反手，RSI 超买做空、突破下破通道做空），走同一模拟账户与风控（熔断/kill switch/仓位上限对做空同样生效）；`compare_strategies` 同数据集对比只做多与双向共 6 策略（含 buy-and-hold 参考行），仪表盘自动展示；回测反手拆平+开两单各过风控，日亏损熔断按 K 线日期跨日重置，`parameter_sensitivity` 输出 11 组参数敏感性小表。
 - `tools/backtest_report.py --file data/candles/BTC-USDT-SWAP_1H.json`（或 `--sample` 合成数据）输出对比表，`--json` 机读。历史模拟不代表未来收益；真实数据回测在 Cameron 电脑运行。
 
 ## 本地仪表盘（2026-12-25，零成本）
