@@ -1,0 +1,194 @@
+"""AgentRuntime minimal read-only integration loop (offline, fail-closed).
+
+Flow: AgentRuntime permission/planning check -> Mock model planning through
+the cost-gated OfflineModelGateway (model output never authorizes anything)
+-> ToolGateway one-use approval ticket -> isolated child-process execution of
+an allowlisted read-only project handler -> audit row -> result.
+
+Write operations and non-allowlisted tools are refused before any ticket is
+issued. The production path remains the Guardian-host executor
+(project_readonly_gateway.create_project_readonly_gateway); the subprocess
+executor here is the offline/dev equivalent restricted to the same static
+handler registry, and it never starts a Listener or service.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .agent_runtime import AgentRuntime
+from .isolated_worker import HandlerRef, WorkerError, WorkerResult, WorkerTimeoutError
+from .offline_model_gateway import GatewayTestFixture, OfflineModelGateway
+from .registry import Agent
+from .tool_gateway import ToolDeniedError, ToolGateway, ToolSpec
+from .worker_handler_registry import STATIC_HANDLER_REGISTRY
+
+READONLY_TOOL_IDS = frozenset({
+    "project.list_directory",
+    "project.read_text",
+    "project.read_test_result",
+})
+READONLY_CAPABILITY = "project.read"
+
+_PROJECT_HANDLERS = {
+    "project.list_directory": HandlerRef(
+        "xg_platform.project_readonly_handlers", "list_directory"),
+    "project.read_text": HandlerRef(
+        "xg_platform.project_readonly_handlers", "read_text"),
+    "project.read_test_result": HandlerRef(
+        "xg_platform.project_readonly_handlers", "read_test_result"),
+}
+_PROJECT_SPECS = (
+    ToolSpec("project.list_directory", "List safe project directory entries",
+             READONLY_CAPABILITY, "read_only", {"path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("project.read_text", "Read a bounded UTF-8 project text file",
+             READONLY_CAPABILITY, "read_only", {"path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+    ToolSpec("project.read_test_result", "Read a bounded test result text file",
+             READONLY_CAPABILITY, "read_only", {"path": "string"},
+             max_output_chars=64_000, timeout_seconds=10),
+)
+
+
+class SubprocessReadOnlyExecutor:
+    """Runs static-registry handlers in a bounded child process (offline)."""
+
+    def __init__(self) -> None:
+        self._entry = Path(__file__).with_name("_readonly_worker_entry.py")
+
+    def execute(self, handler_id: str, arguments: dict[str, Any], *,
+                timeout_seconds: int, max_output_chars: int) -> WorkerResult:
+        if handler_id not in STATIC_HANDLER_REGISTRY:
+            raise WorkerError("handler is not in the static registry")
+        env = {k: os.environ[k] for k in
+               ("SystemRoot", "WINDIR", "PATH", "TEMP", "TMP") if k in os.environ}
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(self._entry), handler_id,
+                 str(max_output_chars)],
+                input=json.dumps({"arguments": arguments},
+                                 ensure_ascii=False).encode("utf-8") + b"\n",
+                capture_output=True, timeout=timeout_seconds, env=env)
+        except subprocess.TimeoutExpired:
+            raise WorkerTimeoutError("read-only worker timed out") from None
+        try:
+            payload = json.loads(proc.stdout.decode("utf-8").strip())
+        except (ValueError, UnicodeDecodeError):
+            raise WorkerError("read-only worker returned invalid output") from None
+        if not isinstance(payload, dict) \
+                or payload.get("status") not in ("success", "failed") \
+                or not isinstance(payload.get("output"), str) \
+                or len(payload["output"]) > max_output_chars:
+            raise WorkerError("read-only worker returned invalid output")
+        return WorkerResult(output=payload["output"], duration_seconds=0.0, status=payload["status"])
+
+
+def create_offline_readonly_tool_gateway(
+        *, audit_database: str | Path, agents: dict[str, Agent]) -> ToolGateway:
+    root = Path(__file__).resolve().parents[2]
+    return ToolGateway(
+        _PROJECT_SPECS, _PROJECT_HANDLERS, audit_database,
+        agents=agents, import_root=root,
+        worker_executor=SubprocessReadOnlyExecutor())
+
+
+@dataclass(frozen=True)
+class ReadOnlyLoopResult:
+    task_id: str
+    agent_id: str
+    status: str            # completed | blocked_* | denied | failed
+    summary: str
+    tool_id: str | None
+    tool_status: str | None
+    output: str
+    audit_id: str | None
+    model_text: str | None
+    simulated_charge_usd: str | None
+    execution_started: bool  # True only for the read-only tool execution
+
+
+class ReadOnlyAgentLoop:
+    """Composes AgentRuntime + OfflineModelGateway + ToolGateway, read-only."""
+
+    def __init__(self, *, agent_runtime: AgentRuntime,
+                 tool_gateway: ToolGateway,
+                 model_gateway: OfflineModelGateway | None = None):
+        self.agent_runtime = agent_runtime
+        self.tool_gateway = tool_gateway
+        self.model_gateway = model_gateway
+
+    def run(self, *, agent_id: str, task_id: str, goal: str, tool_id: str,
+            arguments: dict[str, Any],
+            model_fixture: GatewayTestFixture | None = None) -> ReadOnlyLoopResult:
+        def blocked(status: str, summary: str) -> ReadOnlyLoopResult:
+            return ReadOnlyLoopResult(
+                task_id=task_id, agent_id=agent_id, status=status,
+                summary=summary, tool_id=tool_id, tool_status=None, output="",
+                audit_id=None, model_text=None, simulated_charge_usd=None,
+                execution_started=False)
+
+        # 1) Allowlist first: writes / unknown tools never reach a ticket.
+        if tool_id not in READONLY_TOOL_IDS:
+            return blocked("blocked_tool_not_allowlisted",
+                           "工具不在只读 allowlist 内，已拒绝（写操作保持 fail-closed）。")
+        spec = self.tool_gateway.specs.get(tool_id)
+        if spec is None or spec.risk != "read_only" \
+                or spec.capability != READONLY_CAPABILITY:
+            return blocked("blocked_tool_not_readonly",
+                           "工具规格不是只读 project.read，已拒绝。")
+
+        # 2) AgentRuntime permission + planning gate (capability project.read).
+        plan = self.agent_runtime.dispatch(
+            agent_id, task_id=task_id, goal=goal, capability=READONLY_CAPABILITY)
+        if plan.status != "planned_only":
+            return blocked(plan.status, plan.summary)
+
+        # 3) Mock model planning assistance via cost-gated gateway.
+        #    Model output is advisory only and cannot authorize execution.
+        model_text = None
+        charge = None
+        if self.model_gateway is not None:
+            if model_fixture is None:
+                return blocked("blocked_model_fixture_missing",
+                               "离线模型网关需要显式 token fixture，已拒绝。")
+            try:
+                gateway_result = self.model_gateway.generate(
+                    f"为只读任务生成规划提示，不要执行动作。目标：{goal.strip()}；"
+                    f"工具：{tool_id}；参数键：{sorted(arguments)}",
+                    max_input_tokens=model_fixture.max_input_tokens,
+                    max_output_tokens=model_fixture.max_output_tokens,
+                    simulated_usage=model_fixture.simulated_usage,
+                    system_prompt="模型输出仅供参考，不构成授权。",
+                )
+            except Exception as exc:  # budget/quota/provider: fail-closed
+                return blocked("blocked_model_gateway",
+                               f"模型网关拒绝（{type(exc).__name__}），未执行工具。")
+            model_text = gateway_result.response.text
+            charge = str(gateway_result.charged_usd)
+
+        # 4) One-use approval ticket + audited isolated execution.
+        try:
+            ticket = self.tool_gateway.issue_approval(
+                agent_id=agent_id, tool_id=tool_id, arguments=arguments)
+            result = self.tool_gateway.invoke(
+                ticket, agent_id=agent_id, arguments=arguments)
+        except ToolDeniedError:
+            return ReadOnlyLoopResult(
+                task_id=task_id, agent_id=agent_id, status="denied",
+                summary="工具授权被拒绝，未执行。", tool_id=tool_id,
+                tool_status=None, output="", audit_id=None,
+                model_text=model_text, simulated_charge_usd=charge,
+                execution_started=False)
+        status = "completed" if result.status == "success" else "failed"
+        return ReadOnlyLoopResult(
+            task_id=task_id, agent_id=agent_id, status=status,
+            summary=plan.summary, tool_id=tool_id, tool_status=result.status,
+            output=result.output, audit_id=result.audit_id,
+            model_text=model_text, simulated_charge_usd=charge,
+            execution_started=True)
