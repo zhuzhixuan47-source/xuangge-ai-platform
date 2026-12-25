@@ -287,6 +287,14 @@ class GuardianCompositionRoot:
         """True once this root has been stopped and can never restart."""
         return self._one_shot_consumed or self._dispatch_gate.stop_requested
 
+    def report(self) -> GuardianServiceHostReport:
+        """Full composition report (P0-F): host state, listener accept
+        surface, per-step fence outcome and lease reconciliation audit id.
+        Readiness (dispatch gate) remains the separate `readiness` property;
+        both must be READY for dispatch, and report().accepting_requests
+        additionally requires the listener to observably accept."""
+        return self._host.report()
+
     def start(self) -> GuardianServiceHostReport:
         if self.one_shot_consumed:
             raise GuardianCompositionError(
@@ -357,10 +365,12 @@ class GuardianCompositionRoot:
     def owner_fence_lost(self) -> GuardianServiceHostReport:
         return self._host.owner_fence_lost()
 
-    def stop(self) -> GuardianServiceHostReport:
+    def stop(self, timeout_seconds: float | None = None) -> GuardianServiceHostReport:
         # Stopping a never-started root is a no-op and does not consume it;
         # stopping after any start attempt consumes the one shot even if
-        # the stop itself fails partway.
+        # the stop itself fails partway. timeout_seconds bounds the
+        # listener stop exactly as in GuardianServiceHost.stop (P0-F: the
+        # composition boundary must not hide the bounded-stop budget).
         if self._host.state is not GuardianServiceHostState.STOPPED:
             self._one_shot_consumed = True
-        return self._host.stop()
+        return self._host.stop(timeout_seconds)

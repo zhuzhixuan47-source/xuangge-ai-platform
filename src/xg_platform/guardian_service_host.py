@@ -84,7 +84,11 @@ class GuardianIpcListener(Protocol):
     stop() MUST be bounded by timeout_seconds: stop accepting first, then
     fence/drain in-flight connections within the budget, and raise unless
     STOPPED is confirmed. It must never block unboundedly. state/accepting/
-    in_flight_connections make the physical accept surface observable.
+    in_flight_connections make the physical accept surface observable; the
+    host validates them at composition time and surfaces them in every
+    report (P0-F). A listener that fails asynchronously after start MUST
+    reflect that in state/accepting and notify the composition owner (which
+    fences the host); silent death with accepting=True is a contract breach.
     """
 
     @property
@@ -120,10 +124,23 @@ class GuardianServiceHostReport:
     fence_gate_confirmed: bool | None = None
     fence_supervisor_confirmed: bool | None = None
     fence_errors: tuple[str, ...] = ()
+    # P0-F: physical accept-surface observability, read defensively from the
+    # listener on every report. None means unobservable (property raised or
+    # returned an invalid type) and is treated fail-closed below.
+    listener_state: GuardianListenerState | None = None
+    listener_accepting: bool | None = None
+    listener_in_flight_connections: int | None = None
+    # Audit record under which a fenced lease reference was reconciled
+    # (dropped without release; a stale lease is never released).
+    lease_reconciled_audit_record_id: str | None = None
 
     @property
     def accepting_requests(self) -> bool:
-        return self.state is GuardianServiceHostState.READY and self.listener_started
+        # A READY host whose listener no longer accepts (or whose accept
+        # surface is unobservable) must not claim to accept requests.
+        return (self.state is GuardianServiceHostState.READY
+                and self.listener_started
+                and self.listener_accepting is True)
 
     @property
     def fence_fully_confirmed(self) -> bool:
@@ -132,6 +149,33 @@ class GuardianServiceHostReport:
                  self.fence_supervisor_confirmed)
         return any(step is not None for step in steps) and all(
             step is not False for step in steps)
+
+
+def _read_listener_surface(listener) -> tuple[GuardianListenerState | None, bool | None, int | None]:
+    """Defensively read the listener accept surface (G-11 style).
+
+    Any property that raises or returns an invalid type reads as None
+    (unobservable), never as a healthy value.
+    """
+    try:
+        state = listener.state
+    except Exception:
+        state = None
+    if not isinstance(state, GuardianListenerState):
+        state = None
+    try:
+        accepting = listener.accepting
+    except Exception:
+        accepting = None
+    if type(accepting) is not bool:
+        accepting = None
+    try:
+        in_flight = listener.in_flight_connections
+    except Exception:
+        in_flight = None
+    if type(in_flight) is not int or in_flight < 0:
+        in_flight = None
+    return state, accepting, in_flight
 
 
 class GuardianServiceHost:
@@ -161,6 +205,16 @@ class GuardianServiceHost:
             for method in ("start", "retry", "stop_accepting", "owner_fence_lost")
         ):
             raise TypeError("readiness_gate does not implement the additional lifecycle contract")
+        # P0-F: the G-01 observability surface is part of the composition
+        # contract, not optional. A listener without state/accepting/
+        # in_flight_connections cannot be composed, because the host could
+        # neither verify the accept surface nor report it truthfully.
+        listener_state, listener_accepting, listener_in_flight = _read_listener_surface(listener)
+        if listener_state is None or listener_accepting is None or listener_in_flight is None:
+            raise TypeError(
+                "listener does not implement the G-01 observability contract "
+                "(state: GuardianListenerState, accepting: bool, "
+                "in_flight_connections: int >= 0)")
         self._owner_fence = owner_fence
         self._supervisor = supervisor
         self._listener = listener
@@ -181,6 +235,7 @@ class GuardianServiceHost:
         self._fence_gate_confirmed: bool | None = None
         self._fence_supervisor_confirmed: bool | None = None
         self._fence_errors: tuple[str, ...] = ()
+        self._lease_reconciled_audit_record_id: str | None = None
 
     @property
     def state(self) -> GuardianServiceHostState:
@@ -202,13 +257,18 @@ class GuardianServiceHost:
                 generation = getattr(self._lease, "owner_generation", None) if self._lease is not None else None
             except Exception:
                 generation = None
+            listener_state, listener_accepting, listener_in_flight = _read_listener_surface(self._listener)
             return GuardianServiceHostReport(
                 self._state, instance_id, generation, self._listener_started,
                 self._last_recovery,
                 fence_listener_stop_confirmed=self._fence_listener_stop_confirmed,
                 fence_gate_confirmed=self._fence_gate_confirmed,
                 fence_supervisor_confirmed=self._fence_supervisor_confirmed,
-                fence_errors=self._fence_errors)
+                fence_errors=self._fence_errors,
+                listener_state=listener_state,
+                listener_accepting=listener_accepting,
+                listener_in_flight_connections=listener_in_flight,
+                lease_reconciled_audit_record_id=self._lease_reconciled_audit_record_id)
 
     @staticmethod
     def _validate_lease(lease: GuardianOwnerLease) -> None:
@@ -235,6 +295,10 @@ class GuardianServiceHost:
                 if self._state is GuardianServiceHostState.FENCED or getattr(self._supervisor, "quarantine_fenced", False):
                     self._state = GuardianServiceHostState.FENCED
                     preexisting_fence = True
+                elif self._state is GuardianServiceHostState.RECOVERY_ONLY:
+                    raise GuardianServiceHostError(
+                        "Guardian host is RECOVERY_ONLY; use retry_recovery() "
+                        "instead of start()")
                 elif self._state is not GuardianServiceHostState.STOPPED:
                     raise GuardianServiceHostError("Guardian host cannot start from its current state")
                 else:
@@ -323,6 +387,40 @@ class GuardianServiceHost:
             with self._state_lock:
                 self._state = GuardianServiceHostState.STOPPED
                 self._last_recovery = None
+            return self.report()
+
+    def reconcile_fenced_lease_after_audit(self, *, audit_record_id: str) -> GuardianServiceHostReport:
+        """Explicit operator reconciliation of a retained fenced lease (P0-F).
+
+        A FENCED host retains its (stale) lease reference forever: stop()
+        refuses FENCED, owner_fence_lost() never releases a stale lease, and
+        clear_quarantine_fence_after_audit() requires the lease to already be
+        reconciled — without this entry point that state was unreachable
+        in-process. Reconciliation drops the reference WITHOUT calling
+        release() (a stale lease must never be released; the durable fence
+        provider owns expiry/takeover), and only once every fence step is
+        confirmed: listener stop confirmed (or never started), gate and
+        supervisor fence confirmed. The audit record id is retained in the
+        report. This does not clear the fence itself; that remains
+        clear_quarantine_fence_after_audit()'s separate audited step.
+        """
+        if not isinstance(audit_record_id, str) or not audit_record_id.strip():
+            raise GuardianServiceHostError("a durable audit record id is required to reconcile a fenced lease")
+        with self._lifecycle_lock:
+            with self._state_lock:
+                if self._state is not GuardianServiceHostState.FENCED:
+                    raise GuardianServiceHostError("only a FENCED host can reconcile a fenced lease")
+                if self._lease is None:
+                    raise GuardianServiceHostError("no retained lease to reconcile")
+                if self._listener_started or self._fence_listener_stop_confirmed is False:
+                    raise GuardianServiceHostError(
+                        "listener stop is unconfirmed; retry owner_fence_lost() before reconciling the lease")
+                if self._fence_gate_confirmed is False or self._fence_supervisor_confirmed is False:
+                    raise GuardianServiceHostError(
+                        "gate/supervisor fence is unconfirmed; retry owner_fence_lost() before reconciling the lease")
+                # Never release(): the lease is stale by definition here.
+                self._lease = None
+                self._lease_reconciled_audit_record_id = audit_record_id
             return self.report()
 
     def retry_recovery(self) -> GuardianServiceHostReport:
@@ -464,6 +562,26 @@ class GuardianServiceHost:
             if not isinstance(exc, Exception):
                 raise
             raise GuardianServiceHostError("owner fence was lost during IPC listener startup") from exc
+        # P0-F: start() returning is not proof of an accept surface. The
+        # listener must observably report ACCEPTING/accepting before the
+        # host publishes READY; otherwise compensate exactly like a failed
+        # start and fail closed.
+        listener_state, listener_accepting, _ = _read_listener_surface(self._listener)
+        if listener_state is not GuardianListenerState.ACCEPTING or listener_accepting is not True:
+            try:
+                self._stop_listener_bounded()
+            except BaseException:
+                with self._state_lock:
+                    self._listener_started = True
+                    self._state = GuardianServiceHostState.FENCED
+                raise GuardianServiceHostError(
+                    "listener did not confirm ACCEPTING after start and compensating "
+                    "stop was not confirmed; listener state is UNKNOWN and Host remains FENCED")
+            with self._state_lock:
+                self._listener_started = False
+                self._state = GuardianServiceHostState.FAILED
+            raise GuardianServiceHostError(
+                "listener did not confirm ACCEPTING after start; compensating stop was confirmed")
         with self._state_lock:
             self._state = GuardianServiceHostState.READY
 
@@ -479,6 +597,16 @@ class GuardianServiceHost:
         """
         with self._lifecycle_lock:
             with self._state_lock:
+                if (self._state is GuardianServiceHostState.STOPPED
+                        and self._lease is None and not self._listener_started):
+                    # P0-F: a late fence notification (e.g. the resource
+                    # supervisor's quarantine callback) after a clean stop
+                    # must not resurrect a stopped host into FENCED or
+                    # re-stop already-stopped components. There is no lease
+                    # and no accept surface left to fence. A durable
+                    # quarantine is still caught by start()'s preexisting-
+                    # fence check via supervisor.quarantine_fenced.
+                    return self.report()
                 self._state = GuardianServiceHostState.FENCED
                 listener_started = self._listener_started
             errors: list[str] = []

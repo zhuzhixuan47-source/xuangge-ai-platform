@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 from xg_platform.guardian_owner_fence import GuardianOwnerThreadFence, GuardianOwnerFenceState
-from xg_platform.guardian_service_host import GuardianServiceHost, GuardianServiceHostState
+from xg_platform.guardian_service_host import (
+    GuardianListenerState, GuardianServiceHost, GuardianServiceHostState,
+)
 
 
 @dataclass(frozen=True)
@@ -63,12 +65,27 @@ class _Supervisor:
 class _Listener:
     def __init__(self, events):
         self.events = events
+        self.active = False
+
+    @property
+    def state(self):
+        return GuardianListenerState.ACCEPTING if self.active else GuardianListenerState.STOPPED
+
+    @property
+    def accepting(self):
+        return self.active
+
+    @property
+    def in_flight_connections(self):
+        return 0
 
     def start(self, guardian_instance_id, owner_generation):
         self.events.append(("listener_start", guardian_instance_id, owner_generation))
+        self.active = True
 
     def stop(self, timeout_seconds=5.0):
         self.events.append("listener_stop")
+        self.active = False
 
 
 class GuardianOwnerFenceHostIntegrationTests(unittest.TestCase):

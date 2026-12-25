@@ -3,7 +3,8 @@ import tempfile
 from pathlib import Path
 
 from xg_platform.guardian_service_host import (
-    GuardianServiceHost, GuardianServiceHostError, GuardianServiceHostState,
+    GuardianListenerState, GuardianServiceHost, GuardianServiceHostError,
+    GuardianServiceHostState,
 )
 from xg_platform.guardian_runtime import GuardianRecoveryReport, GuardianRecoverySupervisor, GuardianRuntimeState
 from xg_platform.guardian_ledger import GuardianLedger
@@ -117,6 +118,18 @@ class FakeListener:
         self.started_epochs = []
         self.stop_calls = 0
         self.active = False
+
+    @property
+    def state(self):
+        return GuardianListenerState.ACCEPTING if self.active else GuardianListenerState.STOPPED
+
+    @property
+    def accepting(self):
+        return self.active
+
+    @property
+    def in_flight_connections(self):
+        return 0
 
     def start(self, guardian_instance_id, owner_generation):
         if self.start_error:

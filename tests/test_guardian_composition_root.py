@@ -21,7 +21,7 @@ from xg_platform.guardian_authenticated_session import (
 from xg_platform.guardian_ledger import GuardianLedger
 from xg_platform.guardian_owner_fence import GuardianOwnerThreadFence
 from xg_platform.guardian_recovery_supervisor import GuardianRecoverySupervisor as DispatchRecoverySupervisor
-from xg_platform.guardian_service_host import GuardianServiceHostError
+from xg_platform.guardian_service_host import GuardianListenerState, GuardianServiceHostError
 from xg_platform.guardian_runtime import (
     GuardianRecoveryReport, GuardianRecoverySupervisor as ResourceRecoverySupervisor,
     GuardianRuntimeState,
@@ -49,11 +49,18 @@ class Generation:
 
 
 class Listener:
-    def __init__(self): self.started=[];self.stopped=0;self.stop_error=None
-    def start(self,instance,generation): self.started.append((instance,generation))
+    def __init__(self): self.started=[];self.stopped=0;self.stop_error=None;self.active=False
+    @property
+    def state(self): return GuardianListenerState.ACCEPTING if self.active else GuardianListenerState.STOPPED
+    @property
+    def accepting(self): return self.active
+    @property
+    def in_flight_connections(self): return 0
+    def start(self,instance,generation): self.started.append((instance,generation));self.active=True
     def stop(self,timeout_seconds=5.0):
         self.stopped+=1
         if self.stop_error: raise self.stop_error
+        self.active=False
 
 
 class EmptyOSAdapter:
@@ -160,7 +167,12 @@ class GuardianCompositionRootTests(unittest.TestCase):
             self.assertTrue(second.accepting_requests)
             self.assertEqual(listener.started,[("a"*32,7)])
             self.assertEqual(root.dispatcher.state,GuardianDispatcherState.READY)
-            root.stop()
+            # P0-F: composition report exposes the listener accept surface.
+            composed=root.report()
+            self.assertEqual(composed.listener_state,GuardianListenerState.ACCEPTING)
+            self.assertTrue(composed.listener_accepting)
+            self.assertTrue(composed.accepting_requests)
+            root.stop(timeout_seconds=2.0)
             self.assertEqual(listener.stopped,1)
             self.assertEqual(fence.state.value,"STOPPED")
             auth.close()
