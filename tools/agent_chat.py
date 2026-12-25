@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="一次性任务输出 JSON")
     parser.add_argument("--data-dir", default=None,
                         help="data directory (default: <repo>/data)")
+    parser.add_argument("--session", default="default",
+                        help="会话 ID（多轮上下文跨进程恢复，"
+                             "[A-Za-z0-9_-]{1,64}，默认 default）")
     parser.add_argument("--registry", default=None,
                         help="agents registry (default: config/agents.json)")
     parser.add_argument("--no-session-executor", action="store_true",
@@ -58,7 +61,8 @@ def main(argv: list[str] | None = None) -> int:
         registry_path=Path(args.registry) if args.registry else None,
         enable_session_executor=not args.no_session_executor,
         enable_web_fetch=args.enable_web_fetch,
-        enable_code_sandbox=args.enable_code_sandbox)
+        enable_code_sandbox=args.enable_code_sandbox,
+        session_id=args.session)
 
     task = " ".join(args.task).strip()
     if task:
@@ -74,8 +78,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(reply.to_dict(), ensure_ascii=False, indent=2)
               if args.json else reply.render())
-        return 0 if reply.status in ("completed",
-                                     "planned_not_executable") else 1
+        return 0 if reply.status in (
+            "completed", "planned_not_executable", "cancelled",
+            "needs_clarification") else 1
 
     print("轩哥AI智能体平台 · 本地对话（/help 看命令，/exit 退出）")
     print("直接说任务，如：查看项目结构 / 读取 README.md / 做一次项目巡检")

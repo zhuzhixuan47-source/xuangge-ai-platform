@@ -32,6 +32,11 @@ from .agent_improvement import (
     format_evaluation)
 from .agent_runtime import AgentRuntime, SafePlanningAgent
 from .agent_scheduler import AgentScheduler, ScheduledJob
+from .conversation import (
+    Clarification, ConversationStore, build_from_clarification_answer,
+    detect_clarification, detect_negation, is_repeat_request,
+    is_task_recall, resolve_references, split_compound,
+    suggest_next_steps)
 from .data_backup import collect_backups, create_backup
 from .knowledge_base import KnowledgeBase
 from .observability import (AlertStore, collect_alerts,
@@ -61,11 +66,11 @@ _ENGINEERING_WORDS = ("代码", "文件", "目录", "项目", "测试", "git",
                       "状态", "结构", "readme", "grep", "配置")
 _GREETINGS = {"你好", "您好", "hi", "hello", "在吗", "兄弟"}
 _PATH_RE = re.compile(
-    r"(?<![\w.-])((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+"
-    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))(?![\w.-])")
+    r"(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+"
+    r"\.(?:md|py|json|toml|txt|yaml|yml|ini|cfg|csv|log))(?![A-Za-z0-9_.-])")
 _DIR_RE = re.compile(
-    r"(?<![\w.-])((?:src|tests|docs|config|tools|data)"
-    r"(?:/[A-Za-z0-9_-]+)*/?)(?![\w.-])")
+    r"(?<![A-Za-z0-9_.-])((?:src|tests|docs|config|tools|data)"
+    r"(?:/[A-Za-z0-9_-]+)*/?)(?![A-Za-z0-9_.-])")
 _QUOTED_RE = re.compile(r"[「\"'“]([^」\"'”]{1,120})[」\"'”]")
 _URL_RE = re.compile(r"https://[^\s，。；;）)]+")
 _KNOWLEDGE_WORDS = ("知识库", "查资料", "查一下资料", "根据资料",
@@ -322,6 +327,8 @@ class ChatReply:
     output: str
     audit_id: str | None
     recalled_memories: int = 0
+    suggestions: tuple = ()          # 主动下一步建议（仅提示）
+    clarification: str | None = None  # 待用户回答的澄清问题
 
     def to_dict(self) -> dict:
         return {
@@ -331,6 +338,8 @@ class ChatReply:
             "summary": self.summary, "output": self.output,
             "audit_id": self.audit_id,
             "recalled_memories": self.recalled_memories,
+            "suggestions": list(self.suggestions),
+            "clarification": self.clarification,
         }
 
     def render(self) -> str:
@@ -351,6 +360,9 @@ class ChatReply:
             lines.append(preview)
         if self.audit_id:
             lines.append(f"审计记录: {self.audit_id}")
+        if self.suggestions:
+            lines.append("下一步建议：")
+            lines += [f"- {item}" for item in self.suggestions]
         return "\n".join(lines)
 
 
@@ -361,7 +373,8 @@ class AgentChatService:
                  registry_path: Path,
                  enable_session_executor: bool = True,
                  enable_web_fetch: bool = False,
-                 enable_code_sandbox: bool = False):
+                 enable_code_sandbox: bool = False,
+                 session_id: str = "default"):
         self.root = Path(root)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -418,9 +431,239 @@ class AgentChatService:
             self.skills = {}  # 坏技能包不拖垮对话入口，CLI 校验报错
         self.skill_runner = SkillRunner(
             self.composite, improvement=self.improvement)
+        # 多轮对话上下文：同 session_id 跨进程恢复（指代/待澄清）。
+        self.conversation_store = ConversationStore(
+            self.data_dir / "agent_state.sqlite3")
+        self.context = self.conversation_store.load(session_id)
 
     # ------------------------------------------------------ 自然语言
     def handle_text(self, text: str, *, source: str = "chat") -> ChatReply:
+        """对话理解层：澄清回答→否定/取消→复合拆分→指代消解→执行。
+
+        非 chat 来源（目标步进等）绕过理解层直达执行，保持确定性；
+        安全门在 _handle_single 内不变，建议永不自动执行。
+        """
+        stripped = (text or "").strip()
+        if source != "chat":
+            return self._handle_single(text, source=source)
+        if not stripped:
+            raise ValueError("task text must not be empty")
+        if len(stripped) > MAX_INPUT_CHARS:
+            raise ValueError("task text exceeds size limit")
+        ctx = self.context
+        # 1) 待澄清：本轮输入先当作回答（取消则清掉待澄清）。
+        if ctx.pending_clarification:
+            pending = ctx.pending_clarification
+            negation = detect_negation(stripped)
+            if negation and negation.kind == "cancel":
+                ctx.pending_clarification = None
+                return self._finish_turn(
+                    stripped, self._cancelled_reply(
+                        "已取消刚才的待澄清问题，没有执行任何任务。"))
+            built = build_from_clarification_answer(pending, stripped)
+            remaining = pending.get("remaining_segments") or []
+            ctx.pending_clarification = None
+            if built:
+                reply = self._handle_conversation_text(built, source)
+                reply = replace(
+                    reply, summary="（已按你的补充理解）"
+                    + reply.summary)
+                if remaining and reply.status == "completed" \
+                        and not reply.clarification:
+                    rest = self._handle_conversation_text(
+                        "；".join(remaining), source)
+                    reply = replace(
+                        rest, summary=reply.summary
+                        + "\n（继续复合指令剩余步骤）"
+                        + rest.summary,
+                        output=(reply.output + "\n\n" + rest.output)
+                        .strip())
+                return self._finish_turn(stripped, reply)
+            # 拼不出完整指令：当作新指令继续理解，不死等。
+        return self._finish_turn(
+            stripped, self._handle_conversation_text(stripped, source))
+
+    def _handle_conversation_text(self, text: str,
+                                  source: str) -> ChatReply:
+        ctx = self.context
+        # 2) 否定/取消：被否定的动作绝不执行。
+        negation = detect_negation(text)
+        if negation:
+            if negation.kind == "cancel":
+                ctx.pending_clarification = None
+                return self._cancelled_reply(
+                    "好的，已取消，没有执行任何任务。")
+            if negation.kind == "negated":
+                return self._cancelled_reply(
+                    f"收到，不会执行「{negation.negated_part}」。"
+                    "需要我做别的直接说。")
+            reply = self._handle_conversation_text(
+                negation.rest, source)
+            return replace(
+                reply, summary=f"（已跳过被否定的"
+                f"「{negation.negated_part}」）" + reply.summary)
+        # 3) 上一个任务回溯 / 重复执行。
+        if is_task_recall(text):
+            if not ctx.last_goal:
+                return self._clarification_reply(Clarification(
+                    "vague", "我这边还没有上一个任务的记录。"
+                    "想让我先做什么？比如「查看项目结构」"
+                    "「做一次项目巡检」。", text))
+            return ChatReply(
+                f"chat-{uuid.uuid4().hex[:12]}", "recall",
+                "completed", "commander", ctx.last_tool_id, None,
+                f"上一个任务是「{ctx.last_goal}」，"
+                f"状态 {ctx.last_status or '未知'}。"
+                f"{ctx.last_summary or ''}", "", None)
+        if is_repeat_request(text):
+            if not ctx.last_goal:
+                return self._clarification_reply(Clarification(
+                    "vague", "还没有可重复的上一个任务。"
+                    "先给我一个任务吧，比如「查看项目结构」。", text))
+            reply = self._handle_conversation_text(
+                ctx.last_goal, source)
+            return replace(
+                reply, summary=f"（重复上一个任务"
+                f"「{ctx.last_goal}」）" + reply.summary)
+        # 4) 复合指令：拆分后逐个执行，澄清/失败即停。
+        segments = split_compound(text)
+        if len(segments) > 1:
+            return self._run_compound(segments, source, text)
+        # 5) 指代消解（缺上下文则澄清）。
+        resolved, notes, clarification = resolve_references(text, ctx)
+        if clarification:
+            return self._clarification_reply(clarification)
+        # 6) 缺参数澄清（反问而非乱猜）。
+        clarification = detect_clarification(resolved)
+        if clarification:
+            return self._clarification_reply(clarification)
+        reply = self._handle_single(resolved, source=source)
+        if notes:
+            reply = replace(
+                reply, summary="（已根据上下文理解："
+                + "；".join(notes) + "）" + reply.summary)
+        return self._post_process(reply, resolved)
+
+    def _run_compound(self, segments: list, source: str,
+                      original: str = "") -> ChatReply:
+        replies = []
+        truncated = len(segments) > 5
+        for index, segment in enumerate(segments[:5]):
+            reply = self._handle_conversation_text(segment, source)
+            replies.append((segment, reply))
+            if reply.clarification:
+                # 剩余步骤挂到待澄清上，回答后自动续跑。
+                if self.context.pending_clarification is not None:
+                    self.context.pending_clarification[
+                        "remaining_segments"] = segments[index + 1:5]
+                break
+            if reply.status == "failed":
+                break
+        statuses = [r.status for _, r in replies]
+        if any(r.clarification for _, r in replies):
+            status = "needs_clarification"
+        elif all(s in ("completed", "cancelled") for s in statuses):
+            status = "completed"
+        else:
+            status = "partial"
+        lines = [f"复合指令拆为 {len(segments)} 步，"
+                 f"已执行 {len(replies)} 步："]
+        for index, (segment, reply) in enumerate(replies, 1):
+            lines.append(f"{index}. 「{segment}」→ {reply.status}"
+                         f"：{reply.summary[:200]}")
+        if truncated:
+            lines.append("（子指令超过 5 步上限，其余未执行，"
+                         "请分开发我）")
+        if status == "needs_clarification":
+            lines.append("下一步需要你补充信息，回答后我继续剩余步骤。")
+        # 上一个任务记整条复合指令，「再来一次」可整条重跑。
+        self.context.last_goal = original or "；".join(segments)
+        self.context.last_status = status
+        last = replies[-1][1]
+        output = "\n\n".join(
+            f"--- 第 {i} 步产出 ---\n{r.output}"
+            for i, (_, r) in enumerate(replies, 1) if r.output)
+        return ChatReply(
+            f"chat-{uuid.uuid4().hex[:12]}", "compound", status,
+            "commander", last.tool_id, last.verdict,
+            "\n".join(lines), output, last.audit_id,
+            recalled_memories=sum(
+                r.recalled_memories for _, r in replies),
+            suggestions=last.suggestions,
+            clarification=last.clarification)
+
+    def _clarification_reply(self, clarification) -> ChatReply:
+        self.context.pending_clarification = {
+            "kind": clarification.kind,
+            "question": clarification.question,
+            "original_text": clarification.original_text}
+        return ChatReply(
+            f"chat-{uuid.uuid4().hex[:12]}", "clarify",
+            "needs_clarification", "commander", None, None,
+            clarification.question, "", None,
+            clarification=clarification.question)
+
+    def _cancelled_reply(self, summary: str) -> ChatReply:
+        return ChatReply(
+            f"chat-{uuid.uuid4().hex[:12]}", "cancelled",
+            "cancelled", "commander", None, None, summary, "", None)
+
+    def _post_process(self, reply: ChatReply,
+                      resolved_text: str) -> ChatReply:
+        """更新上下文实体并生成主动建议（仅提示，不执行）。"""
+        ctx = self.context
+        routed = route_task(resolved_text)
+        path = routed.arguments.get("path") or _extract_path(
+            resolved_text)
+        if path and "." in Path(path).name:
+            ctx.last_path = path
+            parent = str(Path(path).parent).replace("\\", "/")
+            if parent and parent != ".":
+                ctx.last_dir = parent
+        elif path:
+            ctx.last_dir = path
+        if routed.arguments.get("query"):
+            ctx.last_query = str(routed.arguments["query"])
+        if reply.action not in ("greet",):
+            ctx.last_goal = resolved_text
+            ctx.last_tool_id = reply.tool_id
+            ctx.last_task_id = reply.task_id
+            ctx.last_status = reply.status
+            ctx.last_summary = reply.summary
+        try:
+            approvals = pending_approvals(self.data_dir)["pending"]
+        except Exception:
+            approvals = 0
+        try:
+            alerts = collect_alerts(
+                self.data_dir)["unacknowledged"]
+        except Exception:
+            alerts = 0
+        suggestions = suggest_next_steps(
+            status=reply.status, action=reply.action,
+            tool_id=reply.tool_id, pending_approvals=approvals,
+            unack_alerts=alerts, last_path=ctx.last_path)
+        return replace(reply, suggestions=tuple(suggestions))
+
+    def _finish_turn(self, user_text: str,
+                     reply: ChatReply) -> ChatReply:
+        ctx = self.context
+        ctx.turn_count += 1
+        try:
+            self.conversation_store.record_turn(
+                ctx, role="user", text=user_text,
+                task_id=reply.task_id, tool_id=reply.tool_id,
+                status=reply.status)
+            self.conversation_store.record_turn(
+                ctx, role="assistant", text=reply.summary,
+                task_id=reply.task_id, tool_id=reply.tool_id,
+                status=reply.status)
+            self.conversation_store.save(ctx)
+        except Exception:
+            pass  # 上下文持久化失败不拖垮对话本身
+        return reply
+
+    def _handle_single(self, text: str, *, source: str = "chat") -> ChatReply:
         routed = route_task(text)
         task_id = f"chat-{uuid.uuid4().hex[:12]}"
         if routed.action == "greet":
@@ -642,6 +885,7 @@ class AgentChatService:
                 "/schedule 定时任务 · /evaluate 能力评估 · "
                 "/reviews 最近复盘 · /health 健康检查 · "
                 "/alerts [ack <id>] 告警中心 · /backup [create] 数据备份 · "
+                "/context 对话上下文 · /new 新会话（清空上下文）· "
                 "/exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
@@ -671,9 +915,35 @@ class AgentChatService:
             return self._alerts_text(argument)
         if command == "backup":
             return self._backup_text(argument)
+        if command == "context":
+            return self._context_text()
+        if command == "new":
+            self.conversation_store.reset(self.context.session_id)
+            from .conversation import ConversationContext
+            self.context = ConversationContext(
+                session_id=self.context.session_id)
+            return "已开启新会话，上下文已清空（任务历史与记忆保留）。"
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _context_text(self) -> str:
+        ctx = self.context
+        lines = [f"对话上下文（会话 {ctx.session_id}，"
+                 f"已 {ctx.turn_count} 轮，跨进程恢复）："]
+        lines.append(f"- 上一个文件：{ctx.last_path or '无'}")
+        lines.append(f"- 上一个目录：{ctx.last_dir or '无'}")
+        lines.append(f"- 上一个关键词：{ctx.last_query or '无'}")
+        lines.append(f"- 上一个任务：{ctx.last_goal or '无'}"
+                     + (f"（{ctx.last_status}）"
+                        if ctx.last_status else ""))
+        if ctx.pending_clarification:
+            lines.append("- 待澄清："
+                         + ctx.pending_clarification.get(
+                             "question", ""))
+        lines.append("可说「读取刚才那个文件」「上一个任务结果怎么样」"
+                     "「再来一次」；/new 清空上下文。")
+        return "\n".join(lines)
 
     def _backup_text(self, argument: str) -> str:
         if argument.strip().casefold() == "create":
@@ -859,7 +1129,8 @@ def build_chat_service(*, root: Path | None = None,
                        registry_path: Path | None = None,
                        enable_session_executor: bool = True,
                        enable_web_fetch: bool = False,
-                       enable_code_sandbox: bool = False
+                       enable_code_sandbox: bool = False,
+                       session_id: str = "default"
                        ) -> AgentChatService:
     root = Path(root) if root else ROOT
     return AgentChatService(
@@ -869,4 +1140,5 @@ def build_chat_service(*, root: Path | None = None,
         else root / "config" / "agents.json",
         enable_session_executor=enable_session_executor,
         enable_web_fetch=enable_web_fetch,
-        enable_code_sandbox=enable_code_sandbox)
+        enable_code_sandbox=enable_code_sandbox,
+        session_id=session_id)
