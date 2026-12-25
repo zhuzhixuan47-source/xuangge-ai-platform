@@ -383,6 +383,27 @@ def collect_rules_section(data_dir: Path) -> dict:
                 "executions": []}
 
 
+def collect_trends_section(data_dir: Path) -> dict:
+    """Metric snapshot trends; missing/corrupt degrades gracefully."""
+    try:
+        from xg_platform.metrics_history import collect_trends
+        return collect_trends(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "points": [], "count": 0,
+                "latest": None, "error": type(exc).__name__}
+
+
+def collect_topology_section(
+        registry_path: Path | None = None) -> dict:
+    """Agent role topology; corrupt registry degrades gracefully."""
+    try:
+        from xg_platform.metrics_history import collect_topology
+        return collect_topology(ROOT, registry_path)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "nodes": [], "edges": [],
+                "error": type(exc).__name__}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -392,11 +413,24 @@ def collect_dashboard(data_dir: Path | None = None,
             if (data_dir / name).exists():
                 audit_db = str(data_dir / name)
                 break
+    health = collect_health_section(data_dir)
+    evaluation = collect_evaluation(data_dir)
+    # 历史指标快照：生成仪表盘时顺带落一条（60 秒节流，失败不影响）
+    try:
+        from xg_platform.metrics_history import (
+            safe_record_metric_snapshot)
+        safe_record_metric_snapshot(
+            data_dir, source="dashboard", health=health,
+            evaluation=evaluation, root=ROOT)
+    except Exception:
+        pass
     return {
-        "health": collect_health_section(data_dir),
+        "health": health,
         "goals": collect_goals(data_dir),
         "knowledge": collect_knowledge(data_dir),
-        "evaluation": collect_evaluation(data_dir),
+        "evaluation": evaluation,
+        "trends": collect_trends_section(data_dir),
+        "topology": collect_topology_section(registry_path),
         "reports": collect_reports(data_dir),
         "backups": collect_backups_section(data_dir),
         "benchmark": collect_benchmark_section(data_dir),
@@ -565,6 +599,21 @@ svg.chart{width:100%;height:auto;display:block;margin-top:10px;
 code{color:#7df3ff;font-size:12px}
 footer{color:var(--dim);font-size:12px;text-align:center;margin-top:26px;
  letter-spacing:.14em}
+.topo-name{fill:#fff;font-size:13px;font-weight:600}
+.topo-edge{stroke-dasharray:5 5;animation:dashflow 1.6s linear infinite}
+@keyframes dashflow{to{stroke-dashoffset:-20}}
+.halo{animation:halo 2.4s ease-in-out infinite;transform-origin:center;
+ transform-box:fill-box}
+@keyframes halo{0%,100%{opacity:.25;transform:scale(.92)}
+ 50%{opacity:.8;transform:scale(1.08)}}
+.trend-line{stroke-dasharray:1400;stroke-dashoffset:1400;
+ animation:drawline 1.8s ease-out forwards}
+@keyframes drawline{to{stroke-dashoffset:0}}
+.kpi{animation:rise .7s ease-out both}
+.kpi:nth-child(2n){animation-delay:.06s}.kpi:nth-child(3n){animation-delay:.12s}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}
+ to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
 @media(max-width:640px){main{padding:14px 10px 36px}.card{padding:14px}
  header{padding:14px}.clock{text-align:left}}
 """
@@ -1089,6 +1138,193 @@ def _rules_section(rules_data: dict) -> str:
             + rows + "</table></div>" + exec_html + "</section>")
 
 
+def trend_chart_svg(points: list, width: int = 720,
+                    height: int = 210) -> str:
+    """健康分/成功率/审计通过率趋势（统一 0-100 轴，纯 SVG）。"""
+    series = [
+        ("健康分", "#00e5ff",
+         [_finite_float(p.get("health_score")) for p in points]),
+        ("任务成功率%", "#00ffa3",
+         [None if _finite_float(p.get("task_success_rate")) is None
+          else _finite_float(p.get("task_success_rate")) * 100
+          for p in points]),
+        ("审计通过率%", "#8b5cff",
+         [None if _finite_float(p.get("audit_pass_rate")) is None
+          else _finite_float(p.get("audit_pass_rate")) * 100
+          for p in points]),
+    ]
+    series = [(label, color, vals) for label, color, vals in series
+              if sum(v is not None for v in vals) >= 1]
+    if not points or not series:
+        return ""
+    pad, bottom, top = 34, 22, 12
+    n = len(points)
+
+    def xy(i, v):
+        x = pad + (width - pad - 14) * (i / (n - 1) if n > 1 else 0.5)
+        y = top + (100 - min(100, max(0, v))) / 100 * (
+            height - top - bottom)
+        return x, y
+
+    grid = "".join(
+        f'<line x1="{pad}" x2="{width-14}" '
+        f'y1="{top + i*(height-top-bottom)/4:.1f}" '
+        f'y2="{top + i*(height-top-bottom)/4:.1f}" class="gridline"/>'
+        f'<text x="4" y="{top + i*(height-top-bottom)/4 + 4:.1f}" '
+        f'class="svg-label">{100 - i*25}</text>'
+        for i in range(5))
+    paths = []
+    legend = []
+    for idx, (label, color, vals) in enumerate(series):
+        coords = [xy(i, v) for i, v in enumerate(vals) if v is not None]
+        if len(coords) >= 2:
+            pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+            paths.append(
+                f'<polyline fill="none" stroke="{color}" '
+                f'stroke-opacity=".28" stroke-width="5" points="{pts}"/>'
+                f'<polyline class="trend-line" fill="none" '
+                f'stroke="{color}" stroke-width="2" points="{pts}"/>')
+        lx, ly = coords[-1]
+        last = [v for v in vals if v is not None][-1]
+        paths.append(
+            f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3.5" '
+            f'fill="{color}"><title>{_esc(label)} '
+            f'{last:.1f}</title></circle>'
+            f'<circle class="halo" cx="{lx:.1f}" cy="{ly:.1f}" r="8" '
+            f'fill="none" stroke="{color}" stroke-opacity=".55"/>')
+        legend.append(
+            f'<text x="{pad + idx*170}" y="{height-5}" '
+            f'class="svg-label" fill="{color}">■ {_esc(label)} '
+            f'{last:.1f}</text>')
+    first = _text(str(points[0].get("captured_at") or "")[:16])
+    last_t = _text(str(points[-1].get("captured_at") or "")[:16])
+    return (
+        f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="指标趋势图">{grid}{"".join(paths)}'
+        f'{"".join(legend)}'
+        f'<text x="{width-14}" y="{height-5}" text-anchor="end" '
+        f'class="svg-label">{first} → {last_t}</text></svg>')
+
+
+def topology_svg(topology: dict, width: int = 720,
+                 height: int = 340) -> str:
+    """智能体角色拓扑：总经理居中、专业环绕、审计员独立复核。"""
+    import math as _math
+    nodes = [n for n in (topology or {}).get("nodes") or []
+             if isinstance(n, dict) and n.get("id")]
+    if not nodes:
+        return ""
+    cx, cy = width / 2, height / 2
+    commander = next((n for n in nodes if n.get("kind") == "commander"),
+                     None)
+    auditor = next((n for n in nodes if n.get("kind") == "auditor"),
+                   None)
+    specialists = [n for n in nodes
+                   if n.get("kind") not in ("commander", "auditor")]
+    pos: dict[str, tuple[float, float]] = {}
+    if commander:
+        pos[commander["id"]] = (cx, cy)
+    if auditor:
+        pos[auditor["id"]] = (cx, 44)
+    ring = specialists or [n for n in nodes
+                           if n["id"] not in pos]
+    for i, node in enumerate(ring):
+        angle = (2 * _math.pi * i / max(1, len(ring))) - _math.pi / 2 + _math.pi / max(1, len(ring))
+        # 避开顶部审计员位置：环半径横向拉开
+        pos[node["id"]] = (cx + 300 * _math.cos(angle),
+                           cy + 118 * _math.sin(angle) + 18)
+    for node in nodes:  # 无总经理时其余节点补位
+        pos.setdefault(node["id"], (cx, cy))
+    edge_svg = []
+    for edge in (topology or {}).get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        a, b = pos.get(edge.get("from")), pos.get(edge.get("to"))
+        if not a or not b:
+            continue
+        label = str(edge.get("label") or "")
+        color = "#8b5cff" if label in ("复核", "送审", "裁决") \
+            else "#00e5ff"
+        mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        edge_svg.append(
+            f'<line class="topo-edge" x1="{a[0]:.1f}" y1="{a[1]:.1f}" '
+            f'x2="{b[0]:.1f}" y2="{b[1]:.1f}" stroke="{color}" '
+            f'stroke-opacity=".45" stroke-width="1.4"/>'
+            f'<text x="{mx:.1f}" y="{my-4:.1f}" text-anchor="middle" '
+            f'class="svg-label">{_esc(label)}</text>')
+    node_svg = []
+    for node in nodes:
+        x, y = pos[node["id"]]
+        kind = node.get("kind")
+        color = ("#00e5ff" if kind == "commander" else
+                 "#8b5cff" if kind == "auditor" else "#00ffa3")
+        r = 34 if kind in ("commander", "auditor") else 27
+        enabled = bool(node.get("enabled"))
+        opacity = "1" if enabled else ".45"
+        node_svg.append(
+            f'<g opacity="{opacity}">'
+            f'<circle class="halo" cx="{x:.1f}" cy="{y:.1f}" '
+            f'r="{r+7}" fill="none" stroke="{color}" '
+            f'stroke-opacity=".35"/>'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" '
+            f'fill="rgba(6,16,34,.92)" stroke="{color}" '
+            f'stroke-width="1.8"/>'
+            f'<text x="{x:.1f}" y="{y-2:.1f}" text-anchor="middle" '
+            f'class="topo-name">{_esc(node.get("name"))}</text>'
+            f'<text x="{x:.1f}" y="{y+13:.1f}" text-anchor="middle" '
+            f'class="svg-label">{_esc(node.get("role"))}'
+            f'{" · 启用" if enabled else " · 待启用"}</text></g>')
+    return (
+        f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="智能体拓扑图">{"".join(edge_svg)}'
+        f'{"".join(node_svg)}</svg>')
+
+
+def _trends_section(trends: dict) -> str:
+    head = '<section class="card"><h2>指标趋势 TRENDS</h2>'
+    trends = trends or {}
+    points = trends.get("points") or []
+    if trends.get("error"):
+        return (head + '<p class="note">趋势数据读取失败'
+                f'（{_esc(trends["error"])}）。</p></section>')
+    if not points:
+        return (head + '<p class="empty">暂无历史指标快照。运行 '
+                '<code>py tools\\health.py</code> 或 '
+                '<code>py tools\\evaluate.py</code> 后自动落表，'
+                '趋势图随积累显现。</p></section>')
+    latest = trends.get("latest") or points[-1]
+    return (head
+            + f'<p class="empty">历史快照 {_count(trends.get("count"))} '
+              f'条（展示最近 {_len(points)} 条）· 最近采集 '
+              f'{_text(str(latest.get("captured_at") or "")[:19])}'
+              f'（{_esc(latest.get("source"))}）· health/evaluate/'
+              '仪表盘生成时节流落表</p>'
+            + trend_chart_svg(points) + "</section>")
+
+
+def _topology_section(topology: dict) -> str:
+    head = '<section class="card"><h2>智能体拓扑 TOPOLOGY</h2>'
+    topology = topology or {}
+    if topology.get("error") or not topology.get("nodes"):
+        return (head + '<p class="empty">拓扑数据暂不可用'
+                + (f'（{_esc(topology["error"])}）'
+                   if topology.get("error") else "")
+                + '。</p></section>')
+    rows = "".join(
+        f"<tr><td>{_esc(n.get('name'))}</td>"
+        f"<td>{_esc(n.get('role'))}</td>"
+        f"<td>{_badge(bool(n.get('enabled')), '已启用', '待启用')}</td>"
+        f"<td>{_len(n.get('permissions') or [])} 项能力</td></tr>"
+        for n in topology["nodes"])
+    return (head
+            + '<p class="empty">总经理派单 · 专业智能体执行 · '
+              '审计员独立复核裁决（角色隔离，审计员不作执行器）</p>'
+            + topology_svg(topology)
+            + '<div class="tablewrap"><table><tr><th>智能体</th>'
+              '<th>角色</th><th>状态</th><th>能力</th></tr>'
+            + rows + "</table></div></section>")
+
+
 def _health_section(health: dict) -> str:
     head = '<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>'
     health = health or {}
@@ -1266,10 +1502,26 @@ def _kpi_section(dashboard: dict) -> str:
     cards.append(("审计记录 AUDIT",
                   _count(audit.get("total_rows") or 0),
                   "工具审计总行数", ""))
+    def _kpi_html(card):
+        k, v, d, spark = card
+        # 纯数字 KPI 加滚动动画锚点（JS 数字滚动，终值与原文一致）
+        plain = str(v).replace(",", "")
+        attr = ""
+        try:
+            number = float(plain)
+            if math.isfinite(number) and "<" not in str(v):
+                decimals = len(plain.split(".")[1]) \
+                    if "." in plain else 0
+                attr = (f' data-count="{number}"'
+                        f' data-decimals="{decimals}"')
+        except ValueError:
+            attr = ""
+        return (f'<div class="kpi"><div class="k">{_esc(k)}</div>'
+                f'<div class="v"{attr}>{v}</div>'
+                f'<div class="d">{d}</div>{spark}</div>')
+
     return '<section class="kpis">' + "".join(
-        f'<div class="kpi"><div class="k">{_esc(k)}</div>'
-        f'<div class="v">{v}</div><div class="d">{d}</div>{spark}</div>'
-        for k, v, d, spark in cards) + "</section>"
+        _kpi_html(card) for card in cards) + "</section>"
 
 
 _JS = """
@@ -1279,6 +1531,21 @@ function tick(){var d=new Date();
 el.textContent=[d.getHours(),d.getMinutes(),d.getSeconds()]
 .map(function(n){return String(n).padStart(2,'0')}).join(':');}
 tick();setInterval(tick,1000);})();
+(function(){ /* KPI 数字滚动（尊重 reduced-motion，终值精确） */
+if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)
+return;
+document.querySelectorAll('[data-count]').forEach(function(el){
+var target=parseFloat(el.getAttribute('data-count'));
+var dec=parseInt(el.getAttribute('data-decimals')||'0',10);
+if(!isFinite(target))return;
+var start=null,dur=1100;
+function fmt(n){return n.toLocaleString('en-US',
+{minimumFractionDigits:dec,maximumFractionDigits:dec});}
+function step(ts){if(!start)start=ts;
+var p=Math.min(1,(ts-start)/dur);var e=1-Math.pow(1-p,3);
+el.textContent=fmt(target*e);
+if(p<1)requestAnimationFrame(step);else el.textContent=fmt(target);}
+requestAnimationFrame(step);});})();
 </script>
 """
 
@@ -1298,6 +1565,8 @@ def render_html(dashboard: dict) -> str:
         + _header(dashboard)
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
+        + _trends_section(dashboard.get("trends") or {})
+        + _topology_section(dashboard.get("topology") or {})
         + _health_section(dashboard.get("health") or {})
         + _queue_section(dashboard.get("queue") or {})
         + _rules_section(dashboard.get("rules") or {})

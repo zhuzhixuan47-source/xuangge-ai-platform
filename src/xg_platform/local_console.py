@@ -151,6 +151,7 @@ def collect_overview(root: Path | None = None,
 
     from .agent_chat import pending_approvals
     from .agent_improvement import collect_evaluation
+    from .metrics_history import collect_topology, collect_trends
     from .observability import collect_alerts, collect_health
     from .plugins import collect_plugins
     from .skills import load_skills
@@ -205,6 +206,12 @@ def collect_overview(root: Path | None = None,
         "memory": {
             "count": memory_rows[0]["n"] if memory_rows else 0,
             "recent": recent_memory},
+        "trends": _safe(lambda: collect_trends(data_dir),
+                        {"available": False, "points": [],
+                         "count": 0, "latest": None}),
+        "topology": _safe(lambda: collect_topology(root),
+                          {"available": False, "nodes": [],
+                           "edges": [], "error": None}),
     }
 
 
@@ -256,6 +263,26 @@ border:1px solid rgba(125,147,173,.3);border-radius:10px;padding:10px;
 font-size:13px;max-height:420px;overflow:auto}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 details summary{cursor:pointer;color:var(--cyan)}
+svg.chart{width:100%;height:auto;display:block;margin-top:8px;
+background:rgba(2,8,20,.55);border:1px solid rgba(0,229,255,.18);
+border-radius:10px}
+.gridline{stroke:rgba(0,229,255,.14);stroke-width:1}
+.svg-label{fill:var(--dim);font-size:11px;font-family:Consolas,monospace}
+.topo-name{fill:#fff;font-size:13px;font-weight:600}
+.topo-edge{stroke-dasharray:5 5;animation:dashflow 1.6s linear infinite}
+@keyframes dashflow{to{stroke-dashoffset:-20}}
+.halo{animation:halo 2.4s ease-in-out infinite;transform-origin:center;
+transform-box:fill-box}
+@keyframes halo{0%,100%{opacity:.25;transform:scale(.92)}
+50%{opacity:.8;transform:scale(1.08)}}
+.trend-line{stroke-dasharray:1400;stroke-dashoffset:1400;
+animation:drawline 1.8s ease-out forwards}
+@keyframes drawline{to{stroke-dashoffset:0}}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;
+background:var(--green);box-shadow:0 0 10px var(--green);
+animation:pulse 1.8s ease-in-out infinite;vertical-align:middle}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
 </style></head><body><main>
 <header class="card"><div class="eyebrow">XG PLATFORM · LOCAL CONSOLE</div>
 <h1>轩哥AI智能体平台 · 本地控制台</h1>
@@ -268,6 +295,10 @@ details summary{cursor:pointer;color:var(--cyan)}
 <div class="row"><button id="chat-send" type="button">发送</button>
 <span class="dim" id="chat-state"></span></div>
 <pre id="chat-out" hidden></pre></section>
+<section class="card"><h2><span class="dot"></span> 指标趋势 TRENDS</h2>
+<div id="trends"></div></section>
+<section class="card"><h2>智能体拓扑 TOPOLOGY</h2>
+<div id="topology"></div></section>
 <section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>
 <div id="health"></div><div id="alerts"></div></section>
 <section class="card"><h2>待审批 APPROVALS</h2><div id="approvals"></div></section>
@@ -299,6 +330,87 @@ function table(headers,rows){
 if(!rows.length)return '<p class="dim">暂无数据</p>';
 return '<table><tr>'+headers.map(function(h){
 return '<th>'+esc(h)+'</th>';}).join('')+'</tr>'+rows.join('')+'</table>';}
+function num(v){var n=Number(v);return isFinite(n)?n:null;}
+function trendSvg(points){
+var series=[['健康分','#00e5ff',points.map(function(p){
+return num(p.health_score);})],
+['任务成功率%','#00ffa3',points.map(function(p){
+var v=num(p.task_success_rate);return v==null?null:v*100;})],
+['审计通过率%','#8b5cff',points.map(function(p){
+var v=num(p.audit_pass_rate);return v==null?null:v*100;})]]
+.filter(function(s){return s[2].some(function(v){return v!=null;});});
+if(!points.length||!series.length)
+return '<p class="dim">暂无历史指标快照。运行 health/evaluate 后自动落表。</p>';
+var W=720,H=210,pad=34,bottom=22,top=12,n=points.length,out='';
+for(var i=0;i<5;i++){var y=top+i*(H-top-bottom)/4;
+out+='<line x1="'+pad+'" x2="'+(W-14)+'" y1="'+y+'" y2="'+y+
+'" class="gridline"/><text x="4" y="'+(y+4)+'" class="svg-label">'+
+(100-i*25)+'</text>';}
+series.forEach(function(s,idx){
+var coords=[];
+s[2].forEach(function(v,i){if(v==null)return;
+var x=pad+(W-pad-14)*(n>1?i/(n-1):0.5);
+var y=top+(100-Math.min(100,Math.max(0,v)))/100*(H-top-bottom);
+coords.push([x,y,v]);});
+if(coords.length>=2){var pts=coords.map(function(c){
+return c[0].toFixed(1)+','+c[1].toFixed(1);}).join(' ');
+out+='<polyline fill="none" stroke="'+s[1]+
+'" stroke-opacity=".28" stroke-width="5" points="'+pts+'"/>'+
+'<polyline class="trend-line" fill="none" stroke="'+s[1]+
+'" stroke-width="2" points="'+pts+'"/>';}
+var last=coords[coords.length-1];
+out+='<circle cx="'+last[0]+'" cy="'+last[1]+'" r="3.5" fill="'+
+s[1]+'"><title>'+esc(s[0])+' '+last[2].toFixed(1)+'</title></circle>'+
+'<circle class="halo" cx="'+last[0]+'" cy="'+last[1]+
+'" r="8" fill="none" stroke="'+s[1]+'" stroke-opacity=".55"/>'+
+'<text x="'+(pad+idx*170)+'" y="'+(H-5)+'" class="svg-label" fill="'+
+s[1]+'">■ '+esc(s[0])+' '+last[2].toFixed(1)+'</text>';});
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+
+'" role="img" aria-label="指标趋势图">'+out+'</svg>';}
+function topologySvg(topo){
+var nodes=(topo&&topo.nodes)||[];
+if(!nodes.length)return '<p class="dim">拓扑数据暂不可用。</p>';
+var W=720,H=340,cx=W/2,cy=H/2,pos={};
+var commander=null,auditor=null,specialists=[];
+nodes.forEach(function(n){
+if(n.kind==='commander')commander=n;
+else if(n.kind==='auditor')auditor=n;else specialists.push(n);});
+if(commander)pos[commander.id]=[cx,cy];
+if(auditor)pos[auditor.id]=[cx,44];
+var ring=specialists.length?specialists:nodes.filter(function(n){
+return !pos[n.id];});
+ring.forEach(function(n,i){
+var a=2*Math.PI*i/Math.max(1,ring.length)-Math.PI/2+Math.PI/Math.max(1,ring.length);
+pos[n.id]=[cx+300*Math.cos(a),cy+118*Math.sin(a)+18];});
+nodes.forEach(function(n){if(!pos[n.id])pos[n.id]=[cx,cy];});
+var out='';
+((topo&&topo.edges)||[]).forEach(function(e){
+var a=pos[e.from],b=pos[e.to];if(!a||!b)return;
+var color=(e.label==='复核'||e.label==='送审'||e.label==='裁决')?
+'#8b5cff':'#00e5ff';
+out+='<line class="topo-edge" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+
+b[0]+'" y2="'+b[1]+'" stroke="'+color+
+'" stroke-opacity=".45" stroke-width="1.4"/>'+
+'<text x="'+((a[0]+b[0])/2)+'" y="'+((a[1]+b[1])/2-4)+
+'" text-anchor="middle" class="svg-label">'+esc(e.label)+'</text>';});
+nodes.forEach(function(n){
+var p=pos[n.id];
+var color=n.kind==='commander'?'#00e5ff':
+(n.kind==='auditor'?'#8b5cff':'#00ffa3');
+var r=(n.kind==='commander'||n.kind==='auditor')?34:27;
+out+='<g opacity="'+(n.enabled?'1':'.45')+'">'+
+'<circle class="halo" cx="'+p[0]+'" cy="'+p[1]+'" r="'+(r+7)+
+'" fill="none" stroke="'+color+'" stroke-opacity=".35"/>'+
+'<circle cx="'+p[0]+'" cy="'+p[1]+'" r="'+r+
+'" fill="rgba(6,16,34,.92)" stroke="'+color+'" stroke-width="1.8"/>'+
+'<text x="'+p[0]+'" y="'+(p[1]-2)+
+'" text-anchor="middle" class="topo-name">'+esc(n.name)+'</text>'+
+'<text x="'+p[0]+'" y="'+(p[1]+13)+
+'" text-anchor="middle" class="svg-label">'+esc(n.role)+
+(n.enabled?' · 启用':' · 待启用')+'</text></g>';});
+return '<p class="dim">总经理派单 · 专业智能体执行 · 审计员独立复核裁决</p>'+
+'<svg class="chart" viewBox="0 0 '+W+' '+H+
+'" role="img" aria-label="智能体拓扑图">'+out+'</svg>';}
 function render(d){
 document.getElementById('generated').textContent='生成时间 '+d.generated_at;
 var health=d.health||{},alerts=d.alerts||{},ev=d.evaluation||{},
@@ -315,6 +427,12 @@ var kpis=[['健康分 HEALTH',health.score==null?'-':health.score],
 document.getElementById('kpis').innerHTML=kpis.map(function(k){
 return '<div class="kpi"><div class="k">'+esc(k[0])+
 '</div><div class="v">'+esc(k[1])+'</div></div>';}).join('');
+var trends=d.trends||{};
+document.getElementById('trends').innerHTML=
+'<p class="dim">历史快照 '+esc(trends.count||0)+' 条（展示最近 '+
+esc((trends.points||[]).length)+' 条）</p>'+
+trendSvg(trends.points||[]);
+document.getElementById('topology').innerHTML=topologySvg(d.topology||{});
 document.getElementById('health').innerHTML=table(['检查项','状态','详情'],
 (health.checks||[]).map(function(c){
 var cls=c.status==='ok'?'ok':(c.status==='warn'?'warn':'bad');

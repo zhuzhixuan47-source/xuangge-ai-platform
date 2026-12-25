@@ -64,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("  改进建议：" + "；".join(record.suggestions))
         return 0
     report = collect_evaluation(data_dir)
+    # 历史指标快照（趋势图数据源；节流落表，失败不影响评估）
+    from xg_platform.metrics_history import safe_record_metric_snapshot
+    safe_record_metric_snapshot(data_dir, source="evaluate",
+                                evaluation=report, root=ROOT)
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
     else:

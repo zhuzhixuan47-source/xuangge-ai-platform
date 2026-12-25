@@ -82,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(c["ok"] for c in chains) else 1
 
     health = collect_health(ROOT, data_dir, raise_alerts=True)
+    # 历史指标快照（趋势图数据源；节流落表，失败不影响健康检查）
+    from xg_platform.metrics_history import safe_record_metric_snapshot
+    safe_record_metric_snapshot(data_dir, source="health",
+                                health=health, root=ROOT)
     if args.json:
         print(json.dumps(health, ensure_ascii=False, indent=2))
     else:
