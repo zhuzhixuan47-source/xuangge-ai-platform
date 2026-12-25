@@ -310,7 +310,7 @@ def collect_health(root: Path | None = None,
         config_issues.append(f"agents.json {type(exc).__name__}")
         config_detail = ""
     for name in ("write_policy.json", "web_fetch.json",
-                 "code_sandbox.json"):
+                 "code_sandbox.json", "model_providers.json"):
         path = root / "config" / name
         if not path.exists():
             continue

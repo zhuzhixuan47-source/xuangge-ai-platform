@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""模型路由/成本预估 CLI（零成本、离线、Mock 验证）。
+
+用法（仓库根目录）：
+  py tools\\model.py status [--json]
+  py tools\\model.py estimate --task-type planning --text "任务文本"
+  py tools\\model.py estimate --input-tokens 8000 --max-output-tokens 1024
+  py tools\\model.py route-test --task-type review --fail meta
+
+transport 在配置层硬禁用：本 CLI 不发任何真实请求，route-test 用
+Mock caller 验证故障切换；estimate 做调用前 token 估算与预算检查，
+超限/价格未知退出码 2。API key 只报环境变量存在性，绝不打印值。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from xg_platform.cost_guard import CostBudgetExceeded  # noqa: E402
+from xg_platform.model_provider import ModelResponse  # noqa: E402
+from xg_platform.model_routing import (  # noqa: E402
+    ModelConfigError, ModelRouter, NoRouteError, check_budget,
+    estimate_cost, estimate_tokens, load_model_config)
+from xg_platform.openai_compatible_provider import (  # noqa: E402
+    ProviderCallError)
+
+
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _decimal_arg(value: str, name: str) -> Decimal:
+    try:
+        result = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(
+            f"{name} must be a decimal number") from None
+    if not result.is_finite() or result < 0:
+        raise argparse.ArgumentTypeError(
+            f"{name} must be finite and non-negative")
+    return result
+
+
+def _cmd_status(router: ModelRouter, as_json: bool) -> int:
+    status = router.status()
+    if as_json:
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
+    print("模型接入准备状态（零成本，transport 硬禁用，不发真实请求）")
+    for provider in status["providers"]:
+        price = ("本地免费" if provider["local"] else
+                 f"输入 {provider['input_usd_per_million']} / 输出 "
+                 f"{provider['output_usd_per_million']} USD/百万token"
+                 if provider["price_known"] else "价格未配置（成本检查拒绝）")
+        key = ("无需 key" if provider["api_key_env"] is None else
+               f"key 环境变量 {provider['api_key_env']} "
+               f"存在={provider['api_key_env_present']}")
+        print(f"- {provider['id']}: {provider['model']} @ "
+              f"{provider['base_url']} 启用={provider['enabled']} "
+              f"能力={','.join(provider['capabilities'])} {price}；{key}")
+    print("任务路由：" + "；".join(
+        f"{task}={'→'.join(chain)}"
+        for task, chain in status["task_routes"].items()))
+    budgets = status["budgets_usd"]
+    print(f"预算上限 USD：单次 {budgets['per_request']} / "
+          f"日 {budgets['daily']} / 月 {budgets['monthly']}")
+    print("开启真实传输需 Cameron 单独批准并改代码；配置改 "
+          "transport_enabled=true 会被拒绝。")
+    return 0
+
+
+def _cmd_estimate(router: ModelRouter, args) -> int:
+    if args.input_tokens is not None:
+        input_tokens = args.input_tokens
+    elif args.text:
+        input_tokens = estimate_tokens(args.text) + 16
+    else:
+        print("estimate 需要 --text 或 --input-tokens", file=sys.stderr)
+        return 2
+    try:
+        candidates = router.route(args.task_type)
+    except NoRouteError as exc:
+        print(f"无可用路由：{exc}", file=sys.stderr)
+        return 2
+    rows = []
+    any_ok = False
+    for profile in candidates:
+        row = {"provider": profile.provider_id, "model": profile.model,
+               "input_tokens": input_tokens,
+               "max_output_tokens": args.max_output_tokens}
+        try:
+            estimate = estimate_cost(
+                profile, input_tokens=input_tokens,
+                max_output_tokens=args.max_output_tokens)
+            check_budget(
+                estimate, router.config.budgets,
+                spent_today_usd=args.spent_today,
+                spent_month_usd=args.spent_month)
+            row.update(estimated_usd=str(estimate.estimated_usd),
+                       verdict="within_budget")
+            any_ok = True
+        except CostBudgetExceeded as exc:
+            row.update(estimated_usd=None, verdict=f"rejected: {exc}")
+        rows.append(row)
+    if args.json:
+        print(json.dumps(
+            {"task_type": args.task_type, "estimates": rows},
+            ensure_ascii=False, indent=2))
+    else:
+        print(f"任务类型 {args.task_type}，估算输入 {input_tokens} token，"
+              f"输出上限 {args.max_output_tokens} token：")
+        for row in rows:
+            cost = row["estimated_usd"]
+            print(f"- {row['provider']} ({row['model']}): "
+                  + (f"约 {cost} USD，预算内" if cost is not None
+                     else row["verdict"]))
+    return 0 if any_ok else 2
+
+
+def _cmd_route_test(router: ModelRouter, args) -> int:
+    failing = set(args.fail or [])
+
+    def make_caller(provider_id: str):
+        def caller(profile, prompt, system_prompt):
+            if provider_id in failing:
+                raise ProviderCallError(
+                    f"mock failure injected for {provider_id}")
+            return ModelResponse(
+                text=f"[MOCK:{profile.model}] 路由测试响应",
+                provider=provider_id, model=profile.model,
+                usage={"input_tokens": estimate_tokens(prompt),
+                       "output_tokens": 8})
+        return caller
+
+    callers = {p.provider_id: make_caller(p.provider_id)
+               for p in router.config.providers}
+    try:
+        result = router.call(
+            args.text, task_type=args.task_type,
+            max_output_tokens=args.max_output_tokens, callers=callers)
+    except (CostBudgetExceeded, NoRouteError, ProviderCallError) as exc:
+        payload = {"task_type": args.task_type, "ok": False,
+                   "error": f"{type(exc).__name__}: {exc}"}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"路由测试失败（Mock，未发真实请求）：{payload['error']}")
+        return 2
+    payload = {
+        "task_type": args.task_type, "ok": True,
+        "provider": result.provider_id,
+        "attempts": [{"provider": a.provider_id, "ok": a.ok,
+                      "error": a.error} for a in result.attempts],
+        "estimated_usd": (str(result.estimate.estimated_usd)
+                          if result.estimate else None),
+        "response": result.response.text,
+        "transport": "mock (no real request sent)",
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        chain = " → ".join(
+            f"{a['provider']}{'✓' if a['ok'] else '✗'}"
+            for a in payload["attempts"])
+        print(f"路由测试（Mock，未发真实请求）：{chain}")
+        print(f"最终 provider：{result.provider_id}，"
+              f"预估成本 {payload['estimated_usd']} USD")
+        print(f"响应：{result.response.text}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=None,
+                        help="model_providers.json 路径（默认 config/）")
+    sub = parser.add_subparsers(dest="command", required=True)
+    status_parser = sub.add_parser("status", help="provider/路由/预算状态")
+    status_parser.add_argument("--json", action="store_true")
+    estimate_parser = sub.add_parser(
+        "estimate", help="调用前 token 估算与预算检查")
+    estimate_parser.add_argument("--task-type", default="default")
+    estimate_parser.add_argument("--text", default="")
+    estimate_parser.add_argument("--input-tokens", type=int, default=None)
+    estimate_parser.add_argument("--max-output-tokens", type=int,
+                                 default=1024)
+    estimate_parser.add_argument(
+        "--spent-today", type=lambda v: _decimal_arg(v, "spent-today"),
+        default=Decimal(0))
+    estimate_parser.add_argument(
+        "--spent-month", type=lambda v: _decimal_arg(v, "spent-month"),
+        default=Decimal(0))
+    estimate_parser.add_argument("--json", action="store_true")
+    route_parser = sub.add_parser(
+        "route-test", help="Mock 路由与故障切换验证（不发真实请求）")
+    route_parser.add_argument("--task-type", default="default")
+    route_parser.add_argument("--text", default="路由测试任务")
+    route_parser.add_argument("--fail", action="append", default=[],
+                              help="注入 Mock 故障的 provider id，可重复")
+    route_parser.add_argument("--max-output-tokens", type=int, default=256)
+    route_parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        config = load_model_config(args.config)
+    except ModelConfigError as exc:
+        print(f"模型配置拒绝加载：{exc}", file=sys.stderr)
+        return 2
+    router = ModelRouter(config)
+    if args.command == "status":
+        return _cmd_status(router, args.json)
+    if args.command == "estimate":
+        return _cmd_estimate(router, args)
+    return _cmd_route_test(router, args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
