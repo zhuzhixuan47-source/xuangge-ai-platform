@@ -323,6 +323,17 @@ def collect_queue_section(data_dir: Path) -> dict:
                 "tasks": []}
 
 
+def collect_rules_section(data_dir: Path) -> dict:
+    """Automation rules summary; missing/corrupt degrades gracefully."""
+    try:
+        from xg_platform.automation_rules import collect_rules
+        return collect_rules(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "error": type(exc).__name__,
+                "rules": [], "enabled_count": 0, "total": 0,
+                "executions": []}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -343,6 +354,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "skills": collect_skills(),
         "plugins": collect_plugins_section(data_dir),
         "queue": collect_queue_section(data_dir),
+        "rules": collect_rules_section(data_dir),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
         "status": collect_status(audit_db),
@@ -986,6 +998,46 @@ def _queue_section(queue_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _rules_section(rules_data: dict) -> str:
+    head = '<section class="card"><h2>自动化规则 RULES</h2>'
+    rules_data = rules_data or {}
+    if rules_data.get("error"):
+        return (head + '<p class="note">自动化规则读取失败'
+                f'（{_esc(rules_data["error"])}）。</p></section>')
+    intro = ('<p class="empty">事件驱动 IFTTT 式自动化（默认无规则'
+             '不自动执行）· 动作白名单只读/受控不绕审批门 · '
+             '冷却+每日上限防风暴 · '
+             '<code>py tools\\rules.py add|list|tick</code> 管理 · '
+             f"启用 {rules_data.get('enabled_count', 0)}/"
+             f"{rules_data.get('total', 0)} 条。</p>")
+    rules = rules_data.get("rules") or []
+    if not rules:
+        return (head + intro + '<p class="empty">尚无自动化规则'
+                '（tools/rules.py add 添加）。</p></section>')
+    rows = "".join(
+        f"<tr><td>{_esc(r.get('name'))}</td>"
+        f"<td>{'已启用' if r.get('enabled') else '已禁用'}</td>"
+        f"<td>{_esc(r.get('event_type'))}</td>"
+        f"<td>{_esc(r.get('action_type'))}</td>"
+        f"<td>{r.get('trigger_count', 0)}</td>"
+        f"<td>{_esc(str(r.get('last_triggered_at') or '-')[:19])}</td></tr>"
+        for r in rules)
+    executions = rules_data.get("executions") or []
+    exec_rows = "".join(
+        f"<tr><td>{_esc(str(e.get('at') or '')[:19])}</td>"
+        f"<td>{_esc(e.get('status'))}</td>"
+        f"<td>{_esc(str(e.get('detail') or '')[:160])}</td></tr>"
+        for e in executions[:5])
+    exec_html = (
+        '<div class="tablewrap"><table><tr><th>最近执行</th>'
+        "<th>状态</th><th>详情</th></tr>" + exec_rows
+        + "</table></div>") if exec_rows else ""
+    return (head + intro + '<div class="tablewrap"><table>'
+            "<tr><th>规则</th><th>状态</th><th>当（事件）</th>"
+            "<th>则（动作）</th><th>已触发</th><th>上次触发</th></tr>"
+            + rows + "</table></div>" + exec_html + "</section>")
+
+
 def _health_section(health: dict) -> str:
     head = '<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>'
     health = health or {}
@@ -1145,6 +1197,11 @@ def _kpi_section(dashboard: dict) -> str:
                   str(queue_counts.get("queued", 0)),
                   f"排队中 · done {queue_counts.get('done', 0)}"
                   f" · failed {queue_counts.get('failed', 0)}", ""))
+    rules_data = dashboard.get("rules") or {}
+    cards.append(("自动化规则 RULES",
+                  f"{rules_data.get('enabled_count', 0)}/"
+                  f"{rules_data.get('total', 0)}",
+                  "已启用/总数 · 默认无规则", ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -1182,6 +1239,7 @@ def render_html(dashboard: dict) -> str:
         + _status_section(dashboard["status"])
         + _health_section(dashboard.get("health") or {})
         + _queue_section(dashboard.get("queue") or {})
+        + _rules_section(dashboard.get("rules") or {})
         + _agents_section(dashboard["agents"])
         + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})

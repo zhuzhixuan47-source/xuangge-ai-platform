@@ -32,6 +32,8 @@ from .agent_improvement import (
     format_evaluation)
 from .agent_runtime import AgentRuntime, SafePlanningAgent
 from .agent_scheduler import AgentScheduler, ScheduledJob
+from .automation_rules import (
+    RuleEngine, RuleError, collect_rules, format_rules)
 from .conversation import (
     Clarification, ConversationStore, build_from_clarification_answer,
     detect_clarification, detect_negation, is_repeat_request,
@@ -467,6 +469,9 @@ class AgentChatService:
         self.scheduler = AgentScheduler(
             self.data_dir / "agent_state.sqlite3")
         self.queue = TaskQueue(self.data_dir / "agent_state.sqlite3")
+        self.rules = RuleEngine(
+            self.data_dir / "agent_state.sqlite3",
+            root=self.root, data_dir=self.data_dir)
         try:
             self.skills = load_skills(self.root / "skills")
         except SkillError:
@@ -924,9 +929,16 @@ class AgentChatService:
         return self.queue.tick(self.run_queued_task,
                                worker_id=worker_id, now=now)
 
+    def tick_rules(self, *, now: datetime | None = None) -> list:
+        """单步评估自动化规则（默认无规则零执行；动作白名单、
+        冷却+每日上限防风暴，不绕审批门/能力边界）。"""
+        return self.rules.tick(now=now)
+
     def tick_all(self, *, now: datetime | None = None) -> dict:
-        """调度整合单步：到期定时任务 + 一个队列任务。"""
-        return {"scheduled": self.tick_scheduler(now=now),
+        """调度整合单步：自动化规则评估 + 到期定时任务 +
+        一个队列任务（规则入队的任务本格即可被消费）。"""
+        return {"rules": self.tick_rules(now=now),
+                "scheduled": self.tick_scheduler(now=now),
                 "queue": self.tick_queue(now=now)}
 
     # ------------------------------------------------------ 命令
@@ -948,6 +960,7 @@ class AgentChatService:
                 "/schedule 定时任务 · /queue 任务队列 · /evaluate 能力评估 · "
                 "/reviews 最近复盘 · /health 健康检查 · "
                 "/alerts [ack <id>] 告警中心 · /backup [create] 数据备份 · "
+                "/rules [tick|enable <id>|disable <id>] 自动化规则 · "
                 "/context 对话上下文 · /new 新会话（清空上下文）· "
                 "/exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
@@ -982,6 +995,8 @@ class AgentChatService:
             return self._alerts_text(argument)
         if command == "backup":
             return self._backup_text(argument)
+        if command == "rules":
+            return self._rules_text(argument)
         if command == "context":
             return self._context_text()
         if command == "new":
@@ -1030,6 +1045,28 @@ class AgentChatService:
         lines += [f"- {b['name']}（{b['size_bytes']} 字节，"
                   f"{b['modified']}）" for b in data["backups"][:10]]
         return "\n".join(lines)
+
+    def _rules_text(self, argument: str) -> str:
+        parts = argument.split(maxsplit=1)
+        try:
+            if parts and parts[0] == "tick":
+                results = self.tick_rules()
+                if not results:
+                    return "规则 tick：无规则触发。"
+                return "\n".join(
+                    f"- [{r['status']}] {r['name']} "
+                    f"{r['event_type']} → {r['action_type']}："
+                    f"{r.get('outcome') or r['detail']}"
+                    for r in results)
+            if parts and parts[0] in ("enable", "disable") \
+                    and len(parts) == 2:
+                rule = self.rules.set_enabled(
+                    parts[1].strip(), parts[0] == "enable")
+                return (f"规则 {rule.name}({rule.rule_id}) 已"
+                        f"{'启用' if rule.enabled else '禁用'}。")
+        except RuleError as exc:
+            return f"规则操作被拒绝：{exc}"
+        return format_rules(collect_rules(self.data_dir))
 
     def _alerts_text(self, argument: str) -> str:
         store = AlertStore(self.data_dir / "agent_state.sqlite3")

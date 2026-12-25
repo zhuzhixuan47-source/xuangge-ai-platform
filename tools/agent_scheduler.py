@@ -137,6 +137,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "tick":
             now = datetime.fromisoformat(args.now) if args.now else None
             service = _service(args)
+            # 调度整合：先评估自动化规则（默认无规则零执行，
+            # 动作白名单+冷却/每日上限），再跑定时与队列。
+            rule_results = service.tick_rules(now=now)
+            for item in rule_results:
+                print(f"规则 {item['name']} [{item['status']}] "
+                      f"{item['event_type']} → {item['action_type']}："
+                      f"{item.get('outcome') or item['detail']}")
             outcomes = service.tick_scheduler(now=now)
             if not outcomes:
                 print("本格无到期定时任务。")
