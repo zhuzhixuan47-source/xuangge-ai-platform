@@ -54,6 +54,7 @@
 - 只读扩展 `extended_readonly_handlers`：`project.search_files`（glob）、`project.grep_files`（字面量 grep，防 ReDoS）、`project.git_status`（固定 argv、禁 hooks/fsmonitor，无 git/仓库时报 unavailable）、`project.system_info`；全部限定项目根、跳过隐藏/forbidden、符号链接拒绝、结果与扫描有界，接入闭环 allowlist+ticket+审计（能力 `project.read`）。
 - 写审批门 `write_approval.WriteApprovalGate`：默认禁用（enabled=False 时提交/审批/执行全拒绝）。智能体提交写请求（目标/内容/摘要）→ SQLite 审批队列（`data/approvals.sqlite3`）生成 diff 预览与内容/基线哈希 → 人工用 `tools/approvals.py list/show/approve/reject` 决定 → 仅 approved 且未过期（默认 TTL 1 小时）且目标文件自提交后未被改动（base-hash 校验）时可一次性原子执行；pending/rejected/expired/已执行一律不写，全部状态变化留 `write_audit` 审计。写目标限项目内文本后缀，隐藏/forbidden/符号链接/越界拒绝，上限 256KB。
 - 闭环接入：工具 `project.write_text`、能力 `project.write`（engineering 已授予但 agent 默认禁用）、新风险级 `write_approved`（网关硬限制仅该工具+能力可用）；网关注册与 loop 均需显式 `enable_write_approval=True`，handler 执行前再查审批队列状态，未批准在子进程内拒绝并留工具审计。
+- 限定范围始终允许（Cameron 2026-12-25 决定）：`AutoApprovePolicy` 代码默认关，经 `config/write_policy.json` 开启（仓库配置已开）。范围内自动批准：项目内文本文件 ≤64KB、非隐藏/forbidden/.env/secrets/符号链接、非 `config/`；范围外或速率超限（20 次/小时）转人工审批，forbidden 路径仍直接拒绝。自动批准全程审计（`auto_approved` 事件含 content/diff 哈希，`tools/approvals.py audit <id>` 可查）；`tools/approvals.py policy off` 一键回人工模式。
 
 ## 对话入口 + 定时巡检 + 仪表盘智能体区（2026-12-25，零成本、智能体主线）
 - `agent_chat.route_task` 规则理解层（Mock）：自然语言按领域关键词路由到角色智能体并选择只读工具（读文件/目录/Git/系统/搜索/grep/巡检）；写意图拒绝自动执行（走人工审批门）、量化/电脑/商业/情报等未启用专业智能体只规划不执行、审计意图路由审计员复核。真实模型接入后只替换理解层，执行与安全门不变。
@@ -61,3 +62,11 @@
 - `agent_scheduler.AgentScheduler` + `tools/agent_scheduler.py`：cron 式定时只读巡检（间隔秒数/每日 HH:MM，定义/执行记录/失败告警落同一 agent_state.sqlite3 的 scheduled_jobs/scheduled_runs/scheduler_alerts）；单步 `tick --once` 不常驻（挂 Windows 计划任务/cron 周期运行），原子认领防并发重复、错过周期不补跑爆发、失败生成未确认告警并留协调审计。工具限只读 allowlist，写/OKX/模拟交易在定义阶段拒绝。`init-default` 创建每日 09:00 项目巡检 + 每小时系统信息。
 - 仪表盘新增智能体指挥区：角色状态（总经理/研发工程/审计员及专业智能体、配置与会话启用说明）、记忆条数与最近记忆、待审批写请求、定时巡检与未确认告警、最近任务表；KPI 增加记忆/待审批卡。数据源只读打开，缺失/损坏优雅降级。
 - 附带修复：`project.list_directory` 对 path="." 的根目录列举（此前拼接 "./entry" 被自身校验拒绝）。
+
+## 智能体技能系统（2026-12-25）
+
+- 技能包：`skills/*.json`（名称/描述/触发条件/步骤模板/所需能力/验收标准），`src/xg_platform/skills.py` 加载校验——能力白名单仅 project.read/memory.read/task.summarize/task.review，步骤工具仅只读 allowlist，写/交易能力与写工具在加载时硬拒绝，坏包整体报错不静默跳过。
+- 内置技能：项目巡检报告（结构/Git/系统三步）、代码审查只读（文件清单+标记搜索）、文档摘要（读文档汇总）。
+- 执行走 CompositeAgentService（分解/审计/记忆沉淀），逐步 ticket+审计；对话入口按触发词匹配技能（写/交易意图仍先拦截），`/skills` 查看列表。
+- 管理 CLI：`py tools\skills.py list|show <name>|run <name> --param k=v`。
+- 仪表盘新增「智能体技能 SKILLS」区（技能/描述/触发词/步骤/能力，坏包降级提示）。

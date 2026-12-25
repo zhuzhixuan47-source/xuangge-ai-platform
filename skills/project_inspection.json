@@ -1,0 +1,14 @@
+{
+  "name": "project_inspection",
+  "title": "项目巡检报告",
+  "description": "只读巡检项目结构、Git 状态与系统信息，汇总成巡检报告并经审计员复核。",
+  "triggers": ["巡检报告", "项目巡检", "健康检查", "巡检一下"],
+  "capabilities": ["project.read", "memory.read", "task.summarize", "task.review"],
+  "parameters": {"path": ""},
+  "steps": [
+    {"title": "查看项目结构", "tool_id": "project.list_directory", "arguments": {"path": "{path}"}},
+    {"title": "查看 Git 状态", "tool_id": "project.git_status", "arguments": {"path": ""}},
+    {"title": "查看系统信息", "tool_id": "project.system_info", "arguments": {}}
+  ],
+  "acceptance": ["三步只读产出齐全", "审计员复核 PASS", "经验沉淀进长期记忆"]
+}

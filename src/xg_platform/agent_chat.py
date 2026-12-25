@@ -34,6 +34,7 @@ from .readonly_agent_loop import (
     ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
 )
 from .registry import load_registry
+from .skills import SkillError, SkillRunner, load_skills, match_skill
 
 ROOT = Path(__file__).resolve().parents[2]
 MAX_INPUT_CHARS = 4000
@@ -329,6 +330,11 @@ class AgentChatService:
         self.tasks = AgentTaskStore(self.data_dir / "agent_state.sqlite3")
         self.scheduler = AgentScheduler(
             self.data_dir / "agent_state.sqlite3")
+        try:
+            self.skills = load_skills(self.root / "skills")
+        except SkillError:
+            self.skills = {}  # 坏技能包不拖垮对话入口，CLI 校验报错
+        self.skill_runner = SkillRunner(self.composite)
 
     # ------------------------------------------------------ 自然语言
     def handle_text(self, text: str, *, source: str = "chat") -> ChatReply:
@@ -365,6 +371,9 @@ class AgentChatService:
                 task_id, "planned_only", "planned_not_executable",
                 routed.routed_agent, routed.tool_id, None, summary,
                 "", None)
+        skill = match_skill(routed.goal, self.skills)
+        if skill is not None:
+            return self._run_skill(skill, routed, task_id, source)
         result = self.composite.run_composite(
             task_id=task_id, goal=routed.goal,
             tool_id=routed.tool_id or "", arguments=routed.arguments,
@@ -382,6 +391,27 @@ class AgentChatService:
             routed.tool_id, result.verdict, summary, result.output,
             result.audit_id,
             recalled_memories=len(result.recalled_memory_ids))
+
+    def _run_skill(self, skill, routed, task_id, source) -> ChatReply:
+        params = {}
+        path = _extract_path(routed.goal)
+        if path and "path" in skill.parameters:
+            params["path"] = path
+        run = self.skill_runner.run(
+            skill, task_id=task_id, goal=routed.goal, params=params)
+        summary = f"匹配技能「{skill.title}」。{run.summary}"
+        self.tasks.record(
+            task_id=task_id, source=source, goal=routed.goal,
+            routed_agent=routed.routed_agent,
+            executor_agent="engineering",
+            tool_id=f"skill:{skill.name}", status=run.status,
+            verdict=run.verdict, summary=summary, output=run.output,
+            audit_id=run.audit_ids[-1] if run.audit_ids else None)
+        return ChatReply(
+            task_id, "skill", run.status, routed.routed_agent,
+            f"skill:{skill.name}", run.verdict, summary, run.output,
+            run.audit_ids[-1] if run.audit_ids else None,
+            recalled_memories=run.recalled_memories)
 
     # ------------------------------------------------------ 定时巡检
     def run_scheduled_job(self, job: ScheduledJob) -> dict:
@@ -421,13 +451,15 @@ class AgentChatService:
         argument = parts[1].strip() if len(parts) > 1 else ""
         if command in ("help", "h", "?"):
             return (
-                "命令：/status 平台与角色状态 · /memory [关键词] 记忆 · "
+                "命令：/status 平台与角色状态 · /skills 技能列表 · " "/memory [关键词] 记忆 · "
                 "/approvals 待审批写请求（只读查看，决定用 "
                 "tools/approvals.py）· /tasks 最近任务 · "
                 "/schedule 定时任务 · /exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
                 "做一次项目巡检")
+        if command == "skills":
+            return self._skills_text()
         if command == "status":
             return self._status_text()
         if command == "memory":
@@ -441,6 +473,18 @@ class AgentChatService:
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _skills_text(self) -> str:
+        if not self.skills:
+            return "暂无可用技能（skills/ 目录为空或校验未通过）。"
+        lines = [f"可用技能 {len(self.skills)} 个"
+                 "（说触发词即可执行，管理用 tools/skills.py）："]
+        for skill in sorted(self.skills.values(),
+                            key=lambda item: item.name):
+            lines.append(
+                f"- {skill.title}({skill.name})：{skill.description}"
+                f" 触发：{'/'.join(skill.triggers)}")
+        return "\n".join(lines)
 
     def _status_text(self) -> str:
         lines = ["轩哥AI智能体平台 · 本地对话入口状态"]

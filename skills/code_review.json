@@ -1,0 +1,13 @@
+{
+  "name": "code_review",
+  "title": "代码审查（只读）",
+  "description": "只读审查指定目录的代码文件清单与关键模式，不修改任何文件，结论经审计员复核。",
+  "triggers": ["代码审查", "审查代码", "code review", "审一下代码"],
+  "capabilities": ["project.read", "memory.read", "task.summarize", "task.review"],
+  "parameters": {"path": "src", "query": "TODO"},
+  "steps": [
+    {"title": "列出代码文件", "tool_id": "project.search_files", "arguments": {"pattern": "*.py", "path": "{path}"}},
+    {"title": "搜索待办与风险标记", "tool_id": "project.grep_files", "arguments": {"query": "{query}", "path": "{path}"}}
+  ],
+  "acceptance": ["只读审查不改文件", "文件清单与标记搜索产出齐全", "审计员复核 PASS"]
+}

@@ -12,6 +12,13 @@ The gate is disabled unless constructed with enabled=True; the agent
 loop registers the project.write_text tool only under an explicit
 enable_write_approval flag, and the handler itself re-checks approval
 state in the queue before writing.
+
+Scoped always-allow (Cameron, 2026-12-25): an AutoApprovePolicy may
+auto-approve submissions inside a narrow scope (project-local text
+files under a size cap, never hidden/forbidden/.env/secrets/symlink,
+never config/) subject to a rate limit. Code default is OFF; enabling
+is via config/write_policy.json. Out-of-scope or over-rate requests
+stay pending for human approval. Every auto decision is audited.
 """
 from __future__ import annotations
 
@@ -22,6 +29,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from dataclasses import dataclass, field
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +41,101 @@ from .project_readonly_handlers import (
 MAX_WRITE_BYTES = 256 * 1024
 MAX_DIFF_CHARS = 8_000
 DEFAULT_TTL_SECONDS = 3600
+AUTO_APPROVE_ACTOR = "auto-approve-policy"
+# Directories never auto-approved (human decision still possible).
+AUTO_DENIED_PREFIXES = ("config/",)
+
+
+@dataclass(frozen=True)
+class AutoApprovePolicy:
+    """Scoped always-allow for agent file writes. Default: OFF."""
+
+    enabled: bool = False
+    max_bytes: int = 64 * 1024
+    rate_limit: int = 20
+    rate_window_seconds: int = 3600
+    denied_prefixes: tuple = field(default=AUTO_DENIED_PREFIXES)
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ValueError("auto_approve enabled must be bool")
+        if type(self.max_bytes) is not int \
+                or not 1 <= self.max_bytes <= MAX_WRITE_BYTES:
+            raise ValueError("auto_approve max_bytes out of range")
+        if type(self.rate_limit) is not int \
+                or not 1 <= self.rate_limit <= 1000:
+            raise ValueError("auto_approve rate_limit out of range")
+        if type(self.rate_window_seconds) is not int \
+                or not 60 <= self.rate_window_seconds <= 86400:
+            raise ValueError("auto_approve rate_window_seconds out of range")
+        prefixes = tuple(self.denied_prefixes)
+        for prefix in prefixes:
+            if not isinstance(prefix, str) or not prefix.endswith("/") \
+                    or prefix.startswith(("/", ".")) or ".." in prefix:
+                raise ValueError("auto_approve denied_prefixes invalid")
+        object.__setattr__(self, "denied_prefixes", prefixes)
+
+    def scope_reason(self, path: str, content_bytes: int) -> str | None:
+        """None if in auto scope, else why it needs a human."""
+        normalized = path.replace("\\", "/")
+        if content_bytes > self.max_bytes:
+            return f"content {content_bytes}B exceeds auto limit {self.max_bytes}B"
+        for prefix in self.denied_prefixes:
+            if normalized.startswith(prefix):
+                return f"path under {prefix} requires human approval"
+        return None
+
+    def to_dict(self) -> dict:
+        return {"enabled": self.enabled, "max_bytes": self.max_bytes,
+                "rate_limit": self.rate_limit,
+                "rate_window_seconds": self.rate_window_seconds,
+                "denied_prefixes": list(self.denied_prefixes)}
+
+
+def load_write_policy(config_path: str | Path) -> AutoApprovePolicy:
+    """Load policy from JSON config; missing file = OFF (fail-closed).
+
+    Malformed config raises instead of silently enabling anything.
+    """
+    path = Path(config_path)
+    if not path.is_file():
+        return AutoApprovePolicy()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise WriteApprovalError(f"write policy config unreadable: {exc}") from None
+    if not isinstance(data, dict) or set(data) - {"auto_approve"}:
+        raise WriteApprovalError("write policy config shape invalid")
+    section = data.get("auto_approve", {})
+    if not isinstance(section, dict) or set(section) - {
+            "enabled", "max_bytes", "rate_limit",
+            "rate_window_seconds", "denied_prefixes"}:
+        raise WriteApprovalError("auto_approve config shape invalid")
+    try:
+        return AutoApprovePolicy(**section)
+    except (TypeError, ValueError) as exc:
+        raise WriteApprovalError(f"auto_approve config invalid: {exc}") from None
+
+
+def save_write_policy(config_path: str | Path,
+                      policy: AutoApprovePolicy) -> None:
+    """Persist policy (one-click on/off via approvals CLI)."""
+    path = Path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"auto_approve": policy.to_dict()},
+                         ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                    prefix=".xg-policy-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class WriteApprovalError(PermissionError):
@@ -81,13 +184,15 @@ class WriteApprovalGate:
     def __init__(self, *, root: str | Path = PROJECT_ROOT,
                  db_path: str | Path,
                  enabled: bool = False,
-                 ttl_seconds: int = DEFAULT_TTL_SECONDS):
+                 ttl_seconds: int = DEFAULT_TTL_SECONDS,
+                 auto_approve: AutoApprovePolicy | None = None):
         if type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 7 * 86400:
             raise ValueError("ttl_seconds must be from 60 to 604800")
         self.root = Path(root)
         self.db_path = str(db_path)
         self.enabled = enabled is True
         self.ttl_seconds = ttl_seconds
+        self.auto_approve = auto_approve or AutoApprovePolicy()
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
             db.execute("""
@@ -122,6 +227,39 @@ class WriteApprovalGate:
         if not self.enabled:
             raise WriteApprovalError(
                 "write approval gate is disabled; writes are fail-closed")
+
+    @classmethod
+    def from_config(cls, *, root: str | Path, db_path: str | Path,
+                    config_path: str | Path,
+                    ttl_seconds: int = DEFAULT_TTL_SECONDS):
+        """Gate with policy from config file (missing file = OFF)."""
+        return cls(root=root, db_path=db_path, enabled=True,
+                   ttl_seconds=ttl_seconds,
+                   auto_approve=load_write_policy(config_path))
+
+    def policy_status(self) -> dict:
+        status = self.auto_approve.to_dict()
+        status["gate_enabled"] = self.enabled
+        return status
+
+    def set_auto_approve(self, enabled: bool) -> dict:
+        """Runtime one-click toggle back to human mode (not persisted)."""
+        policy = self.auto_approve
+        self.auto_approve = AutoApprovePolicy(
+            enabled=enabled is True, max_bytes=policy.max_bytes,
+            rate_limit=policy.rate_limit,
+            rate_window_seconds=policy.rate_window_seconds,
+            denied_prefixes=policy.denied_prefixes)
+        return self.policy_status()
+
+    def audit_trail(self, request_id: str) -> list[dict]:
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rows = db.execute(
+                "SELECT at, event, actor, detail FROM write_audit"
+                " WHERE request_id=? ORDER BY at, rowid",
+                (request_id,)).fetchall()
+        return [{"at": r[0], "event": r[1], "actor": r[2],
+                 "detail": r[3]} for r in rows]
 
     def _audit(self, db, request_id: str, event: str, actor: str,
                detail: str, stamp: datetime) -> None:
@@ -187,6 +325,37 @@ class WriteApprovalGate:
                  (stamp + timedelta(seconds=self.ttl_seconds)).isoformat()))
             self._audit(db, request_id, "submitted", agent_id,
                         f"path={path}", stamp)
+            policy = self.auto_approve
+            if policy.enabled:
+                reason = policy.scope_reason(
+                    path, len(content.encode("utf-8")))
+                if reason is None:
+                    window_start = (stamp - timedelta(
+                        seconds=policy.rate_window_seconds)).isoformat()
+                    recent = db.execute(
+                        "SELECT COUNT(*) FROM write_audit"
+                        " WHERE event='auto_approved' AND at>=?",
+                        (window_start,)).fetchone()[0]
+                    if recent >= policy.rate_limit:
+                        reason = (f"rate limit {policy.rate_limit}/"
+                                  f"{policy.rate_window_seconds}s reached")
+                if reason is None:
+                    db.execute(
+                        "UPDATE write_requests SET status='approved',"
+                        " decided_by=?, decided_at=? WHERE request_id=?"
+                        " AND status='pending'",
+                        (AUTO_APPROVE_ACTOR, stamp.isoformat(), request_id))
+                    self._audit(
+                        db, request_id, "auto_approved", AUTO_APPROVE_ACTOR,
+                        f"path={path} content_sha256="
+                        f"{hashlib.sha256(content.encode('utf-8')).hexdigest()}"
+                        f" diff_sha256="
+                        f"{hashlib.sha256(diff.encode('utf-8')).hexdigest()}",
+                        stamp)
+                else:
+                    self._audit(db, request_id, "auto_approve_skipped",
+                                AUTO_APPROVE_ACTOR,
+                                f"path={path} reason={reason}", stamp)
             db.commit()
             return self._row_dict(self._get_row(db, request_id))
 
@@ -287,7 +456,9 @@ class WriteApprovalGate:
                 db.rollback()
                 raise WriteApprovalError("request already executed")
             self._audit(db, request_id, "executed", "gate",
-                        f"path={path}", stamp)
+                        f"path={path} content_sha256="
+                        f"{hashlib.sha256(content.encode('utf-8')).hexdigest()}",
+                        stamp)
             db.commit()
         # Atomic write: temp file in same directory + os.replace.
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),

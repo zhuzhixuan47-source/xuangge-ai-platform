@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from xg_platform.write_approval import (  # noqa: E402
-    WriteApprovalError, WriteApprovalGate,
+    AutoApprovePolicy, WriteApprovalError, WriteApprovalGate,
+    load_write_policy, save_write_policy,
 )
 
 
@@ -27,16 +28,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="写请求审批队列")
     parser.add_argument("--db", default=str(ROOT / "data" / "approvals.sqlite3"),
                         help="approval queue sqlite path")
+    parser.add_argument("--config",
+                        default=str(ROOT / "config" / "write_policy.json"),
+                        help="auto-approve policy config path")
     sub = parser.add_subparsers(dest="command", required=True)
     list_parser = sub.add_parser("list", help="列出写请求")
     list_parser.add_argument("--status", default=None)
+    policy_parser = sub.add_parser("policy", help="自动批准策略开关")
+    policy_parser.add_argument("action", nargs="?", default="show",
+                               choices=("show", "on", "off"))
+    audit_parser = sub.add_parser("audit", help="查看请求审计轨迹")
+    audit_parser.add_argument("request_id")
     for name in ("show", "approve", "reject"):
         item = sub.add_parser(name)
         item.add_argument("request_id")
         item.add_argument("--by", default="Cameron")
     args = parser.parse_args(argv)
 
-    gate = WriteApprovalGate(root=ROOT, db_path=args.db, enabled=True)
+    gate = WriteApprovalGate.from_config(
+        root=ROOT, db_path=args.db, config_path=args.config)
     try:
         if args.command == "list":
             requests = gate.list_requests(args.status)
@@ -57,6 +67,27 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{key}: {req[key]}")
             print("--- diff 预览 ---")
             print(req["diff_preview"] or "(无差异)")
+        elif args.command == "policy":
+            policy = load_write_policy(args.config)
+            if args.action in ("on", "off"):
+                policy = AutoApprovePolicy(
+                    enabled=args.action == "on",
+                    max_bytes=policy.max_bytes,
+                    rate_limit=policy.rate_limit,
+                    rate_window_seconds=policy.rate_window_seconds,
+                    denied_prefixes=policy.denied_prefixes)
+                save_write_policy(args.config, policy)
+            print(f"auto_approve: {'开启（限定范围）' if policy.enabled else '关闭（人工审批）'}"
+                  f"  上限 {policy.max_bytes}B  速率 {policy.rate_limit}/"
+                  f"{policy.rate_window_seconds}s  排除 {list(policy.denied_prefixes)}")
+        elif args.command == "audit":
+            trail = gate.audit_trail(args.request_id)
+            if not trail:
+                print("无审计记录。")
+                return 1
+            for entry in trail:
+                print(f"{entry['at']}  {entry['event']}  "
+                      f"{entry['actor']}  {entry['detail']}")
         else:
             req = gate.decide(args.request_id,
                               approve=args.command == "approve",

@@ -1,0 +1,1 @@
+{"auto_approve":{"denied_prefixes":["config/"],"enabled":true,"max_bytes":65536,"rate_limit":20,"rate_window_seconds":3600}}

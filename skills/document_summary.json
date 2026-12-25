@@ -1,0 +1,12 @@
+{
+  "name": "document_summary",
+  "title": "文档摘要",
+  "description": "只读读取指定文档并生成摘要要点，产出经审计员复核后沉淀记忆。",
+  "triggers": ["文档摘要", "总结文档", "摘要一下", "概括文档"],
+  "capabilities": ["project.read", "memory.read", "task.summarize", "task.review"],
+  "parameters": {"path": "README.md"},
+  "steps": [
+    {"title": "读取文档", "tool_id": "project.read_text", "arguments": {"path": "{path}"}}
+  ],
+  "acceptance": ["文档内容成功读取", "摘要基于原文不编造", "审计员复核 PASS"]
+}

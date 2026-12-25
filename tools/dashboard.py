@@ -195,6 +195,17 @@ def collect_agents(data_dir: Path,
 
 
 
+def collect_skills(skills_dir: Path | None = None) -> dict:
+    """Skill packages for the dashboard; invalid packs degrade to note."""
+    try:
+        from xg_platform.skills import load_skills
+        skills = load_skills(skills_dir)
+    except Exception as exc:  # invalid pack: show, never crash
+        return {"skills": [], "error": type(exc).__name__}
+    return {"skills": [s.to_dict() for s in sorted(
+        skills.values(), key=lambda item: item.name)], "error": None}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -205,6 +216,7 @@ def collect_dashboard(data_dir: Path | None = None,
                 audit_db = str(data_dir / name)
                 break
     return {
+        "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
         "status": collect_status(audit_db),
@@ -582,6 +594,29 @@ def _agents_section(agents: dict) -> str:
 
 
 
+def _skills_section(skills_data: dict) -> str:
+    head = '<section class="card"><h2>智能体技能 SKILLS</h2>'
+    if skills_data.get("error"):
+        return (head + '<p class="empty">技能包校验失败'
+                f'（{_esc(skills_data["error"])}），'
+                '用 tools/skills.py list 查看详情。</p></section>')
+    skills = skills_data.get("skills") or []
+    if not skills:
+        return (head + '<p class="empty">暂无技能包'
+                '（skills/ 目录为空）。</p></section>')
+    rows = "".join(
+        "<tr>"
+        f"<td>{_esc(s['title'])}<br><code>{_esc(s['name'])}</code></td>"
+        f"<td>{_esc(s['description'])}</td>"
+        f"<td>{_esc('/'.join(s['triggers']))}</td>"
+        f"<td>{len(s['steps'])} 步</td>"
+        f"<td>{_esc(', '.join(s['capabilities']))}</td></tr>"
+        for s in skills)
+    return (head + '<div class="tablewrap"><table><tr><th>技能</th>'
+            "<th>描述</th><th>触发词</th><th>步骤</th><th>能力</th></tr>"
+            + rows + "</table></div></section>")
+
+
 def _audit_section(audit: dict) -> str:
     head = '<section class="card"><h2>最近审计</h2>'
     if not audit.get("database"):
@@ -704,6 +739,7 @@ def render_html(dashboard: dict) -> str:
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
         + _agents_section(dashboard["agents"])
+        + _skills_section(dashboard.get("skills") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])
