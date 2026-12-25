@@ -27,7 +27,8 @@ def _load_dashboard():
 
 dashboard = _load_dashboard()
 
-EXTERNAL_MARKERS = ("<script", "<link", "src=", "href=", "@import",
+# Inline <script> (clock) is allowed; external references are not.
+EXTERNAL_MARKERS = ("<link", "src=", "href=", "@import",
                     "url(", "http://", "https://cdn", "fonts.")
 
 
@@ -50,7 +51,9 @@ class DashboardTests(unittest.TestCase):
                        "生产 Listener", "未启动", "SCM",
                        "模型 provider", "OKX 只读骨架",
                        "模拟账户", "未启用", "策略回测对比", "暂无数据",
-                       "最近审计", "暂无审计", "非实盘", "生成时间"):
+                       "最近审计", "暂无审计", "非实盘", "生成时间",
+                       "COMMAND DECK", "测试基线 TESTS", "模拟权益",
+                       "审计记录 AUDIT", 'id="clock"'):
             self.assertIn(marker, page)
 
     def test_no_external_resources(self):

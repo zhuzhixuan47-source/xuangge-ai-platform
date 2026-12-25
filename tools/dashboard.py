@@ -5,8 +5,8 @@
     python3 tools/dashboard.py            (Linux)
     py tools\\dashboard.py --output data\\dashboard.html
 
-Writes one self-contained HTML file (inline CSS/SVG only: no CDN, no
-fonts, no scripts, no server) to ``data/dashboard.html`` by default and
+Writes one self-contained HTML file (inline CSS/SVG/JS only: no CDN, no
+fonts, no external scripts, no server) to ``data/dashboard.html`` by default and
 prints its path; open it in any browser, offline. Content: platform
 status (reusing ``platform_status.collect_status``), paper-trading
 accounts from ``data/paper_trading/*.json``, multi-strategy backtest
@@ -133,8 +133,19 @@ def collect_dashboard(data_dir: Path | None = None,
 
 
 # ------------------------------------------------------------------- svg
-def price_curve_svg(candles, width: int = 720, height: int = 180) -> str:
-    """Pure inline SVG polyline of close prices (downsampled)."""
+def _sparkline(values, width=120, height=28):
+    vals=[float(v) for v in values if v is not None]
+    if len(vals)<2: return ""
+    lo,hi=min(vals),max(vals); span=(hi-lo) or 1.0
+    pts=" ".join(f"{i*(width-4)/(len(vals)-1)+2:.1f},{2+(hi-v)/span*(height-4):.1f}" for i,v in enumerate(vals))
+    color="#00ffa3" if vals[-1]>=vals[0] else "#ff4d6d"
+    return (f'<svg class="spark" viewBox="0 0 {width} {height}" aria-hidden="true">'
+            f'<polyline fill="none" stroke="{color}" stroke-opacity=".35" stroke-width="4" points="{pts}"/>'
+            f'<polyline fill="none" stroke="{color}" stroke-width="1.6" points="{pts}"/></svg>')
+
+
+def price_curve_svg(candles, width: int = 720, height: int = 200) -> str:
+    """Inline SVG price curve: grid, gradient-look fill, glowing stroke."""
     closes = [c.close for c in candles]
     if len(closes) < 2:
         return ""
@@ -144,56 +155,135 @@ def price_curve_svg(candles, width: int = 720, height: int = 180) -> str:
         points.append(closes[-1])
     lo, hi = min(points), max(points)
     span = (hi - lo) or 1.0
-    pad = 6
+    pad, bottom = 8, 18
     coords = []
     for i, value in enumerate(points):
         x = pad + i * (width - 2 * pad) / (len(points) - 1)
-        y = pad + (hi - value) / span * (height - 2 * pad - 14)
-        coords.append(f"{x:.1f},{y:.1f}")
-    color = "#3fb950" if closes[-1] >= closes[0] else "#f85149"
+        y = pad + (hi - value) / span * (height - pad - bottom)
+        coords.append((x, y))
+    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    up = closes[-1] >= closes[0]
+    color = "#00ffa3" if up else "#ff4d6d"
+    grid = "".join(
+        f'<line x1="{pad}" x2="{width-pad}" y1="{pad+i*(height-pad-bottom)/4:.1f}" '
+        f'y2="{pad+i*(height-pad-bottom)/4:.1f}" class="gridline"/>'
+        for i in range(5))
+    area = (f"{pad},{height-bottom} " + pts +
+            f" {width-pad},{height-bottom}")
+    lx, ly = coords[-1]
     return (
-        f'<svg viewBox="0 0 {width} {height}" role="img" '
-        f'aria-label="价格曲线">'
-        f'<polyline fill="none" stroke="{color}" stroke-width="1.6" '
-        f'points="{" ".join(coords)}"/>'
-        f'<text x="{pad}" y="{height - 2}" class="svg-label">'
+        f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="价格曲线">{grid}'
+        f'<polygon fill="{color}" fill-opacity=".14" points="{area}"/>'
+        f'<polygon fill="{color}" fill-opacity=".06" points="{area}"/>'
+        f'<polyline fill="none" stroke="{color}" stroke-opacity=".30" '
+        f'stroke-width="5" points="{pts}"/>'
+        f'<polyline fill="none" stroke="{color}" stroke-width="1.8" '
+        f'points="{pts}"/>'
+        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3.5" fill="{color}"/>'
+        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="8" fill="none" '
+        f'stroke="{color}" stroke-opacity=".5"/>'
+        f'<text x="{pad}" y="{height - 4}" class="svg-label">'
         f'首 {_num(closes[0])} · 末 {_num(closes[-1])} · '
         f'高 {_num(hi)} · 低 {_num(lo)}</text></svg>')
 
 
 # ----------------------------------------------------------------- html
 _CSS = """
-:root{color-scheme:dark}
+:root{color-scheme:dark;--cyan:#00e5ff;--violet:#8b5cff;--green:#00ffa3;
+--red:#ff4d6d;--amber:#ffb020;--ink:#d7f3ff;--dim:#7d93ad}
 *{box-sizing:border-box}
-body{margin:0;background:#0d1117;color:#e6edf3;
- font-family:system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
-main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
-h1{font-size:24px;margin:0 0 4px}
-h2{font-size:17px;margin:0 0 12px;color:#79c0ff}
-.sub{color:#8b949e;font-size:13px;margin-bottom:20px}
-.card{background:#161b22;border:1px solid #30363d;border-radius:10px;
- padding:16px 18px;margin-bottom:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
- gap:12px}
-.kv{background:#0d1117;border:1px solid #21262d;border-radius:8px;
- padding:10px 12px}
-.kv .k{color:#8b949e;font-size:12px}
-.kv .v{font-size:16px;margin-top:2px;word-break:break-all}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:6px 8px;text-align:right;border-bottom:1px solid #21262d}
+body{margin:0;color:var(--ink);min-height:100vh;
+ font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;
+ background:
+  radial-gradient(900px 500px at 15% -10%,rgba(0,229,255,.20),transparent 60%),
+  radial-gradient(900px 600px at 90% 0%,rgba(139,92,255,.22),transparent 60%),
+  radial-gradient(700px 500px at 50% 115%,rgba(0,255,163,.10),transparent 60%),
+  linear-gradient(180deg,#02040d,#040918 45%,#02040d)}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.5;
+ background:linear-gradient(rgba(0,229,255,.05) 1px,transparent 1px),
+ linear-gradient(90deg,rgba(0,229,255,.05) 1px,transparent 1px);
+ background-size:44px 44px;
+ -webkit-mask-image:radial-gradient(ellipse at 50% 0%,#000 30%,transparent 85%);
+ mask-image:radial-gradient(ellipse at 50% 0%,#000 30%,transparent 85%)}
+main{position:relative;max-width:1100px;margin:0 auto;padding:22px 16px 48px}
+header{display:flex;flex-wrap:wrap;gap:14px;align-items:center;
+ justify-content:space-between;padding:18px 20px;margin-bottom:16px}
+h1{font-size:clamp(20px,4vw,30px);margin:0;letter-spacing:.06em;
+ background:linear-gradient(90deg,#fff,var(--cyan) 55%,var(--violet));
+ -webkit-background-clip:text;background-clip:text;color:transparent;
+ text-shadow:0 0 32px rgba(0,229,255,.25)}
+.eyebrow{color:var(--cyan);font-size:11px;letter-spacing:.42em;margin-bottom:6px}
+.sub{color:var(--dim);font-size:13px;margin-top:6px}
+.clock{font-family:Consolas,"Courier New",monospace;font-size:clamp(20px,4vw,30px);
+ color:var(--cyan);text-shadow:0 0 18px rgba(0,229,255,.8);text-align:right}
+.clock small{display:block;font-size:11px;color:var(--dim);letter-spacing:.3em}
+.lights{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.light{display:inline-flex;align-items:center;gap:7px;font-size:12px;
+ padding:5px 11px;border:1px solid rgba(0,229,255,.25);border-radius:999px;
+ background:rgba(6,20,40,.55);color:var(--dim)}
+.dot{width:8px;height:8px;border-radius:50%;background:#44566e}
+.dot.on{background:var(--green);box-shadow:0 0 10px var(--green);
+ animation:pulse 1.8s ease-in-out infinite}
+.dot.warn{background:var(--amber);box-shadow:0 0 10px var(--amber);
+ animation:pulse 2.6s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.card{position:relative;margin-bottom:16px;padding:18px 20px;border-radius:14px;
+ background:linear-gradient(160deg,rgba(16,34,64,.72),rgba(6,12,28,.78));
+ border:1px solid rgba(0,229,255,.22);backdrop-filter:blur(10px);
+ box-shadow:0 0 0 1px rgba(139,92,255,.08),0 18px 44px rgba(0,0,0,.5),
+  inset 0 1px 0 rgba(255,255,255,.06)}
+.card::before,.card::after{content:"";position:absolute;width:18px;height:18px;
+ border:2px solid var(--cyan);opacity:.85}
+.card::before{top:-2px;left:-2px;border-right:0;border-bottom:0;border-radius:14px 0 0 0}
+.card::after{bottom:-2px;right:-2px;border-left:0;border-top:0;border-radius:0 0 14px 0}
+h2{font-size:16px;margin:0 0 14px;letter-spacing:.18em;color:#fff}
+h2::before{content:"▸ ";color:var(--cyan);text-shadow:0 0 10px var(--cyan)}
+h3{font-size:14px;color:var(--cyan);letter-spacing:.08em;margin:16px 0 6px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+ gap:12px;margin-bottom:16px}
+.kpi{padding:16px 18px;border-radius:14px;position:relative;overflow:hidden;
+ background:linear-gradient(160deg,rgba(0,229,255,.14),rgba(139,92,255,.10) 60%,rgba(6,12,28,.7));
+ border:1px solid rgba(0,229,255,.35);
+ box-shadow:0 0 24px rgba(0,229,255,.12),inset 0 1px 0 rgba(255,255,255,.08)}
+.kpi .k{color:var(--dim);font-size:11px;letter-spacing:.28em}
+.kpi .v{font-family:Consolas,"Courier New",monospace;
+ font-size:clamp(24px,4vw,34px);margin:6px 0 2px;color:#fff;
+ text-shadow:0 0 16px rgba(0,229,255,.75)}
+.kpi .d{color:var(--dim);font-size:12px}
+.spark{width:100%;height:28px;display:block;margin-top:6px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.kv{background:rgba(3,10,24,.6);border:1px solid rgba(0,229,255,.16);
+ border-radius:10px;padding:11px 13px}
+.kv .k{color:var(--dim);font-size:11px;letter-spacing:.22em}
+.kv .v{font-size:15px;margin-top:4px;word-break:break-all}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px;
+ font-family:Consolas,"Courier New",monospace}
+th,td{padding:8px 9px;text-align:right;white-space:nowrap;
+ border-bottom:1px solid rgba(0,229,255,.12)}
 th:first-child,td:first-child{text-align:left}
-th{color:#8b949e;font-weight:600}
-.pos{color:#3fb950}.neg{color:#f85149}
-.badge{font-size:12px;padding:1px 8px;border-radius:999px;
- border:1px solid #30363d}
-.badge-on{color:#3fb950;border-color:#238636}
-.badge-off{color:#8b949e}
-.empty{color:#8b949e;font-size:14px}
-.note{color:#d29922;font-size:13px}
-svg{width:100%;height:auto;display:block;margin-top:8px}
-.svg-label{fill:#8b949e;font-size:11px}
-code{color:#a5d6ff;font-size:12px}
-footer{color:#8b949e;font-size:12px;text-align:center;margin-top:24px}
+th{color:var(--cyan);font-size:11px;letter-spacing:.18em;font-weight:600;
+ border-bottom:1px solid rgba(0,229,255,.4)}
+tbody tr:hover{background:rgba(0,229,255,.06)}
+.pos{color:var(--green);text-shadow:0 0 10px rgba(0,255,163,.65)}
+.neg{color:var(--red);text-shadow:0 0 10px rgba(255,77,109,.65)}
+.badge{font-size:12px;padding:2px 10px;border-radius:999px;border:1px solid}
+.badge-on{color:var(--green);border-color:rgba(0,255,163,.55);
+ box-shadow:0 0 12px rgba(0,255,163,.25)}
+.badge-off{color:var(--dim);border-color:rgba(125,147,173,.4)}
+.empty{color:var(--dim);font-size:14px}
+.note{color:var(--amber)}
+svg.chart{width:100%;height:auto;display:block;margin-top:10px;
+ background:rgba(2,8,20,.55);border:1px solid rgba(0,229,255,.18);
+ border-radius:10px}
+.gridline{stroke:rgba(0,229,255,.14);stroke-width:1}
+.svg-label{fill:var(--dim);font-size:11px;font-family:Consolas,monospace}
+code{color:#7df3ff;font-size:12px}
+footer{color:var(--dim);font-size:12px;text-align:center;margin-top:26px;
+ letter-spacing:.14em}
+@media(max-width:640px){main{padding:14px 10px 36px}.card{padding:14px}
+ header{padding:14px}.clock{text-align:left}}
 """
 
 
@@ -284,9 +374,9 @@ def _paper_section(accounts: list[dict]) -> str:
                 f"<td>{_num(p['liquidation_price'])}</td></tr>"
                 for p in s["positions"])
             block += (
-                "<table><tr><th>持仓</th><th>数量</th><th>均价</th>"
+                "<div class=\"tablewrap\"><table><tr><th>持仓</th><th>数量</th><th>均价</th>"
                 "<th>标记价</th><th>杠杆</th><th>未实现盈亏</th>"
-                "<th>强平价估算</th></tr>" + rows + "</table>")
+                "<th>强平价估算</th></tr>" + rows + "</table></div>")
         else:
             block += '<p class="empty">当前无持仓。</p>'
         blocks.append(block)
@@ -325,9 +415,9 @@ def _backtest_section(backtests: list[dict]) -> str:
             f"（名义约 {_num(TARGET_NOTIONAL, 0)}）</h3>"
             f'<p class="empty">来源 {_esc(meta.get("source"))} · '
             f'抓取于 {_esc(meta.get("fetched_at"))}</p>'
-            "<table><tr><th>策略</th><th>收益</th><th>最大回撤</th>"
+            "<div class=\"tablewrap\"><table><tr><th>策略</th><th>收益</th><th>最大回撤</th>"
             "<th>交易数</th><th>胜率</th><th>手续费</th><th>风控拒绝</th>"
-            "<th>期末权益</th></tr>" + rows + "</table>"
+            "<th>期末权益</th></tr>" + rows + "</table></div>"
             + price_curve_svg(entry["candles"]))
     return head + "".join(blocks) + "</section>"
 
@@ -346,8 +436,93 @@ def _audit_section(audit: dict) -> str:
         for r in audit.get("recent", []))
     return (head + f'<p class="empty">共 {audit.get("total_rows")} 行，'
             '最近 5 条：</p>'
-            "<table><tr><th>时间</th><th>智能体</th><th>工具</th>"
-            "<th>状态</th></tr>" + rows + "</table></section>")
+            "<div class=\"tablewrap\"><table><tr><th>时间</th><th>智能体</th><th>工具</th>"
+            "<th>状态</th></tr>" + rows + "</table></div></section>")
+
+
+
+def _light(label: str, state: str) -> str:
+    return (f'<span class="light"><span class="dot {state}"></span>'
+            f'{_esc(label)}</span>')
+
+
+def _header(dashboard: dict) -> str:
+    comp = dashboard["status"]["components"]
+    lights = "".join([
+        _light("Guardian " + ("齐全" if comp["guardian"]["modules_present"]
+                              else "缺失"),
+               "on" if comp["guardian"]["modules_present"] else "warn"),
+        _light("Listener 未启动", ""),
+        _light("SCM 未安装", ""),
+        _light("模型 provider " + ("已启用" if
+               comp["model_provider"]["transport_enabled"] else "未启用"),
+               "on" if comp["model_provider"]["transport_enabled"] else ""),
+        _light("OKX 只读 " + ("已启用" if
+               comp["okx_readonly"]["transport_enabled"] else "未启用"),
+               "on" if comp["okx_readonly"]["transport_enabled"] else ""),
+    ])
+    return (
+        '<header class="card"><div>'
+        '<div class="eyebrow">XG PLATFORM · COMMAND DECK</div>'
+        "<h1>轩哥AI智能体平台 · 本地仪表盘</h1>"
+        f'<div class="sub">生成时间 {_esc(dashboard["generated_at"])}'
+        " · 本地静态文件，离线可开 · "
+        '<span class="note">全部为模拟/纸面状态，非实盘，'
+        "不构成投资建议</span></div>"
+        f'<div class="lights">{lights}</div></div>'
+        '<div class="clock"><span id="clock">--:--:--</span>'
+        "<small>LOCAL TIME</small></div></header>")
+
+
+def _kpi_section(dashboard: dict) -> str:
+    status = dashboard["status"]
+    cards = [
+        ("测试基线 TESTS",
+         f"{status['tests']['static_test_count']}",
+         _esc(status["tests"]["last_recorded_windows_baseline"]
+              or "无记录"), ""),
+    ]
+    accounts = [a for a in dashboard["paper_accounts"] if "status" in a]
+    if accounts:
+        equity = sum(a["status"]["equity"] for a in accounts)
+        initial = sum(a["status"]["initial_cash"] for a in accounts)
+        pnl = equity - initial
+        cards.append(("模拟权益 EQUITY", _num(equity),
+                      f"总盈亏 {_num(pnl)}", ""))
+    else:
+        cards.append(("模拟权益 EQUITY", "未启用",
+                      "paper trading 待启用", ""))
+    for entry in dashboard["backtests"]:
+        if "rows" not in entry:
+            continue
+        meta = entry["meta"]
+        best = max(entry["rows"], key=lambda r: r["total_return_pct"])
+        closes = [c.close for c in entry["candles"]]
+        step = max(1, len(closes) // 60)
+        cards.append((
+            f"{meta.get('inst_id') or entry['file']} 最佳策略",
+            f"{best['total_return_pct']:+.2f}%",
+            _esc(best["strategy"]) + " · 模拟回测",
+            _sparkline(closes[::step])))
+    audit = status["audit"]
+    cards.append(("审计记录 AUDIT",
+                  str(audit.get("total_rows") or 0),
+                  "工具审计总行数", ""))
+    return '<section class="kpis">' + "".join(
+        f'<div class="kpi"><div class="k">{_esc(k)}</div>'
+        f'<div class="v">{v}</div><div class="d">{d}</div>{spark}</div>'
+        for k, v, d, spark in cards) + "</section>"
+
+
+_JS = """
+<script>
+(function(){var el=document.getElementById('clock');
+function tick(){var d=new Date();
+el.textContent=[d.getHours(),d.getMinutes(),d.getSeconds()]
+.map(function(n){return String(n).padStart(2,'0')}).join(':');}
+tick();setInterval(tick,1000);})();
+</script>
+"""
 
 
 def render_html(dashboard: dict) -> str:
@@ -358,18 +533,16 @@ def render_html(dashboard: dict) -> str:
         'initial-scale=1">'
         "<title>轩哥AI智能体平台 · 本地仪表盘</title>"
         f"<style>{_CSS}</style></head><body><main>"
-        "<h1>轩哥AI智能体平台 · 本地仪表盘</h1>"
-        f'<div class="sub">生成时间 {_esc(dashboard["generated_at"])}'
-        " · 本地静态文件，离线可开 · "
-        '<span class="note">全部为模拟/纸面状态，非实盘，'
-        "不构成投资建议</span></div>"
+        + _header(dashboard)
+        + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])
         + "<footer>轩哥AI智能体平台 · tools/dashboard.py 生成 · "
           "历史模拟不代表未来收益</footer>"
-        "</main></body></html>\n")
+        + _JS
+        + "</main></body></html>\n")
 
 
 def generate(data_dir: Path | None = None,
