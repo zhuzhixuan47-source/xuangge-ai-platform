@@ -56,7 +56,8 @@ class DashboardTests(unittest.TestCase):
                        "审计记录 AUDIT", 'id="clock"',
                        "智能体指挥区", "总经理", "审计员",
                        "记忆条数", "待审批写请求", "最近任务",
-                       "智能体记忆 MEMORY", "待审批 APPROVALS"):
+                       "智能体记忆 MEMORY", "待审批 APPROVALS",
+                       "知识库 KNOWLEDGE", "知识库尚为空"):
             self.assertIn(marker, page)
 
     def test_no_external_resources(self):

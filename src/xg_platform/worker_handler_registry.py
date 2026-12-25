@@ -12,6 +12,7 @@ STATIC_HANDLER_REGISTRY = MappingProxyType({
     "xg_platform.extended_readonly_handlers:git_status": ("xg_platform.extended_readonly_handlers", "git_status"),
     "xg_platform.extended_readonly_handlers:system_info": ("xg_platform.extended_readonly_handlers", "system_info"),
     "xg_platform.write_approval:execute_approved_write": ("xg_platform.write_approval", "execute_approved_write"),
+    "xg_platform.web_fetch:web_fetch": ("xg_platform.web_fetch", "web_fetch"),
     "tests.worker_handlers:return_text": ("tests.worker_handlers", "return_text"),
     "tests.worker_handlers:write_stdout_noise": ("tests.worker_handlers", "write_stdout_noise"),
     "tests.worker_handlers:too_slow": ("tests.worker_handlers", "too_slow"),

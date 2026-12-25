@@ -37,6 +37,8 @@ READONLY_TOOL_IDS = frozenset({
     "project.git_status",
     "project.system_info",
 })
+WEB_CAPABILITY = "web.read"
+WEB_TOOL_IDS = frozenset({"web.fetch"})
 WRITE_CAPABILITY = "project.write"
 WRITE_TOOL_IDS = frozenset({"project.write_text"})
 READONLY_CAPABILITY = "project.read"
@@ -48,10 +50,11 @@ _TOOL_CAPABILITIES = {tool: READONLY_CAPABILITY for tool in READONLY_TOOL_IDS}
 _TOOL_CAPABILITIES.update({tool: OKX_CAPABILITY for tool in OKX_TOOL_IDS})
 _TOOL_CAPABILITIES.update({tool: PAPER_CAPABILITY for tool in PAPER_TOOL_IDS})
 _TOOL_CAPABILITIES.update({tool: WRITE_CAPABILITY for tool in WRITE_TOOL_IDS})
+_TOOL_CAPABILITIES.update({tool: WEB_CAPABILITY for tool in WEB_TOOL_IDS})
 # Paper tools are simulated (local virtual account only), never read_only
 # in disguise and never a real write path.
 _TOOL_RISKS = {tool: "read_only"
-               for tool in READONLY_TOOL_IDS | OKX_TOOL_IDS}
+               for tool in READONLY_TOOL_IDS | OKX_TOOL_IDS | WEB_TOOL_IDS}
 _TOOL_RISKS.update({tool: "simulated" for tool in PAPER_TOOL_IDS})
 _TOOL_RISKS.update({tool: "write_approved" for tool in WRITE_TOOL_IDS})
 
@@ -122,6 +125,9 @@ class SubprocessReadOnlyExecutor:
             raise WorkerError("handler is not in the static registry")
         env = {k: os.environ[k] for k in
                ("SystemRoot", "WINDIR", "PATH", "TEMP", "TMP") if k in os.environ}
+        # Explicit web.fetch enable flag only; no credentials pass through.
+        if os.environ.get("XG_ENABLE_WEB_FETCH") == "1":
+            env["XG_ENABLE_WEB_FETCH"] = "1"
         try:
             proc = subprocess.run(
                 [sys.executable, str(self._entry), handler_id,
@@ -175,16 +181,30 @@ _PAPER_SPECS = (
 )
 
 
+_WEB_HANDLERS = {
+    "web.fetch": HandlerRef("xg_platform.web_fetch", "web_fetch"),
+}
+_WEB_SPECS = (
+    ToolSpec("web.fetch",
+             "Fetch an allowlisted public web page as text (HTTPS GET "
+             "only, SSRF-protected; transport disabled by default)",
+             WEB_CAPABILITY, "read_only", {"url": "string"},
+             max_output_chars=64_000, timeout_seconds=20),
+)
+
+
 def create_offline_readonly_tool_gateway(
         *, audit_database: str | Path, agents: dict[str, Agent],
         enable_okx_readonly: bool = False,
         enable_paper_trading: bool = False,
-        enable_write_approval: bool = False) -> ToolGateway:
-    """OKX/paper/write tools register only when explicitly enabled."""
+        enable_write_approval: bool = False,
+        enable_web_fetch: bool = False) -> ToolGateway:
+    """OKX/paper/write/web tools register only when explicitly enabled."""
     root = Path(__file__).resolve().parents[2]
     specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ()) \
         + (_PAPER_SPECS if enable_paper_trading else ()) \
-        + (_WRITE_SPECS if enable_write_approval else ())
+        + (_WRITE_SPECS if enable_write_approval else ()) \
+        + (_WEB_SPECS if enable_web_fetch else ())
     handlers = dict(_PROJECT_HANDLERS)
     if enable_okx_readonly:
         handlers.update(_OKX_HANDLERS)
@@ -192,6 +212,8 @@ def create_offline_readonly_tool_gateway(
         handlers.update(_PAPER_HANDLERS)
     if enable_write_approval:
         handlers.update(_WRITE_HANDLERS)
+    if enable_web_fetch:
+        handlers.update(_WEB_HANDLERS)
     return ToolGateway(
         specs, handlers, audit_database,
         agents=agents, import_root=root,
@@ -221,7 +243,8 @@ class ReadOnlyAgentLoop:
                  model_gateway: OfflineModelGateway | None = None,
                  enable_okx_readonly: bool = False,
                  enable_paper_trading: bool = False,
-                 enable_write_approval: bool = False):
+                 enable_write_approval: bool = False,
+                 enable_web_fetch: bool = False):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
@@ -233,6 +256,9 @@ class ReadOnlyAgentLoop:
         # Writes need three gates: this flag, gateway registration, and a
         # human-approved unexpired queue request checked by the handler.
         self.enable_write_approval = enable_write_approval is True
+        # Web fetch needs this flag + gateway registration + handler
+        # transport enable (env/config); default all off.
+        self.enable_web_fetch = enable_web_fetch is True
 
     def run(self, *, agent_id: str, task_id: str, goal: str, tool_id: str,
             arguments: dict[str, Any],
@@ -254,6 +280,9 @@ class ReadOnlyAgentLoop:
         if tool_id in PAPER_TOOL_IDS and not self.enable_paper_trading:
             return blocked("blocked_paper_not_enabled",
                            "paper.trade 默认禁用，需显式开启后才能模拟交易。")
+        if tool_id in WEB_TOOL_IDS and not self.enable_web_fetch:
+            return blocked("blocked_web_not_enabled",
+                           "web.fetch 默认禁用，需显式开启后才能抓取网页。")
         if tool_id in WRITE_TOOL_IDS and not self.enable_write_approval:
             return blocked("blocked_write_not_enabled",
                            "project.write_text 默认禁用；启用后仍需人工审批批准。")

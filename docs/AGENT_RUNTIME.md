@@ -76,3 +76,9 @@
 - 自主循环：Mock 规划器按连接词分解子任务 → 逐个经对话/复合服务执行（ticket/审计/成本门控不变，写意图仍拦截）→ 每步评估决定 continue/adjust（换表述重试）/complete/fail；步数与成本预算执行前硬检查，超限自动停并上报，绝不无界循环；每步最低模拟记账保证预算收敛。
 - 完成判定：审计员规则复核（步骤成功 + 审计记录 + 验收标记须出现在产出中），验收失败不标记完成、不沉淀记忆；完成才沉淀经验记忆。已完成目标不可重跑，失败/超限/验收失败可调预算重跑。
 - CLI：`py tools\goals.py create --title .. --description .. --accept 标记 --max-steps 10 --max-cost 0.10` / `list` / `run <id>` / `status <id>`；仪表盘新增「自主目标 GOALS」区与 KPI 卡。
+
+## 网页只读工具 + 知识库（2026-12-25，零成本、智能体主线）
+- `web_fetch.WebFetcher` + 工具 `web.fetch`（能力 `web.read`，已授予 global_intelligence/engineering 但 agent 默认禁用）：仅 HTTPS GET、域名 allowlist（`config/web_fetch.json`，默认 docs.python.org/www.okx.com/developer.mozilla.org）、禁止 userinfo/非 443 端口/IP 字面量/localhost 与内网后缀、DNS 解析逐 IP 拒绝私网/环回/链路本地/保留/组播（SSRF 防护）、重定向逐跳重新校验、响应大小（默认 512KB）/超时（10s）上限、仅文本类 Content-Type、HTML 转文本摘要（脚本/样式丢弃）。transport 与 resolver 可注入，测试全离线 Mock；DNS 校验与连接间 TOCTOU 为残余风险，allowlist 收窄暴露面。
+- 三层门控默认全关：闭环 `enable_web_fetch` + 网关注册显式开启 + handler transport 需 `XG_ENABLE_WEB_FETCH=1` 或 `config/web_fetch.json` 中 `enabled: true`；未开启时静态校验后 fail-closed 返回 `not_enabled`，不发请求。对话入口 `py tools\agent_chat.py --enable-web-fetch 抓取 <URL>` 显式开启会话级 web.read，抓取成功自动沉淀知识库。
+- `knowledge_base.KnowledgeBase`：SQLite `data/knowledge.sqlite3`，抓取/文档内容入库（标题/来源 URL 或文档标签/来源类型/摘要/抓取时间/内容哈希去重），FTS5 全文检索（不可用自动降级 LIKE），结果带来源标注。对话入口 `/knowledge [关键词]` 检索、「根据知识库…」自然语言引用来源回答（本地检索不联网）；管理 CLI `py tools\knowledge.py list|search|add-file|fetch --enable`（add-file 仅仓库内文本，fetch 无 --enable 拒绝）。
+- 仪表盘新增「知识库 KNOWLEDGE」区与 KPI 卡（条目数/FTS 状态/最近条目来源），缺失/损坏优雅降级。

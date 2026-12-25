@@ -42,12 +42,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="agents registry (default: config/agents.json)")
     parser.add_argument("--no-session-executor", action="store_true",
                         help="不启用会话级只读执行器（只规划）")
+    parser.add_argument("--enable-web-fetch", action="store_true",
+                        help="显式开启 web.fetch（allowlist+SSRF 防护；"
+                             "handler 仍需 XG_ENABLE_WEB_FETCH=1 或 "
+                             "config/web_fetch.json enabled）")
     args = parser.parse_args(argv)
     service = build_chat_service(
         root=ROOT,
         data_dir=Path(args.data_dir) if args.data_dir else None,
         registry_path=Path(args.registry) if args.registry else None,
-        enable_session_executor=not args.no_session_executor)
+        enable_session_executor=not args.no_session_executor,
+        enable_web_fetch=args.enable_web_fetch)
 
     task = " ".join(args.task).strip()
     if task:

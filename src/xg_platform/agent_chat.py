@@ -29,6 +29,7 @@ from .agent_core import (
 )
 from .agent_runtime import AgentRuntime, SafePlanningAgent
 from .agent_scheduler import AgentScheduler, ScheduledJob
+from .knowledge_base import KnowledgeBase
 from .orchestrator import DOMAIN_AGENT
 from .readonly_agent_loop import (
     ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
@@ -60,6 +61,10 @@ _DIR_RE = re.compile(
     r"(?<![\w.-])((?:src|tests|docs|config|tools|data)"
     r"(?:/[A-Za-z0-9_-]+)*/?)(?![\w.-])")
 _QUOTED_RE = re.compile(r"[「\"'“]([^」\"'”]{1,120})[」\"'”]")
+_URL_RE = re.compile(r"https://[^\s，。；;）)]+")
+_KNOWLEDGE_WORDS = ("知识库", "查资料", "查一下资料", "根据资料",
+                    "根据知识", "资料里", "知识检索")
+_FETCH_WORDS = ("抓取", "抓一下", "获取网页", "打开网页", "fetch")
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,13 @@ def route_task(text: str) -> RoutedTask:
             "blocked_write",
             "写意图不在对话层自动执行：须提交写请求并经人工审批"
             "（tools/approvals.py），未批准一律不写")
+    url_match = _URL_RE.search(goal)
+    if url_match and any(w in lowered for w in _FETCH_WORDS):
+        return RoutedTask(
+            goal, "intelligence", "global_intelligence", "engineering",
+            "web.fetch", {"url": url_match.group(0)}, "execute",
+            "网页只读抓取（allowlist+SSRF 防护，transport 需显式开启）"
+            "→ 审计员复核")
     for words, domain in ((_QUANT_WORDS, "quant"),
                           (_COMPUTER_WORDS, "computer"),
                           (_BUSINESS_WORDS, "business"),
@@ -295,7 +307,8 @@ class AgentChatService:
 
     def __init__(self, *, root: Path, data_dir: Path,
                  registry_path: Path,
-                 enable_session_executor: bool = True):
+                 enable_session_executor: bool = True,
+                 enable_web_fetch: bool = False):
         self.root = Path(root)
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -308,9 +321,11 @@ class AgentChatService:
             if engineering is not None:
                 # 会话级最小权限覆盖：只读执行，不改持久配置，
                 # 不授予 project.write/okx/paper 任何能力。
+                permissions = ("project.read", "web.read") \
+                    if enable_web_fetch else ("project.read",)
                 self.runtime.agents["engineering"] = replace(
                     engineering, enabled=True,
-                    permissions=("project.read",))
+                    permissions=permissions)
                 self.runtime.handlers["engineering"] = SafePlanningAgent()
                 self.session_executor_enabled = True
         self.memory = AgentMemoryStore(
@@ -319,11 +334,16 @@ class AgentChatService:
             self.data_dir / "coordination_audit.sqlite3")
         self.coordinator = MultiAgentCoordinator(
             self.runtime, self.coord_audit)
+        self.enable_web_fetch = enable_web_fetch is True
         gateway = create_offline_readonly_tool_gateway(
             audit_database=self.data_dir / "tool_audit.sqlite3",
-            agents=self.runtime.agents)
+            agents=self.runtime.agents,
+            enable_web_fetch=self.enable_web_fetch)
         self.loop = ReadOnlyAgentLoop(
-            agent_runtime=self.runtime, tool_gateway=gateway)
+            agent_runtime=self.runtime, tool_gateway=gateway,
+            enable_web_fetch=self.enable_web_fetch)
+        self.knowledge = KnowledgeBase(
+            self.data_dir / "knowledge.sqlite3")
         self.composite = CompositeAgentService(
             runtime=self.runtime, readonly_loop=self.loop,
             memory=self.memory, coordinator=self.coordinator)
@@ -348,6 +368,9 @@ class AgentChatService:
                 "直接说任务（如「查看项目结构」「读取 README.md」"
                 "「搜索包含 Guardian 的文件」），或用 /help 看命令。",
                 "", None)
+        if routed.action != "blocked_write" and any(
+                w in routed.goal for w in _KNOWLEDGE_WORDS):
+            return self._knowledge_reply(routed, task_id, source)
         if routed.action != "execute":
             status = "blocked_write" if routed.action == "blocked_write" \
                 else "planned_not_executable"
@@ -379,6 +402,8 @@ class AgentChatService:
             tool_id=routed.tool_id or "", arguments=routed.arguments,
             executor_agent=routed.executor_agent, tags=["chat"])
         summary = f"{routed.reason}。{result.summary}"
+        if routed.tool_id == "web.fetch" and result.status == "completed":
+            summary += self._ingest_fetch_output(result.output)
         self.tasks.record(
             task_id=task_id, source=source, goal=routed.goal,
             routed_agent=routed.routed_agent,
@@ -391,6 +416,55 @@ class AgentChatService:
             routed.tool_id, result.verdict, summary, result.output,
             result.audit_id,
             recalled_memories=len(result.recalled_memory_ids))
+
+    def _ingest_fetch_output(self, output: str) -> str:
+        """抓取成功则沉淀知识库；not_enabled/解析失败不入库。"""
+        try:
+            payload = json.loads(output)
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(payload, dict) \
+                or payload.get("status") != "fetched" \
+                or not payload.get("text"):
+            return "（transport 未开启，未抓取、未入库）" \
+                if isinstance(payload, dict) and \
+                payload.get("status") == "not_enabled" else ""
+        doc_id = self.knowledge.add(
+            title=payload.get("title", ""),
+            source=payload.get("final_url") or payload.get("url", ""),
+            content=payload["text"], source_type="web",
+            summary=payload.get("summary", ""),
+            fetched_at=payload.get("fetched_at"))
+        return f"已沉淀知识库（doc {doc_id}，来源标注保留）。"
+
+    def _knowledge_reply(self, routed, task_id, source) -> ChatReply:
+        query = routed.goal
+        for word in _KNOWLEDGE_WORDS:
+            query = query.replace(word, " ")
+        query = query.strip(" ：:？?。") or routed.goal
+        hits = self.knowledge.search(query, limit=5)
+        if hits:
+            lines = [f"知识库检索「{query}」命中 {len(hits)} 条："]
+            for index, hit in enumerate(hits, 1):
+                lines.append(
+                    f"{hit.citation(index)}\n  {hit.snippet[:300]}")
+            output = "\n".join(lines)
+            summary = "已根据本地知识库回答并标注来源（未联网）。"
+            status = "completed"
+        else:
+            output = ""
+            summary = ("知识库暂无相关内容。可先用 tools/knowledge.py "
+                       "add-file 入库文档，或显式开启 web.fetch 抓取"
+                       "allowlist 网页后自动沉淀。")
+            status = "completed"
+        self.tasks.record(
+            task_id=task_id, source=source, goal=routed.goal,
+            routed_agent="commander", executor_agent=None,
+            tool_id="knowledge.search", status=status, verdict=None,
+            summary=summary, output=output)
+        return ChatReply(
+            task_id, "knowledge", status, "commander",
+            "knowledge.search", None, summary, output, None)
 
     def _run_skill(self, skill, routed, task_id, source) -> ChatReply:
         params = {}
@@ -451,7 +525,8 @@ class AgentChatService:
         argument = parts[1].strip() if len(parts) > 1 else ""
         if command in ("help", "h", "?"):
             return (
-                "命令：/status 平台与角色状态 · /skills 技能列表 · " "/memory [关键词] 记忆 · "
+                "命令：/status 平台与角色状态 · /skills 技能列表 · "
+                "/knowledge [关键词] 知识库检索 · /memory [关键词] 记忆 · "
                 "/approvals 待审批写请求（只读查看，决定用 "
                 "tools/approvals.py）· /tasks 最近任务 · "
                 "/schedule 定时任务 · /exit 退出\n"
@@ -460,6 +535,8 @@ class AgentChatService:
                 "做一次项目巡检")
         if command == "skills":
             return self._skills_text()
+        if command == "knowledge":
+            return self._knowledge_text(argument)
         if command == "status":
             return self._status_text()
         if command == "memory":
@@ -473,6 +550,24 @@ class AgentChatService:
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _knowledge_text(self, query: str) -> str:
+        if not query:
+            recent = self.knowledge.recent(5)
+            head = (f"知识库共 {self.knowledge.count()} 条"
+                    f"（FTS5 {'可用' if self.knowledge.fts_available else '不可用，LIKE 降级'}），最近：")
+            if not recent:
+                return head + "\n（暂无，用 tools/knowledge.py 入库）"
+            return head + "\n" + "\n".join(
+                f"- {r['title'] or '（无标题）'} — {r['source']} "
+                f"[{r['source_type']}] {r['fetched_at'][:19]}"
+                for r in recent)
+        hits = self.knowledge.search(query, limit=5)
+        if not hits:
+            return f"知识库检索「{query}」无命中。"
+        return f"知识库检索「{query}」命中 {len(hits)} 条：\n" + "\n".join(
+            f"{hit.citation(i)}\n  {hit.snippet[:300]}"
+            for i, hit in enumerate(hits, 1))
 
     def _skills_text(self) -> str:
         if not self.skills:
@@ -506,6 +601,7 @@ class AgentChatService:
             for a in others))
         approvals = pending_approvals(self.data_dir)
         lines.append(f"记忆 {self.memory.count()} 条 · "
+                     f"知识库 {self.knowledge.count()} 条 · "
                      f"任务历史 {self.tasks.count()} 条 · "
                      f"待审批写请求 {approvals['pending']} 条")
         jobs = self.scheduler.list_jobs()
@@ -514,6 +610,7 @@ class AgentChatService:
                      + (f"，下次 {min(j.next_run_at for j in enabled)}"
                         if enabled else ""))
         lines.append("安全门：写操作需人工审批 · OKX/模拟交易未开启 · "
+                     f"web.fetch {'已开启' if self.enable_web_fetch else '未开启'} · "
                      "生产 Listener/SCM 未启动 · Mock 规划器零成本")
         return "\n".join(lines)
 
@@ -580,7 +677,8 @@ class AgentChatService:
 def build_chat_service(*, root: Path | None = None,
                        data_dir: Path | None = None,
                        registry_path: Path | None = None,
-                       enable_session_executor: bool = True
+                       enable_session_executor: bool = True,
+                       enable_web_fetch: bool = False
                        ) -> AgentChatService:
     root = Path(root) if root else ROOT
     return AgentChatService(
@@ -588,4 +686,5 @@ def build_chat_service(*, root: Path | None = None,
         data_dir=Path(data_dir) if data_dir else root / "data",
         registry_path=Path(registry_path) if registry_path
         else root / "config" / "agents.json",
-        enable_session_executor=enable_session_executor)
+        enable_session_executor=enable_session_executor,
+        enable_web_fetch=enable_web_fetch)

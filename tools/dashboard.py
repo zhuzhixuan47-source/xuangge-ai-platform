@@ -222,6 +222,16 @@ def collect_skills(skills_dir: Path | None = None) -> dict:
         skills.values(), key=lambda item: item.name)], "error": None}
 
 
+def collect_knowledge(data_dir: Path) -> dict:
+    """Knowledge base section data; missing/corrupt DB degrades."""
+    try:
+        from xg_platform.knowledge_base import knowledge_stats
+        return knowledge_stats(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "count": 0, "recent": [],
+                "fts_available": None, "error": type(exc).__name__}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -233,6 +243,7 @@ def collect_dashboard(data_dir: Path | None = None,
                 break
     return {
         "goals": collect_goals(data_dir),
+        "knowledge": collect_knowledge(data_dir),
         "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -656,6 +667,33 @@ def _skills_section(skills_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _knowledge_section(knowledge: dict) -> str:
+    head = '<section class="card"><h2>知识库 KNOWLEDGE</h2>'
+    if knowledge.get("error"):
+        return (head + '<p class="note">知识库读取失败'
+                f'（{_esc(knowledge["error"])}）。</p></section>')
+    if not knowledge.get("available"):
+        return (head + '<p class="empty">知识库尚为空。用 '
+                '<code>py tools\\knowledge.py add-file docs\\AGENT_RUNTIME.md</code> '
+                '入库文档，或显式开启 web.fetch 抓取 allowlist 网页'
+                '自动沉淀。</p></section>')
+    fts = "FTS5 全文检索" if knowledge.get("fts_available") \
+        else "LIKE 降级检索"
+    rows = "".join(
+        "<tr>"
+        f"<td>{_esc(r['title'] or '（无标题）')}</td>"
+        f"<td><code>{_esc(r['source'])}</code></td>"
+        f"<td>{_esc(r['source_type'])}</td>"
+        f"<td>{_esc(str(r['fetched_at'])[:19])}</td></tr>"
+        for r in knowledge.get("recent") or [])
+    return (head + f'<p class="empty">共 {knowledge.get("count", 0)} 条'
+            f' · {fts} · web.fetch 默认禁用（allowlist+SSRF 防护）'
+            '，最近条目：</p>'
+            '<div class="tablewrap"><table><tr><th>标题</th>'
+            "<th>来源</th><th>类型</th><th>入库时间</th></tr>"
+            + rows + "</table></div></section>")
+
+
 def _audit_section(audit: dict) -> str:
     head = '<section class="card"><h2>最近审计</h2>'
     if not audit.get("database"):
@@ -747,6 +785,10 @@ def _kpi_section(dashboard: dict) -> str:
                   str(len(goals.get("goals") or [])),
                   "已完成 " + str((goals.get("counts") or {}).get(
                       "completed", 0)) + " 个", ""))
+    knowledge = dashboard.get("knowledge") or {}
+    cards.append(("知识库 KNOWLEDGE",
+                  str(knowledge.get("count", 0)),
+                  "条目 · 来源标注", ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -785,6 +827,7 @@ def render_html(dashboard: dict) -> str:
         + _agents_section(dashboard["agents"])
         + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})
+        + _knowledge_section(dashboard.get("knowledge") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])
