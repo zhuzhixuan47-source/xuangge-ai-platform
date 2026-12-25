@@ -5,6 +5,12 @@ handles. It provides overlapped ConnectNamedPipe acceptance plus byte transport
 for caller-created handles. The caller owns each handle and MUST drain accept
 and channel I/O before teardown. Each operation owns its OVERLAPPED, event and
 buffer until completion has been observed, including after CancelIoEx.
+
+G-10 guardrails: cancel drain is bounded (never INFINITE); the quarantine
+retention list is capped and observable; constructing transport/acceptor
+without a PipeHandleOwner requires the explicit unsafe_without_owner=True
+opt-in, because without an owner lease the caller can close the handle
+while kernel I/O is in flight.
 """
 from __future__ import annotations
 import os
@@ -42,6 +48,7 @@ class Win32OverlappedApi:
         self.ctypes=ctypes; self.wintypes=wintypes
         self.k=ctypes.WinDLL("kernel32",use_last_error=True)
         self._quarantine=[]
+        self._quarantine_overflow=0
         ULONG_PTR = ctypes.c_size_t
         class OVERLAPPED(ctypes.Structure):
             _fields_=[("Internal",ULONG_PTR),("InternalHigh",ULONG_PTR),("Offset",wintypes.DWORD),("OffsetHigh",wintypes.DWORD),("hEvent",wintypes.HANDLE)]
@@ -102,32 +109,68 @@ class Win32OverlappedApi:
         # success or a terminal I/O error means the kernel no longer owns buffers.
         operation["safe_to_close"]=True
         return ok,int(count.value),0 if ok else self.ctypes.get_last_error()
-    def drain_after_cancel(self,handle,operation):
-        # Never free OVERLAPPED/buffer memory while the kernel may still reference it.
-        result=self.wait(operation,INFINITE)
-        if result!=WAIT_OBJECT_0:
-            # Keep OVERLAPPED, event and buffer alive if kernel completion is unknown.
-            operation["safe_to_close"]=False
-            raise NamedPipeError(f"failed to drain cancelled OVERLAPPED operation (wait={result}); operation quarantined")
+    QUARANTINE_CAP=64
+    @property
+    def quarantined_operations(self):
+        return len(self._quarantine)
+    @property
+    def quarantine_overflow(self):
+        return self._quarantine_overflow
+    def _retain_quarantined(self,operation):
+        # Bounded retention (G-10): beyond the cap we still must not free
+        # kernel-referenced memory, so count the overflow observably and
+        # retain; the cap is a maintenance alarm, not a free-list.
+        if len(self._quarantine)>=self.QUARANTINE_CAP:
+            self._quarantine_overflow+=1
+        self._quarantine.append(operation)
+    def drain_after_cancel(self,handle,operation,timeout_seconds=5.0):
+        # Never free OVERLAPPED/buffer memory while the kernel may still
+        # reference it, but never wait INFINITE either (G-10): bounded
+        # slices, then quarantine the operation and raise.
+        if isinstance(timeout_seconds,bool) or not isinstance(timeout_seconds,(int,float)) or timeout_seconds<=0:
+            raise NamedPipeError("overlapped cancel drain timeout must be positive")
+        deadline=time.monotonic()+float(timeout_seconds)
+        while True:
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                operation["safe_to_close"]=False
+                raise NamedPipeError("timed out draining cancelled OVERLAPPED operation; operation quarantined")
+            result=self.wait(operation,max(1,int(min(remaining,0.25)*1000)))
+            if result==WAIT_OBJECT_0:
+                break
+            if result!=WAIT_TIMEOUT:
+                operation["safe_to_close"]=False
+                raise NamedPipeError(f"failed to drain cancelled OVERLAPPED operation (wait={result}); operation quarantined")
         self.result(handle,operation)
         operation["safe_to_close"]=True
     def close_operation(self,operation):
         if not operation.get("safe_to_close",False):
-            self._quarantine.append(operation)
+            self._retain_quarantined(operation)
             raise NamedPipeError("OVERLAPPED operation completion is unknown; event and buffer quarantined")
         if operation["event"] and not self.k.CloseHandle(operation["event"]):
-            self._quarantine.append(operation)
+            self._retain_quarantined(operation)
             raise NamedPipeError(f"CloseHandle(event) failed (winerror={self.ctypes.get_last_error()}); operation quarantined")
 
 class Win32OverlappedPipeTransport:
     """Legacy standalone prototype. Production uses windows_pipe_transport.Win32OverlappedTransport."""
-    def __init__(self, *, api: _OperationApi | None = None, owner=None, clock=time.monotonic, poll_interval=0.05):
+    def __init__(self, *, api: _OperationApi | None = None, owner=None, clock=time.monotonic, poll_interval=0.05, unsafe_without_owner=False, drain_timeout_seconds=5.0):
+        if owner is None and unsafe_without_owner is not True:
+            raise NamedPipeError("legacy overlapped transport requires a PipeHandleOwner or explicit unsafe_without_owner=True")
+        if isinstance(drain_timeout_seconds,bool) or not isinstance(drain_timeout_seconds,(int,float)) or drain_timeout_seconds<=0:
+            raise NamedPipeError("overlapped cancel drain timeout must be positive")
+        self._drain_timeout=float(drain_timeout_seconds)
         self._api=api if api is not None else Win32OverlappedApi()
         self._owner=owner
         self._clock=clock
         if isinstance(poll_interval,bool) or not isinstance(poll_interval,(int,float)) or not 0.001<=poll_interval<=0.25:
             raise NamedPipeError("overlapped poll interval is invalid")
         self._poll=float(poll_interval)
+
+    def _drain(self,handle,op):
+        try:
+            self._api.drain_after_cancel(handle,op,timeout_seconds=self._drain_timeout)
+        except TypeError:
+            self._api.drain_after_cancel(handle,op)
     def _finish(self,handle,op,timeout,cancel_event):
         if not op["immediate"] and not op["pending"]:
             raise NamedPipeError(f"overlapped I/O initiation failed (winerror={op['error']})")
@@ -139,7 +182,7 @@ class Win32OverlappedPipeTransport:
             if cancel_event.is_set() or owner_cancelled or self._clock()>=deadline:
                 cancelled=cancel_event.is_set() or owner_cancelled
                 self._api.cancel(handle,op)
-                self._api.drain_after_cancel(handle,op)
+                self._drain(handle,op)
                 raise NamedPipeError("Named Pipe I/O cancelled" if cancelled else "Named Pipe I/O deadline exceeded")
             remaining=max(0.0,deadline-self._clock())
             wait_ms=max(1,min(int(self._poll*1000),int(remaining*1000)))
@@ -153,10 +196,10 @@ class Win32OverlappedPipeTransport:
                 continue
             if status==WAIT_FAILED:
                 self._api.cancel(handle,op)
-                self._api.drain_after_cancel(handle,op)
+                self._drain(handle,op)
                 raise NamedPipeError("WaitForSingleObject failed while waiting for Pipe I/O")
             self._api.cancel(handle,op)
-            self._api.drain_after_cancel(handle,op)
+            self._drain(handle,op)
             raise NamedPipeError(f"unexpected overlapped wait status {status}")
     def read_some(self,pipe_handle:int,maximum:int,timeout_seconds:float,cancel_event:threading.Event)->bytes:
         if type(pipe_handle) is not int or pipe_handle<=0 or type(maximum) is not int or maximum<=0:
@@ -193,12 +236,23 @@ class Win32OverlappedPipeTransport:
 
 class Win32OverlappedPipeAcceptor:
     """Legacy standalone prototype. Production uses windows_pipe_connection.Win32PipeConnection."""
-    def __init__(self, *, api=None, owner=None, clock=time.monotonic, poll_interval=0.05):
+    def __init__(self, *, api=None, owner=None, clock=time.monotonic, poll_interval=0.05, unsafe_without_owner=False, drain_timeout_seconds=5.0):
+        if owner is None and unsafe_without_owner is not True:
+            raise NamedPipeError("legacy overlapped acceptor requires a PipeHandleOwner or explicit unsafe_without_owner=True")
+        if isinstance(drain_timeout_seconds,bool) or not isinstance(drain_timeout_seconds,(int,float)) or drain_timeout_seconds<=0:
+            raise NamedPipeError("overlapped cancel drain timeout must be positive")
+        self._drain_timeout=float(drain_timeout_seconds)
         self._api=api if api is not None else Win32OverlappedApi()
         self._owner=owner; self._clock=clock
         if isinstance(poll_interval,bool) or not isinstance(poll_interval,(int,float)) or not 0.001<=poll_interval<=0.25:
             raise NamedPipeError("overlapped accept poll interval is invalid")
         self._poll=float(poll_interval)
+
+    def _drain(self,handle,op):
+        try:
+            self._api.drain_after_cancel(handle,op,timeout_seconds=self._drain_timeout)
+        except TypeError:
+            self._api.drain_after_cancel(handle,op)
     def accept(self,pipe_handle:int,timeout_seconds:float,cancel_event:threading.Event)->None:
         if type(pipe_handle) is not int or pipe_handle<=0: raise NamedPipeError("invalid Pipe server handle")
         if isinstance(timeout_seconds,bool) or not isinstance(timeout_seconds,(int,float)) or timeout_seconds<=0:
@@ -218,7 +272,7 @@ class Win32OverlappedPipeAcceptor:
                     if cancel_event.is_set() or owner_cancelled or self._clock()>=deadline:
                         cancelled=cancel_event.is_set() or owner_cancelled
                         self._api.cancel(pipe_handle,op)
-                        self._api.drain_after_cancel(pipe_handle,op)
+                        self._drain(pipe_handle,op)
                         raise NamedPipeError("Named Pipe accept cancelled" if cancelled else "Named Pipe accept deadline exceeded")
                     remaining=max(0.0,deadline-self._clock())
                     wait_ms=max(1,min(int(self._poll*1000),int(remaining*1000)))
@@ -229,7 +283,7 @@ class Win32OverlappedPipeAcceptor:
                         return
                     if status==WAIT_TIMEOUT: continue
                     self._api.cancel(pipe_handle,op)
-                    self._api.drain_after_cancel(pipe_handle,op)
+                    self._drain(pipe_handle,op)
                     if status==WAIT_FAILED: raise NamedPipeError("WaitForSingleObject failed during ConnectNamedPipe")
                     raise NamedPipeError(f"unexpected ConnectNamedPipe wait status {status}")
             finally:

@@ -299,7 +299,7 @@ class FakeOverlappedApi:
 
 class OverlappedPipeTransportTests(unittest.TestCase):
     def test_immediate_read_and_write_use_supplied_handle(self):
-        api=FakeOverlappedApi(); transport=Win32OverlappedPipeTransport(api=api)
+        api=FakeOverlappedApi(); transport=Win32OverlappedPipeTransport(api=api,unsafe_without_owner=True)
         self.assertEqual(transport.read_some(101,8,1.0,threading.Event()),b"abc")
         self.assertEqual(transport.write_some(202,memoryview(b"xyz"),1.0,threading.Event()),3)
         self.assertEqual([x[1] for x in api.begun],[101,202])
@@ -308,14 +308,14 @@ class OverlappedPipeTransportTests(unittest.TestCase):
     def test_pending_read_waits_and_uses_completion_result(self):
         op={"immediate":False,"pending":True,"count":0,"buffer":bytearray(b"hello"),"error":997}
         api=FakeOverlappedApi(read_op=op,result=(True,5,0),waits=[WAIT_TIMEOUT,WAIT_OBJECT_0])
-        transport=Win32OverlappedPipeTransport(api=api,poll_interval=0.01)
+        transport=Win32OverlappedPipeTransport(api=api,poll_interval=0.01,unsafe_without_owner=True)
         self.assertEqual(transport.read_some(9,5,1.0,threading.Event()),b"hello")
         self.assertEqual(len(api.closed),1)
 
     def test_cancelled_pending_operation_is_drained_before_event_close(self):
         op={"immediate":False,"pending":True,"count":0,"buffer":bytearray(b"x"),"error":997}
         api=FakeOverlappedApi(read_op=op)
-        transport=Win32OverlappedPipeTransport(api=api)
+        transport=Win32OverlappedPipeTransport(api=api,unsafe_without_owner=True)
         event=threading.Event(); event.set()
         with self.assertRaisesRegex(NamedPipeError,"cancelled"):
             transport.read_some(9,1,1.0,event)
@@ -328,7 +328,7 @@ class OverlappedPipeTransportTests(unittest.TestCase):
             now[0]+=0.1
             return now[0]
         api=FakeOverlappedApi(read_op=op,waits=[WAIT_TIMEOUT])
-        transport=Win32OverlappedPipeTransport(api=api,clock=clock,poll_interval=0.01)
+        transport=Win32OverlappedPipeTransport(api=api,clock=clock,poll_interval=0.01,unsafe_without_owner=True)
         with self.assertRaisesRegex(NamedPipeError,"deadline exceeded"):
             transport.read_some(9,1,0.15,threading.Event())
         self.assertEqual(len(api.cancelled),1); self.assertEqual(len(api.drained),1); self.assertEqual(len(api.closed),1)
@@ -336,7 +336,7 @@ class OverlappedPipeTransportTests(unittest.TestCase):
     def test_completion_error_is_reported_and_operation_closed(self):
         op={"immediate":False,"pending":True,"count":0,"buffer":bytearray(b"x"),"error":997}
         api=FakeOverlappedApi(read_op=op,result=(False,0,995))
-        transport=Win32OverlappedPipeTransport(api=api)
+        transport=Win32OverlappedPipeTransport(api=api,unsafe_without_owner=True)
         with self.assertRaisesRegex(NamedPipeError,"completion failed"):
             transport.read_some(9,1,1.0,threading.Event())
         self.assertEqual(len(api.closed),1)
@@ -344,13 +344,13 @@ class OverlappedPipeTransportTests(unittest.TestCase):
     def test_wait_failure_cancels_and_drains_before_return(self):
         op={"immediate":False,"pending":True,"count":0,"buffer":bytearray(b"x"),"error":997}
         api=FakeOverlappedApi(read_op=op,waits=[WAIT_FAILED])
-        transport=Win32OverlappedPipeTransport(api=api)
+        transport=Win32OverlappedPipeTransport(api=api,unsafe_without_owner=True)
         with self.assertRaisesRegex(NamedPipeError,"WaitForSingleObject failed"):
             transport.read_some(9,1,1.0,threading.Event())
         self.assertEqual(len(api.cancelled),1); self.assertEqual(len(api.drained),1); self.assertEqual(len(api.closed),1)
 
     def test_invalid_transport_arguments_rejected_before_native_api(self):
-        api=FakeOverlappedApi(); transport=Win32OverlappedPipeTransport(api=api)
+        api=FakeOverlappedApi(); transport=Win32OverlappedPipeTransport(api=api,unsafe_without_owner=True)
         for handle,maximum in ((0,1),(True,1),(9,0),(9,True)):
             with self.subTest(handle=handle,maximum=maximum),self.assertRaises(NamedPipeError):
                 transport.read_some(handle,maximum,1.0,threading.Event())

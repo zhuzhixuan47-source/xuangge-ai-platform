@@ -1,4 +1,4 @@
-"""Negative tests for Guardian lifecycle fixes G-01..G-05 (review N-01..N-06)."""
+"""Negative tests for Guardian lifecycle fixes G-01..G-11 (review N-01..N-12)."""
 import threading
 import time
 import unittest
@@ -18,6 +18,7 @@ from xg_platform.guardian_service_host import (
 )
 from xg_platform.windows_named_pipe import NamedPipeError
 from xg_platform.windows_pipe_handle_owner import PipeHandleOwner
+from xg_platform.windows_resource_acquisition import PipeResourceBundle
 
 EPOCH = "a" * 32
 OWNER = "b" * 32
@@ -247,6 +248,7 @@ class _BlockingConnection:
 
     def __init__(self):
         self._handle = 51
+        self.resource_bundle = PipeResourceBundle(51, object())
         self.state = "created"
         self.entered = threading.Event()
         self.release = threading.Event()
@@ -333,6 +335,8 @@ class AcceptedConnectionRaceTests(unittest.TestCase):
         class FastConnection:
             _handle = 51
             state = "created"
+            def __init__(self):
+                self.resource_bundle = PipeResourceBundle(51, object())
 
             def connect_server(self, *, timeout_seconds, cancel_event=None):
                 self.state = "connected"
@@ -483,6 +487,255 @@ class OneShotAndFenceObservabilityTests(unittest.TestCase):
         self.assertTrue(report.fence_fully_confirmed)
         self.assertEqual(report.fence_errors, ())
         self.assertFalse(lease.released)
+
+
+class OwnerThreadAndFenceTests(unittest.TestCase):
+    """N-07/G-06 concurrent stop join + queued terminal; N-08/G-07 budgets."""
+
+    def _owner(self, handler):
+        from xg_platform.guardian_owner_thread import GuardianOwnerThread
+        class Guard:
+            was_abandoned = False
+            def assert_owned_by_current_thread(self): pass
+            def release(self): pass
+        return GuardianOwnerThread(acquire_guard=Guard, handlers={"work": handler},
+                                   shutdown_timeout=2.0)
+
+    def test_n07_concurrent_stop_joins_same_shutdown(self):
+        entered, release = threading.Event(), threading.Event()
+        def handler():
+            entered.set(); release.wait(5); return 1
+        owner = self._owner(handler); owner.start()
+        future = owner.submit("work")
+        self.assertTrue(entered.wait(2))
+        results = []
+        def stopper():
+            try:
+                owner.stop(timeout=3); results.append("ok")
+            except BaseException as exc:
+                results.append(exc)
+        t1 = threading.Thread(target=stopper); t2 = threading.Thread(target=stopper)
+        t1.start(); time.sleep(0.05); t2.start(); time.sleep(0.05)
+        release.set(); t1.join(3); t2.join(3)
+        self.assertEqual(results, ["ok", "ok"])  # joiner not bare-errored
+        self.assertEqual(future.result(1), 1)
+        from xg_platform.guardian_owner_thread import OwnerThreadState
+        self.assertEqual(owner.state, OwnerThreadState.STOPPED)
+
+    def test_n07_queued_commands_rejected_terminally_on_stop(self):
+        entered, release = threading.Event(), threading.Event()
+        def handler():
+            entered.set(); release.wait(5); return 1
+        owner = self._owner(handler); owner.start()
+        first = owner.submit("work")
+        self.assertTrue(entered.wait(2))
+        queued = [owner.submit("work") for _ in range(3)]
+        stopper = threading.Thread(target=lambda: owner.stop(timeout=3))
+        stopper.start(); time.sleep(0.05); release.set(); stopper.join(3)
+        self.assertEqual(first.result(1), 1)
+        for fut in queued:  # every future terminal, none hangs
+            self.assertTrue(fut.done())
+            with self.assertRaises(Exception):
+                fut.result(1)
+
+    def test_n07_drain_timeout_rejects_queued_and_fences(self):
+        entered, release = threading.Event(), threading.Event()
+        def handler():
+            entered.set(); release.wait(5); return 1
+        owner = self._owner(handler); owner.start()
+        inflight = owner.submit("work")
+        self.assertTrue(entered.wait(2))
+        queued = owner.submit("work")
+        from xg_platform.guardian_owner_thread import OwnerThreadError, OwnerThreadState
+        with self.assertRaises(OwnerThreadError):
+            owner.stop(timeout=0.2)
+        self.assertEqual(owner.state, OwnerThreadState.FENCED)
+        self.assertTrue(queued.done())  # queued terminal despite stuck handler
+        self.assertFalse(inflight.done())  # in-flight documented pending
+        release.set()
+
+    def _fence(self, mark):
+        from xg_platform.guardian_owner_fence import GuardianOwnerThreadFence
+        class Guard:
+            was_abandoned = False
+            def assert_owned_by_current_thread(self): pass
+            def release(self): pass
+        class Record: pass
+        class Result: pass
+        rec = Record(); rec.owner_generation = 1
+        rec.guardian_instance_id = "a" * 32; rec.owner_instance_id = "b" * 32
+        res = Result(); res.record = rec
+        return GuardianOwnerThreadFence(
+            acquire_guard=Guard, acquire_generation=lambda guard: res,
+            mark_release_intent=mark, command_timeout=2.0, shutdown_timeout=0.3)
+
+    def test_n08_release_budget_exhaustion_is_fence_error_not_value_error(self):
+        from xg_platform.guardian_owner_fence import GuardianOwnerFenceError
+        fence = self._fence(lambda result: time.sleep(0.27))
+        lease = fence.acquire()
+        with self.assertRaises(GuardianOwnerFenceError) as ctx:
+            lease.release()
+        self.assertIn("budget exhausted", str(ctx.exception))
+
+    def test_n08_fence_is_explicitly_one_shot(self):
+        from xg_platform.guardian_owner_fence import GuardianOwnerFenceError
+        fence = self._fence(lambda result: None)
+        lease = fence.acquire()
+        with self.assertRaisesRegex(GuardianOwnerFenceError, "one-shot"):
+            fence.acquire()
+        lease.release()
+
+
+class PipeOwnerAndLegacyTests(unittest.TestCase):
+    """N-09/G-08, N-10/G-09, N-11/G-10."""
+
+    def test_n09_disconnect_failure_maintenance_retry_recovers(self):
+        from xg_platform.windows_pipe_handle_owner import PipeHandleState
+        calls = []
+        state = {"fail": True}
+        def disconnect(handle):
+            calls.append("disconnect")
+            if state["fail"]:
+                raise OSError("disconnect boom")
+        owner = PipeHandleOwner(61, disconnect=disconnect,
+                                close_handle=lambda h: calls.append("close"))
+        with self.assertRaises(NamedPipeError):
+            owner.close()
+        self.assertEqual(owner.state, PipeHandleState.QUARANTINED)
+        self.assertEqual(owner.quarantine_reason, "disconnect_failed")
+        self.assertFalse(hasattr(PipeHandleState, "DISCONNECT_FAILED"))
+        with self.assertRaises(NamedPipeError):  # audit id mandatory
+            owner.maintenance_retry_close(audit_record_id="")
+        state["fail"] = False
+        owner.maintenance_retry_close(audit_record_id="audit-1")
+        self.assertEqual(owner.state, PipeHandleState.CLOSED)
+        self.assertEqual(calls, ["disconnect", "disconnect", "close"])
+
+    def test_n09_close_failure_never_maintenance_retried(self):
+        calls = []
+        def close(handle):
+            calls.append("close"); raise OSError("close boom")
+        owner = PipeHandleOwner(62, disconnect=lambda h: calls.append("disconnect"),
+                                close_handle=close)
+        with self.assertRaises(NamedPipeError):
+            owner.close()
+        self.assertEqual(owner.quarantine_reason, "close_failed")
+        with self.assertRaisesRegex(NamedPipeError, "not maintenance-retryable"):
+            owner.maintenance_retry_close(audit_record_id="audit-2")
+        self.assertEqual(calls, ["disconnect", "close"])  # no double close
+
+    def test_n10_bundle_less_connection_refused(self):
+        from xg_platform.windows_pipe_handle_owner import OwnedPipeConnection
+        owner = PipeHandleOwner(63, disconnect=lambda h: None, close_handle=lambda h: None)
+        class Duck:
+            pipe_handle = 63
+            state = "created"
+            def connect_server(self, **kwargs): pass
+        with self.assertRaisesRegex(NamedPipeError, "resource_bundle"):
+            OwnedPipeConnection(owner, Duck())
+        owner.close()
+
+    def test_n10_raw_connection_close_refused_after_owner_transfer(self):
+        from xg_platform.windows_pipe_connection import Win32PipeConnection
+        from xg_platform.windows_pipe_handle_owner import OwnedPipeConnection
+        closes = []
+        class Api:
+            def close_handle(self, handle): closes.append(handle); return True
+            def disconnect_pipe(self, handle): return True, 0
+        connection = Win32PipeConnection(64, api=Api())
+        owner = PipeHandleOwner(64, disconnect=lambda h: None,
+                                close_handle=lambda h: closes.append(h))
+        OwnedPipeConnection(owner, connection)  # transfers bundle to owner
+        with self.assertRaisesRegex(NamedPipeError, "PipeHandleOwner"):
+            connection.close_server_handle()
+        with self.assertRaisesRegex(NamedPipeError, "PipeHandleOwner"):
+            connection.disconnect_server()
+        self.assertEqual(closes, [])
+        owner.close()
+        self.assertEqual(closes, [64])  # exactly one native close, by owner
+
+    def test_n11_legacy_requires_owner_or_explicit_unsafe_opt_in(self):
+        from xg_platform.windows_overlapped_pipe import (
+            Win32OverlappedPipeAcceptor, Win32OverlappedPipeTransport)
+        with self.assertRaisesRegex(NamedPipeError, "unsafe_without_owner"):
+            Win32OverlappedPipeTransport(api=object())
+        with self.assertRaisesRegex(NamedPipeError, "unsafe_without_owner"):
+            Win32OverlappedPipeAcceptor(api=object())
+
+    def test_n11_legacy_cancel_drain_is_bounded(self):
+        # Exercise the real drain loop logic via a fake wait that never
+        # signals: construct the api object without Win32 by bypassing init.
+        from xg_platform.windows_overlapped_pipe import (
+            WAIT_TIMEOUT, Win32OverlappedApi)
+        api = object.__new__(Win32OverlappedApi)
+        api._quarantine = []; api._quarantine_overflow = 0
+        api.wait = lambda operation, ms: WAIT_TIMEOUT
+        operation = {"event": 1, "safe_to_close": True}
+        started = time.monotonic()
+        with self.assertRaisesRegex(NamedPipeError, "timed out draining"):
+            api.drain_after_cancel(65, operation, timeout_seconds=0.2)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(operation["safe_to_close"])
+
+
+class ConsistencyTests(unittest.TestCase):
+    """N-12/G-11."""
+
+    def test_n12_keyboard_interrupt_after_listener_start_compensates(self):
+        host, lease, listener, events = build_host()
+        def boom():
+            raise KeyboardInterrupt()
+        lease.assert_current = boom
+        # First assert (pre-start) must pass; make it pass once then raise.
+        calls = {"n": 0}
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                raise KeyboardInterrupt()
+        lease.assert_current = flaky
+        with self.assertRaises(KeyboardInterrupt):
+            host.start()
+        self.assertIn("listener_stop", events)  # compensation ran
+        self.assertFalse(host.report().listener_started)
+
+    def test_n12_report_survives_raising_lease_attributes(self):
+        host, lease, listener, events = build_host()
+        host.start()
+        class BadLease:
+            @property
+            def guardian_instance_id(self): raise RuntimeError("boom")
+            @property
+            def owner_generation(self): raise RuntimeError("boom")
+        host._lease = BadLease()
+        report = host.report()  # must not raise
+        self.assertIsNone(report.guardian_instance_id)
+        self.assertIsNone(report.owner_generation)
+
+    def test_n12_orchestrator_close_retries_unconfirmed_revocation(self):
+        from xg_platform.guardian_connection_orchestrator import GuardianOfflineConnection
+        conn = object.__new__(GuardianOfflineConnection)
+        import threading as _t
+        conn._lock = _t.RLock(); conn._closed = False
+        conn._authority_closed = False; conn._handshake_closed = False
+        conn._peer_closed = False; conn._handshake = None
+        conn._connection_context = object()
+        attempts = {"n": 0}
+        class Authority:
+            def close_connection(self, context):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("revoke failed")
+        class Peer:
+            closed = False
+            def close(self): self.closed = True
+        conn._authority = Authority(); conn._peer = Peer()
+        with self.assertRaises(RuntimeError):
+            conn.close()
+        self.assertFalse(conn._closed)
+        conn.close()  # retry revocation
+        self.assertTrue(conn._closed)
+        self.assertEqual(attempts["n"], 2)
+        self.assertTrue(conn._peer.closed)
 
 
 if __name__ == "__main__":

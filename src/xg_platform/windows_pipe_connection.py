@@ -133,6 +133,7 @@ class Win32PipeConnection:
         self._quarantine_registry.discard_partial(partial.retention_id)
         pending = False
         primary = None
+        established_during_cancel = False
         deadline = self._clock() + float(timeout_seconds)
         try:
             ok, error = self._api.start_connect(self._handle, overlapped)
@@ -189,6 +190,7 @@ class Win32PipeConnection:
                             operation_bundle.mark_terminal("drained")
                             with self._lock:
                                 self._state = "connected"
+                            established_during_cancel = True
                         elif result_error == ERROR_OPERATION_ABORTED:
                             operation_bundle.mark_terminal("drained", result_error)
                         elif result_error == ERROR_IO_PENDING:
@@ -222,6 +224,7 @@ class Win32PipeConnection:
                                 operation_bundle.mark_terminal("drained")
                                 with self._lock:
                                     self._state = "connected"
+                                established_during_cancel = True
                                 drained = True
                                 break
                             if result_error == ERROR_IO_PENDING:
@@ -272,8 +275,31 @@ class Win32PipeConnection:
                 if primary is not None:
                     raise cleanup_error from primary
                 raise cleanup_error
+            if established_during_cancel and primary is not None:
+                # G-11 semantics: cancellation lost the race and the pipe IS
+                # connected (state == "connected"); the caller still sees
+                # its cancellation/deadline error, but the message and state
+                # agree that a live connection exists and must be torn down
+                # by the owner, not assumed absent.
+                raise NamedPipeError(
+                    f"{primary}; connection was established during cancel drain "
+                    "and remains connected until owner teardown") from primary
+
+    def _assert_close_authority(self) -> None:
+        # G-09: once the bundle acquisition transferred to PipeHandleOwner,
+        # the owner is the sole Disconnect/Close authority; the raw
+        # connection must not act as a second close authority.
+        token = self._pipe_bundle.acquisition
+        # "adapter" is the Gateway adapter's own coordinated authority
+        # (it drives this connection's close); only the PipeHandleOwner
+        # transfer makes the raw connection a forbidden second authority.
+        if token is not None and not token.released and token.owner == "pipe-handle-owner":
+            raise NamedPipeError(
+                "Pipe handle teardown is owned by PipeHandleOwner; "
+                "raw connection disconnect/close is refused")
 
     def disconnect_server(self) -> None:
+        self._assert_close_authority()
         with self._lock:
             if self._state != "connected":
                 raise NamedPipeError("only a connected server Pipe can be disconnected")
@@ -284,6 +310,7 @@ class Win32PipeConnection:
             self._state = "disconnected"
 
     def close_server_handle(self) -> None:
+        self._assert_close_authority()
         with self._lock:
             if self._state == "connecting":
                 raise NamedPipeError("cannot close Pipe handle while connection is pending")

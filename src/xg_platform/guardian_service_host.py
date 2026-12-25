@@ -193,8 +193,15 @@ class GuardianServiceHost:
 
     def report(self) -> GuardianServiceHostReport:
         with self._state_lock:
-            instance_id = getattr(self._lease, "guardian_instance_id", None) if self._lease is not None else None
-            generation = getattr(self._lease, "owner_generation", None) if self._lease is not None else None
+            # G-11: a lease whose attributes raise must not break report().
+            try:
+                instance_id = getattr(self._lease, "guardian_instance_id", None) if self._lease is not None else None
+            except Exception:
+                instance_id = None
+            try:
+                generation = getattr(self._lease, "owner_generation", None) if self._lease is not None else None
+            except Exception:
+                generation = None
             return GuardianServiceHostReport(
                 self._state, instance_id, generation, self._listener_started,
                 self._last_recovery,
@@ -265,7 +272,9 @@ class GuardianServiceHost:
                 if recovery.accepting_requests and gate_ready:
                     self._activate_listener()
                 return self.report()
-            except Exception as exc:
+            except BaseException as exc:
+                # G-11: KeyboardInterrupt/SystemExit also get compensation
+                # (gate revocation) before propagating unwrapped.
                 if getattr(exc, "quarantine_persistence_failed", False):
                     # Persist the Guardian-wide latch in its independent ledger.
                     # The Supervisor sets its in-memory state to FENCED before I/O.
@@ -296,6 +305,8 @@ class GuardianServiceHost:
                         # Host remains FAILED/FENCED; a gate revocation failure
                         # must not turn a failed startup into an accepting state.
                         pass
+                if not isinstance(exc, Exception):
+                    raise
                 if isinstance(exc, GuardianServiceHostError):
                     raise
                 raise GuardianServiceHostError("Guardian host startup failed closed") from exc
@@ -340,7 +351,7 @@ class GuardianServiceHost:
                 if recovery.accepting_requests and gate_ready:
                     self._activate_listener()
                 return self.report()
-            except Exception as exc:
+            except BaseException as exc:
                 with self._state_lock:
                     if self._state is not GuardianServiceHostState.FENCED:
                         self._state = GuardianServiceHostState.FAILED
@@ -353,6 +364,8 @@ class GuardianServiceHost:
                             self._readiness_gate.stop_accepting()
                     except Exception:
                         pass
+                if not isinstance(exc, Exception):
+                    raise
                 if isinstance(exc, GuardianServiceHostError):
                     raise
                 raise GuardianServiceHostError("Guardian recovery retry failed closed") from exc
@@ -436,17 +449,21 @@ class GuardianServiceHost:
         try:
             # Close the race where the durable fence is lost during listener startup.
             lease.assert_current()
-        except Exception:
+        except BaseException as exc:
+            # G-11: BaseException (KeyboardInterrupt/SystemExit) also gets
+            # the compensating listener stop, then propagates unwrapped.
             try:
                 self._stop_listener_bounded()
                 with self._state_lock:
                     self._listener_started = False
                     self._state = GuardianServiceHostState.FENCED
-            except Exception:
+            except BaseException:
                 with self._state_lock:
                     self._listener_started = True
                     self._state = GuardianServiceHostState.FENCED
-            raise GuardianServiceHostError("owner fence was lost during IPC listener startup")
+            if not isinstance(exc, Exception):
+                raise
+            raise GuardianServiceHostError("owner fence was lost during IPC listener startup") from exc
         with self._state_lock:
             self._state = GuardianServiceHostState.READY
 

@@ -64,6 +64,15 @@ class _OwnerControlCapability:
 class GuardianOwnerThread:
     """Public data-only command facade; sensitive worker objects stay in closures.
 
+    Drain semantics (G-06): the in-flight handler runs to completion; queued
+    commands that have not started are rejected (their futures complete with
+    OwnerThreadError and any dispatch intent remains PREPARED for ledger
+    reconciliation, since claim/start CAS only run when a command starts).
+    If the in-flight handler never returns, drain times out, the thread is
+    FENCED and parked, queued futures are rejected, and the in-flight future
+    remains pending until the handler returns; process exit is the boundary.
+    Concurrent stop() calls join the same shutdown instead of erroring.
+
     On any post-start uncertainty the owner thread parks instead of returning.
     This keeps the Windows thread identity alive so a held mutex is not silently
     abandoned merely because the Python worker function returned. Process exit is
@@ -358,16 +367,37 @@ class GuardianOwnerThread:
                 current = state["value"]
                 if current is OwnerThreadState.STOPPED:
                     return
-                if current is not OwnerThreadState.READY:
+                if current in {OwnerThreadState.DRAINING,
+                               OwnerThreadState.RELEASE_IN_PROGRESS}:
+                    join_existing = True
+                elif current is not OwnerThreadState.READY:
                     raise OwnerThreadError(f"owner thread cannot stop from {current.value}")
-                state["value"] = OwnerThreadState.DRAINING
+                else:
+                    join_existing = False
+                    state["value"] = OwnerThreadState.DRAINING
+            if join_existing:
+                # G-06: a concurrent stop joins the in-flight shutdown and
+                # observes the same outcome instead of a bare error.
+                remaining = max(0.0, deadline - time.monotonic())
+                if not finished_event.wait(remaining):
+                    raise OwnerThreadError(
+                        "owner shutdown already in progress; outcome not confirmed within timeout")
+                final_state = state_impl()
+                if final_state is OwnerThreadState.STOPPED:
+                    return
+                raise OwnerThreadError(
+                    f"owner shutdown finished without STOPPED confirmation (state={final_state.value})")
             remaining = max(0.0, deadline - time.monotonic())
             if not drained_event.wait(remaining):
                 with lock:
                     if state["value"] is OwnerThreadState.DRAINING:
                         state["value"] = OwnerThreadState.FENCED
                     release_cancelled["value"] = True
+                # Queued (never-started) commands get a terminal future even
+                # though the in-flight handler is stuck (G-06).
+                reject_pending("owner drain timed out; queued command rejected before start")
                 release_decision.set()
+                finished_event.set()
                 raise OwnerThreadError("drain not confirmed; owner thread remains alive and fenced; release not authorized")
             with lock:
                 if state["value"] is not OwnerThreadState.DRAINING:

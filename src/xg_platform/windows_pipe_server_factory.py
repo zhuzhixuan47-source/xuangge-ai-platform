@@ -133,7 +133,30 @@ class PipeServerFactory:
         if not callable(getattr(api,"disconnect",None)) or not callable(getattr(api,"close",None)):
             raise PipeServerSecurityError("native handle teardown APIs are required")
         self._api=api;self._buffer=buffer_size;self._quarantine=[]
+    QUARANTINE_CAP=64
+    @property
+    def quarantined_count(self):
+        return len(self._quarantine)
+    def retry_quarantined_close(self,*,audit_record_id):
+        """G-11 maintenance exit: retry quarantined owners (audit-gated).
+
+        Returns (recovered, remaining). Owners whose native close outcome
+        is uncertain stay quarantined; create() refuses new pipes while
+        the quarantine is at capacity, bounding retention.
+        """
+        recovered=0;remaining=[]
+        for owner in self._quarantine:
+            try:
+                owner.maintenance_retry_close(audit_record_id=audit_record_id)
+            except BaseException:
+                remaining.append(owner)
+            else:
+                recovered+=1
+        self._quarantine=remaining
+        return recovered,len(remaining)
     def create(self,pipe_name:str)->PipeHandleOwner:
+        if len(self._quarantine)>=self.QUARANTINE_CAP:
+            raise PipeServerSecurityError("Pipe quarantine at capacity; maintenance retry required before creating more pipes")
         if not isinstance(pipe_name,str) or not _PIPE_NAME_RE.fullmatch(pipe_name):
             raise PipeServerSecurityError("Pipe name must be a simple local name without path separators")
         try:

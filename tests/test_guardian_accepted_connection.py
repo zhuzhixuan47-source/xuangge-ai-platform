@@ -8,11 +8,13 @@ from xg_platform.guardian_accepted_connection import (
 from xg_platform.guardian_connection_orchestrator import GuardianConnectionError
 from xg_platform.windows_named_pipe import NamedPipeError
 from xg_platform.windows_pipe_handle_owner import PipeHandleOwner
+from xg_platform.windows_resource_acquisition import PipeResourceBundle
 
 
 class FakeConnection:
     def __init__(self, handle=51, fail=False):
         self._handle = handle
+        self.resource_bundle = PipeResourceBundle(handle, object())
         self.state = "created"
         self.fail = fail
         self.cancel_seen = False

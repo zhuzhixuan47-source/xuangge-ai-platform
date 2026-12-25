@@ -64,6 +64,9 @@ class GuardianOfflineConnection:
         self._connection_context = None
         self._session: EstablishedSessionContext | None = None
         self._closed = False
+        self._authority_closed = False
+        self._handshake_closed = False
+        self._peer_closed = False
         self._thread_ident = threading.get_ident()
         self._lock = threading.RLock()
 
@@ -162,19 +165,37 @@ class GuardianOfflineConnection:
                 raise
 
     def close(self) -> None:
+        # G-11: per-step completion tracking. A failing step does not mark
+        # the whole close done; retrying close() re-attempts only the
+        # unconfirmed steps (session revocation included).
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
-            try:
-                if self._connection_context is not None:
-                    self._authority.close_connection(self._connection_context)
-            finally:
+            errors = []
+            if self._connection_context is not None and not self._authority_closed:
                 try:
-                    if self._handshake is not None:
-                        self._handshake.close()
-                finally:
+                    self._authority.close_connection(self._connection_context)
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    self._authority_closed = True
+            if self._handshake is not None and not self._handshake_closed:
+                try:
+                    self._handshake.close()
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    self._handshake_closed = True
+            if not self._peer_closed:
+                try:
                     self._peer.close()
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    self._peer_closed = True
+            if errors:
+                raise errors[0]
+            self._closed = True
 
 
 class GuardianOfflineConnectionOrchestrator:

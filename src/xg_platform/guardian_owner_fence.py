@@ -179,9 +179,16 @@ class GuardianOwnerThreadFence:
         return _LeaseSnapshot(guardian_instance_id=guardian_id, owner_generation=generation, owner_instance_id=owner_id)
 
     def acquire(self):
+        """One-shot (G-07): a fence that has left STOPPED (owned, fenced or
+        unknown) can never acquire again in-process; build a new
+        GuardianOwnerThreadFence (and CompositionRoot) after reconciliation.
+        This intentionally differs from Host stop->start, which requires a
+        fresh fence instance."""
         with self._lock:
             if self._state is not GuardianOwnerFenceState.STOPPED:
-                raise GuardianOwnerFenceError("owner fence is not in STOPPED state")
+                raise GuardianOwnerFenceError(
+                    f"owner fence is one-shot and cannot acquire from {self._state.value}; "
+                    "create a new GuardianOwnerThreadFence after reconciliation")
             self._state = GuardianOwnerFenceState.ACQUIRING
             holder: dict[str, Any] = {}
 
@@ -269,9 +276,20 @@ class GuardianOwnerThreadFence:
                     or self._lease_snapshot != snapshot
                     or self._owner_thread is not thread):
                 raise GuardianOwnerFenceError("owner lease is stale or fence is not OWNED")
+        submitter = (_create_owner_control_capability(thread) if self._dispatch_handlers else thread)
         try:
-            submitter = (_create_owner_control_capability(thread) if self._dispatch_handlers else thread)
-            confirmed = submitter.submit("assert_owner").result(timeout=timeout)
+            future = submitter.submit("assert_owner")
+        except OwnerThreadError as exc:
+            # G-07: a full queue / not-accepting submit is transient admission
+            # failure, not ownership loss; do not permanently FENCE for it.
+            if "queue is full" in str(exc):
+                raise GuardianOwnerFenceError(
+                    "owner assertion could not be admitted (queue full); ownership not disproven") from exc
+            with self._lock:
+                self._state = GuardianOwnerFenceState.FENCED
+            raise GuardianOwnerFenceError("owner assertion failed; fence closed") from exc
+        try:
+            confirmed = future.result(timeout=timeout)
             if confirmed is not True or thread.state is not OwnerThreadState.READY:
                 raise GuardianOwnerFenceError("owner thread did not confirm current ownership")
         except FutureTimeoutError as exc:
@@ -297,13 +315,24 @@ class GuardianOwnerThreadFence:
             deadline = time.monotonic() + timeout
             submitter = (_create_owner_control_capability(thread) if self._dispatch_handlers else thread)
             submitter.submit("mark_release_intent").result(timeout=max(0.0, deadline - time.monotonic()))
-            thread.stop(timeout=max(0.0, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining < 0.05:  # minimum viable stop budget
+                # G-07: never pass timeout=0 into thread.stop (ValueError
+                # would mask the real cause); budget exhaustion is a fence
+                # error with the lease retained.
+                raise GuardianOwnerFenceError(
+                    "release budget exhausted by mark_release_intent; owner thread stop not attempted, lease retained")
+            thread.stop(timeout=remaining)
             if thread.state is not OwnerThreadState.STOPPED:
                 raise GuardianOwnerFenceError("owner thread did not confirm STOPPED")
         except FutureTimeoutError as exc:
             with self._lock:
                 self._state = GuardianOwnerFenceState.UNKNOWN
             raise GuardianOwnerFenceError("release intent timed out; owner remains retained") from exc
+        except GuardianOwnerFenceError:
+            with self._lock:
+                self._state = GuardianOwnerFenceState.FENCED
+            raise
         except Exception as exc:
             with self._lock:
                 self._state = (GuardianOwnerFenceState.UNKNOWN

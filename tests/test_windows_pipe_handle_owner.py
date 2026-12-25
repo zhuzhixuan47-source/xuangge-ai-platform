@@ -111,7 +111,9 @@ class OwnerTests(unittest.TestCase):
         class FakeConnection:
             pipe_handle = 41
             state = "connecting"
-            def __init__(self): self.started = threading.Event(); self.finished = False
+            def __init__(self):
+                self.started = threading.Event(); self.finished = False
+                self.resource_bundle = PipeResourceBundle(41, object())
             def connect_server(self, *, timeout_seconds, cancel_event):
                 self.started.set()
                 deadline = time.monotonic() + 1

@@ -20,24 +20,24 @@ class FakeConnectApi:
 
 class PipeAcceptorTests(unittest.TestCase):
     def test_immediate_connect_success(self):
-        api=FakeConnectApi();a=Win32OverlappedPipeAcceptor(api=api)
+        api=FakeConnectApi();a=Win32OverlappedPipeAcceptor(api=api,unsafe_without_owner=True)
         self.assertIsNone(a.accept(41,1.0,threading.Event()))
         self.assertEqual(api.begun,[41]);self.assertEqual(len(api.closed),1)
     def test_client_connected_before_connect_named_pipe_call(self):
         api=FakeConnectApi({"immediate":True,"pending":False,"error":535,"safe_to_close":True})
-        Win32OverlappedPipeAcceptor(api=api).accept(42,1.0,threading.Event())
+        Win32OverlappedPipeAcceptor(api=api,unsafe_without_owner=True).accept(42,1.0,threading.Event())
         self.assertEqual(len(api.closed),1);self.assertEqual(api.cancelled,[])
     def test_pending_connect_completes(self):
         op={"immediate":False,"pending":True,"error":997,"safe_to_close":False}
         api=FakeConnectApi(op,[WAIT_TIMEOUT,WAIT_OBJECT_0])
-        Win32OverlappedPipeAcceptor(api=api,poll_interval=.005).accept(43,1.0,threading.Event())
+        Win32OverlappedPipeAcceptor(api=api,poll_interval=.005,unsafe_without_owner=True).accept(43,1.0,threading.Event())
         self.assertEqual(len(api.closed),1);self.assertEqual(api.cancelled,[])
     def test_cancel_pending_connect_drains_before_event_close(self):
         op={"immediate":False,"pending":True,"error":997,"safe_to_close":False}
         api=FakeConnectApi(op)
         ev=threading.Event();ev.set()
         with self.assertRaisesRegex(NamedPipeError,"cancelled"):
-            Win32OverlappedPipeAcceptor(api=api).accept(44,1.0,ev)
+            Win32OverlappedPipeAcceptor(api=api,unsafe_without_owner=True).accept(44,1.0,ev)
         self.assertEqual(len(api.cancelled),1);self.assertEqual(len(api.drained),1);self.assertEqual(len(api.closed),1)
     def test_deadline_cancels_and_drains(self):
         op={"immediate":False,"pending":True,"error":997,"safe_to_close":False}
@@ -45,13 +45,13 @@ class PipeAcceptorTests(unittest.TestCase):
         def clock():now[0]+=.1;return now[0]
         api=FakeConnectApi(op,[WAIT_TIMEOUT])
         with self.assertRaisesRegex(NamedPipeError,"deadline exceeded"):
-            Win32OverlappedPipeAcceptor(api=api,clock=clock,poll_interval=.005).accept(45,.15,threading.Event())
+            Win32OverlappedPipeAcceptor(api=api,clock=clock,poll_interval=.005,unsafe_without_owner=True).accept(45,.15,threading.Event())
         self.assertEqual(len(api.cancelled),1);self.assertEqual(len(api.drained),1);self.assertEqual(len(api.closed),1)
     def test_completion_failure_reported(self):
         op={"immediate":False,"pending":True,"error":997,"safe_to_close":False}
         api=FakeConnectApi(op,result=(False,0,995))
         with self.assertRaisesRegex(NamedPipeError,"completion failed"):
-            Win32OverlappedPipeAcceptor(api=api).accept(46,1.0,threading.Event())
+            Win32OverlappedPipeAcceptor(api=api,unsafe_without_owner=True).accept(46,1.0,threading.Event())
         self.assertEqual(len(api.closed),1)
     def test_owner_lease_blocks_teardown_until_accept_drained(self):
         calls=[];owner=PipeHandleOwner(47,disconnect=lambda h:calls.append("disconnect"),close_handle=lambda h:calls.append("close"))

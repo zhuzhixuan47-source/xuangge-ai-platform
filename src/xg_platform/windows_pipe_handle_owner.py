@@ -33,10 +33,10 @@ class Win32PipeHandleApi:
 
 
 class PipeHandleState(Enum):
+    # G-08: DISCONNECT_FAILED/CLOSE_FAILED were dead states (never entered);
+    # failure detail lives in PipeHandleOwner.quarantine_reason instead.
     OPEN = "OPEN"
     CLOSING = "CLOSING"
-    DISCONNECT_FAILED = "DISCONNECT_FAILED"
-    CLOSE_FAILED = "CLOSE_FAILED"
     CLOSED = "CLOSED"
     QUARANTINED = "QUARANTINED"
 
@@ -61,11 +61,19 @@ class _IoLease:
 
 
 class PipeHandleOwner:
-    """Single native handle owner; close drains all operation leases first."""
+    """Single native handle owner; close drains all operation leases first.
+
+    Close-timeout semantics (G-08): state stays CLOSING with cancellation
+    latched, so new I/O is permanently refused; the only continuation is
+    retrying close() until drain confirms -- service never resumes.
+    QUARANTINED is terminal for ordinary close(); the sole maintenance exit
+    is maintenance_retry_close() with an audit record id, and only when the
+    native CloseHandle was never attempted (disconnect/bundle failures).
+    A failed CloseHandle is never retried: its outcome is unknown and the
+    handle value may already have been reused.
+    """
     OPEN = PipeHandleState.OPEN
     CLOSING = PipeHandleState.CLOSING
-    DISCONNECT_FAILED = PipeHandleState.DISCONNECT_FAILED
-    CLOSE_FAILED = PipeHandleState.CLOSE_FAILED
     CLOSED = PipeHandleState.CLOSED
     QUARANTINED = PipeHandleState.QUARANTINED
 
@@ -90,6 +98,7 @@ class PipeHandleOwner:
         self._cancel = threading.Event()
         self._disconnect_done = not self._disconnect_required
         self._resource_bundle = None
+        self._quarantine_reason = None
 
     def bind_resource_bundle(self, bundle):
         """Bind the connection's OVERLAPPED retention ledger to this native owner.
@@ -125,8 +134,21 @@ class PipeHandleOwner:
                 acquisition.transfer(current_owner, "pipe-handle-owner")
             except BaseException as exc:
                 self._state = PipeHandleState.QUARANTINED
+                self._quarantine_reason = "bundle_transfer_failed"
                 self._condition.notify_all()
                 raise NamedPipeError("Pipe resource acquisition transfer failed; owner quarantined") from exc
+
+    @property
+    def quarantine_reason(self):
+        """Why the owner quarantined (None unless QUARANTINED); G-08."""
+        with self._condition:
+            return self._quarantine_reason
+
+    def _quarantine(self, reason):
+        with self._condition:
+            self._state = PipeHandleState.QUARANTINED
+            self._quarantine_reason = reason
+            self._condition.notify_all()
 
     @property
     def handle(self):
@@ -176,13 +198,16 @@ class PipeHandleOwner:
         with self._close_lock:
             self._close_once(float(timeout_seconds))
 
-    def _close_once(self, timeout_seconds: float):
+    def _close_once(self, timeout_seconds: float, *, maintenance_retry: bool = False):
         deadline = self._clock() + timeout_seconds
         with self._condition:
             if self._state is PipeHandleState.CLOSED:
                 return
             if self._state is PipeHandleState.QUARANTINED:
-                raise NamedPipeError("Pipe handle is quarantined; teardown outcome is uncertain")
+                if not maintenance_retry:
+                    raise NamedPipeError("Pipe handle is quarantined; teardown outcome is uncertain")
+                self._state = PipeHandleState.CLOSING
+                self._quarantine_reason = None
             if self._state is PipeHandleState.OPEN:
                 self._state = PipeHandleState.CLOSING
             self._cancel.set()
@@ -195,9 +220,7 @@ class PipeHandleOwner:
             try:
                 bundle.request_close()
             except BaseException as exc:
-                with self._condition:
-                    self._state = PipeHandleState.QUARANTINED
-                    self._condition.notify_all()
+                self._quarantine("bundle_fence_failed")
                 raise NamedPipeError("Pipe operation ledger could not be fenced; handle quarantined") from exc
 
         with self._condition:
@@ -206,6 +229,7 @@ class PipeHandleOwner:
                     bundle_quiet = bundle is None or bundle.is_quiescent()
                 except BaseException as exc:
                     self._state = PipeHandleState.QUARANTINED
+                    self._quarantine_reason = "bundle_state_unknown"
                     self._condition.notify_all()
                     raise NamedPipeError("Pipe operation ledger state is unknown; owner quarantined") from exc
                 if not self._active and bundle_quiet:
@@ -221,17 +245,13 @@ class PipeHandleOwner:
             try:
                 self._disconnect(self._handle)
             except BaseException as exc:
-                with self._condition:
-                    self._state = PipeHandleState.QUARANTINED
-                    self._condition.notify_all()
+                self._quarantine("disconnect_failed")
                 raise NamedPipeError("DisconnectNamedPipe failed; handle quarantined and not closed") from exc
             self._disconnect_done = True
         try:
             self._close(self._handle)
         except BaseException as exc:
-            with self._condition:
-                self._state = PipeHandleState.QUARANTINED
-                self._condition.notify_all()
+            self._quarantine("close_failed")
             raise NamedPipeError("CloseHandle failed; handle quarantined and not retried") from exc
         # CloseHandle is an irreversible commit point. Retire the tracker only
         # after the native close is confirmed; if bookkeeping fails, retain the
@@ -251,6 +271,35 @@ class PipeHandleOwner:
 
     def shutdown(self, timeout_seconds: float = 5.0):
         return self.close(timeout_seconds)
+
+    # Quarantine reasons where CloseHandle was never attempted and a
+    # maintenance retry cannot double-close a reused handle value.
+    _MAINTENANCE_RETRYABLE = frozenset(
+        {"disconnect_failed", "bundle_fence_failed", "bundle_state_unknown"})
+
+    def maintenance_retry_close(self, timeout_seconds: float = 5.0, *, audit_record_id: str):
+        """G-08 maintenance exit from QUARANTINED, audit-gated.
+
+        Only for failures before the native CloseHandle attempt. A failed
+        CloseHandle (close_failed) or bundle transfer failure is never
+        retried in-process; process exit remains the boundary.
+        """
+        if not isinstance(audit_record_id, str) or not audit_record_id.strip():
+            raise NamedPipeError("maintenance retry requires a non-empty audit_record_id")
+        if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+                or timeout_seconds <= 0):
+            raise NamedPipeError("invalid Pipe handle shutdown timeout")
+        with self._close_lock:
+            with self._condition:
+                if self._state is PipeHandleState.CLOSED:
+                    return
+                if self._state is not PipeHandleState.QUARANTINED:
+                    raise NamedPipeError("maintenance retry is only for a quarantined Pipe handle owner")
+                if self._quarantine_reason not in self._MAINTENANCE_RETRYABLE:
+                    raise NamedPipeError(
+                        f"quarantine reason {self._quarantine_reason!r} is not maintenance-retryable; "
+                        "native close outcome is uncertain and must not be retried")
+            self._close_once(float(timeout_seconds), maintenance_retry=True)
 
 
 class OwnedPipeTransport:
@@ -295,8 +344,15 @@ class OwnedPipeConnection:
         self._owner = owner
         self._connection = connection
         bundle = getattr(connection, "resource_bundle", None)
-        if bundle is not None:
-            owner.bind_resource_bundle(bundle)
+        if bundle is None:
+            # G-09: without the OVERLAPPED retention ledger, pending kernel
+            # operations are invisible to the owner and close could free
+            # memory the kernel still references. Duck-typed connections
+            # without a bundle are refused, not silently accepted.
+            raise NamedPipeError(
+                "Pipe connection must expose its resource_bundle ledger; "
+                "bundle-less connections cannot be owned safely")
+        owner.bind_resource_bundle(bundle)
 
     @property
     def state(self):
