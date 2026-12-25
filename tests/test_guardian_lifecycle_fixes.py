@@ -1,4 +1,4 @@
-"""Negative tests for Guardian lifecycle fixes G-01/G-02/G-03 (review N-01/N-02/N-03)."""
+"""Negative tests for Guardian lifecycle fixes G-01..G-05 (review N-01..N-06)."""
 import threading
 import time
 import unittest
@@ -6,7 +6,10 @@ import unittest
 from xg_platform.guardian_accepted_connection import (
     AcceptedConnectionState, GuardianOfflineAcceptedConnection,
 )
-from xg_platform.guardian_composition_root import _fence_before_future_completion
+from xg_platform.guardian_composition_root import (
+    CompositionReadiness, GuardianCompositionError, GuardianCompositionRoot,
+    _DispatchReadinessGate, _fence_before_future_completion,
+)
 from xg_platform.guardian_connection_orchestrator import GuardianConnectionError
 from xg_platform.guardian_runtime import GuardianRecoveryReport, GuardianRuntimeState
 from xg_platform.guardian_service_host import (
@@ -402,6 +405,84 @@ class FenceBeforeFutureCompletionTests(unittest.TestCase):
         inner.set_exception(ValueError("handler failed"))
         with self.assertRaisesRegex(ValueError, "handler failed"):
             outer.result(2)
+
+
+class OneShotAndFenceObservabilityTests(unittest.TestCase):
+    # N-04 / G-04: a stopped readiness gate refuses restart explicitly.
+    def test_n04_stopped_gate_start_raises_one_shot_error(self):
+        gate = _DispatchReadinessGate(
+            owner_fence=None, authorization_ledger=None, guardian_ledger=None,
+            dispatch_supervisor=None, key_provider=None, proof_provider=None,
+            session_authority=None)
+        gate.stop_accepting()
+        self.assertTrue(gate.stop_requested)
+        self.assertEqual(gate.state, CompositionReadiness.RECOVERY_ONLY)
+        with self.assertRaisesRegex(GuardianCompositionError, "one-shot"):
+            gate.start(lease=None)
+
+    def test_n04_consumed_root_start_raises_before_touching_host(self):
+        root = object.__new__(GuardianCompositionRoot)
+        root._one_shot_consumed = True
+
+        class Gate:
+            stop_requested = True
+
+        root._dispatch_gate = Gate()
+        self.assertTrue(root.one_shot_consumed)
+        with self.assertRaisesRegex(GuardianCompositionError, "one-shot"):
+            root.start()
+
+    # N-06 / G-05: fence failures are observable per step, and calling
+    # owner_fence_lost again retries only the unconfirmed steps.
+    def test_n06_fence_failure_observable_and_retryable(self):
+        events = []
+        listener = FakeListener(events, stop_error=RuntimeError("still accepting"))
+        host, lease, _, _ = build_host(
+            listener=listener,
+            gate_fence_error=RuntimeError("gate fence stuck"),
+            supervisor_error=RuntimeError("supervisor stuck"))
+        host.start()
+        report = host.owner_fence_lost()
+        self.assertEqual(report.state, GuardianServiceHostState.FENCED)
+        self.assertFalse(report.fence_fully_confirmed)
+        self.assertIs(report.fence_listener_stop_confirmed, False)
+        self.assertIs(report.fence_gate_confirmed, False)
+        self.assertIs(report.fence_supervisor_confirmed, False)
+        joined = " ".join(report.fence_errors)
+        self.assertIn("listener stop unconfirmed", joined)
+        self.assertIn("still accepting", joined)
+        self.assertIn("gate fence stuck", joined)
+        self.assertIn("supervisor stuck", joined)
+        self.assertTrue(report.listener_started)  # unconfirmed, retained
+        self.assertFalse(lease.released)  # stale lease never released
+
+        # Fix the injected failures; retry confirms every step.
+        listener.stop_error = None
+        host._readiness_gate.fence_error = None
+        host._supervisor.stop_error = None
+        report = host.owner_fence_lost()
+        self.assertTrue(report.fence_fully_confirmed)
+        self.assertIs(report.fence_listener_stop_confirmed, True)
+        self.assertIs(report.fence_gate_confirmed, True)
+        self.assertIs(report.fence_supervisor_confirmed, True)
+        self.assertEqual(report.fence_errors, ())
+        self.assertFalse(report.listener_started)
+        self.assertEqual(listener.state, GuardianListenerState.STOPPED)
+        self.assertFalse(lease.released)
+
+        # A further call is a no-op: confirmed steps are not repeated.
+        events.clear()
+        report = host.owner_fence_lost()
+        self.assertTrue(report.fence_fully_confirmed)
+        self.assertEqual(events, [])
+
+    def test_n06_clean_fence_reports_fully_confirmed(self):
+        host, lease, _, _ = build_host()
+        host.start()
+        report = host.owner_fence_lost()
+        self.assertTrue(report.fence_fully_confirmed)
+        self.assertEqual(report.fence_errors, ())
+        self.assertFalse(lease.released)
 
 
 if __name__ == "__main__":

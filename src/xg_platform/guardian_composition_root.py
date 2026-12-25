@@ -107,6 +107,7 @@ class _DispatchReadinessGate:
         self._session_authority=session_authority
         self._dispatcher: GuardianDispatcher | None=None
         self._state=CompositionReadiness.STOPPED
+        self._stop_requested=False
 
     @property
     def state(self):
@@ -116,7 +117,18 @@ class _DispatchReadinessGate:
     def dispatcher(self):
         return self._dispatcher
 
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_requested
+
     def start(self, lease) -> bool:
+        if self._stop_requested:
+            # G-04 one-shot: a stopped gate never restarts in-process. The
+            # RECOVERY_ONLY state means unknown dispatch outcomes must not
+            # be replayed here; recovery requires a fresh composition.
+            raise GuardianCompositionError(
+                "dispatch readiness gate is one-shot and was already stopped; "
+                "construct a new GuardianCompositionRoot to restart")
         if self._state is CompositionReadiness.FENCED:
             raise GuardianCompositionError("dispatch readiness gate is FENCED")
         if self._state is CompositionReadiness.RECOVERY_ONLY:
@@ -161,6 +173,7 @@ class _DispatchReadinessGate:
         return self._state is CompositionReadiness.READY
 
     def stop_accepting(self) -> None:
+        self._stop_requested=True
         if self._dispatcher is not None:
             self._dispatcher.stop_accepting()
         if self._state is not CompositionReadiness.FENCED:
@@ -202,6 +215,15 @@ class GuardianCompositionRoot:
     and the three Authorization Ledger CAS callbacks. The fence then owns one
     dispatch_only GuardianOwnerThread; the Dispatcher is created after lease
     acquisition against that exact same object.
+
+    Lifecycle is explicitly one-shot (G-04): once started and then stopped,
+    this root can never restart in-process. The readiness gate's
+    RECOVERY_ONLY state means unknown dispatch outcomes are never replayed
+    in this process, and the dispatcher/owner fence are irreversible, so a
+    restart means constructing a new GuardianCompositionRoot (with fresh
+    one-shot components) and reconciling durable state there. start() after
+    stop() raises GuardianCompositionError instead of silently stalling in
+    RECOVERY_ONLY with retry_recovery() returning False forever.
     """
 
     def __init__(self, *, owner_fence: GuardianOwnerThreadFence,
@@ -241,6 +263,7 @@ class GuardianCompositionRoot:
         self._host=GuardianServiceHost(owner_fence=owner_fence,supervisor=resource_supervisor,
                                        listener=listener,readiness_gate=self._dispatch_gate)
         self._dispatcher_facade = _GuardedDispatcherFacade(self)
+        self._one_shot_consumed = False
         resource_supervisor.set_fence_callback(self._host.owner_fence_lost)
 
     @property
@@ -259,7 +282,17 @@ class GuardianCompositionRoot:
             return None
         return self._dispatcher_facade
 
+    @property
+    def one_shot_consumed(self) -> bool:
+        """True once this root has been stopped and can never restart."""
+        return self._one_shot_consumed or self._dispatch_gate.stop_requested
+
     def start(self) -> GuardianServiceHostReport:
+        if self.one_shot_consumed:
+            raise GuardianCompositionError(
+                "GuardianCompositionRoot is one-shot and was already stopped; "
+                "construct a new GuardianCompositionRoot (with fresh one-shot "
+                "components) to restart — in-process restart is not supported")
         return self._host.start()
 
     def retry_recovery(self) -> GuardianServiceHostReport:
@@ -325,4 +358,9 @@ class GuardianCompositionRoot:
         return self._host.owner_fence_lost()
 
     def stop(self) -> GuardianServiceHostReport:
+        # Stopping a never-started root is a no-op and does not consume it;
+        # stopping after any start attempt consumes the one shot even if
+        # the stop itself fails partway.
+        if self._host.state is not GuardianServiceHostState.STOPPED:
+            self._one_shot_consumed = True
         return self._host.stop()

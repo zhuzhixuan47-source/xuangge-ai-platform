@@ -513,6 +513,24 @@ class GuardianCompositionRootTests(unittest.TestCase):
             # Close only the test ledger handle; deliberately retain the owner guard.
             auth.close()
 
+    def test_n04_stop_then_start_is_explicit_one_shot_error_not_silent_stall(self):
+        # G-04: CompositionRoot is one-shot. stop->start must fail closed
+        # with a clear error, never stall in RECOVERY_ONLY/retry=False.
+        with tempfile.TemporaryDirectory() as td:
+            root,fence,auth,guardian,listener,resource=self.build(td)
+            self.assertTrue(root.start().accepting_requests)
+            self.assertFalse(root.one_shot_consumed)
+            root.stop()
+            self.assertTrue(root.one_shot_consumed)
+            self.assertEqual(root.state.value,"STOPPED")
+            self.assertEqual(root.readiness,CompositionReadiness.RECOVERY_ONLY)
+            with self.assertRaisesRegex(GuardianCompositionError,"one-shot"):
+                root.start()
+            # State stays observable and unchanged after the rejected start.
+            self.assertEqual(root.state.value,"STOPPED")
+            self.assertEqual(listener.started,[("a"*32,7)])
+            auth.close()
+
 
 if __name__=="__main__":
     unittest.main()

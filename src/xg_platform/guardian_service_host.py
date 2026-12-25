@@ -112,10 +112,26 @@ class GuardianServiceHostReport:
     owner_generation: int | None
     listener_started: bool
     recovery: GuardianRecoveryReport | None
+    # G-05: per-step outcome of the most recent owner_fence_lost(), so a
+    # caller can distinguish "fenced and confirmed stopped" from "fenced
+    # but the listener stop is unconfirmed". None means that step has not
+    # been attempted (or was not applicable, e.g. listener never started).
+    fence_listener_stop_confirmed: bool | None = None
+    fence_gate_confirmed: bool | None = None
+    fence_supervisor_confirmed: bool | None = None
+    fence_errors: tuple[str, ...] = ()
 
     @property
     def accepting_requests(self) -> bool:
         return self.state is GuardianServiceHostState.READY and self.listener_started
+
+    @property
+    def fence_fully_confirmed(self) -> bool:
+        """True only when every attempted fence step confirmed."""
+        steps = (self.fence_listener_stop_confirmed, self.fence_gate_confirmed,
+                 self.fence_supervisor_confirmed)
+        return any(step is not None for step in steps) and all(
+            step is not False for step in steps)
 
 
 class GuardianServiceHost:
@@ -160,6 +176,11 @@ class GuardianServiceHost:
         self._listener_stop_timeout = float(listener_stop_timeout_seconds)
         self._listener_stop_thread: threading.Thread | None = None
         self._listener_stop_error: BaseException | None = None
+        # G-05: last owner_fence_lost() per-step outcome, surfaced in report().
+        self._fence_listener_stop_confirmed: bool | None = None
+        self._fence_gate_confirmed: bool | None = None
+        self._fence_supervisor_confirmed: bool | None = None
+        self._fence_errors: tuple[str, ...] = ()
 
     @property
     def state(self) -> GuardianServiceHostState:
@@ -174,7 +195,13 @@ class GuardianServiceHost:
         with self._state_lock:
             instance_id = getattr(self._lease, "guardian_instance_id", None) if self._lease is not None else None
             generation = getattr(self._lease, "owner_generation", None) if self._lease is not None else None
-            return GuardianServiceHostReport(self._state, instance_id, generation, self._listener_started, self._last_recovery)
+            return GuardianServiceHostReport(
+                self._state, instance_id, generation, self._listener_started,
+                self._last_recovery,
+                fence_listener_stop_confirmed=self._fence_listener_stop_confirmed,
+                fence_gate_confirmed=self._fence_gate_confirmed,
+                fence_supervisor_confirmed=self._fence_supervisor_confirmed,
+                fence_errors=self._fence_errors)
 
     @staticmethod
     def _validate_lease(lease: GuardianOwnerLease) -> None:
@@ -424,11 +451,20 @@ class GuardianServiceHost:
             self._state = GuardianServiceHostState.READY
 
     def owner_fence_lost(self) -> GuardianServiceHostReport:
-        """Fail closed after a fence-loss notification; never release a stale lease."""
+        """Fail closed after a fence-loss notification; never release a stale lease.
+
+        G-05: every step's outcome is recorded and exposed in the returned
+        report (fence_*_confirmed / fence_errors) instead of being swallowed.
+        Calling this again while FENCED is the retry entry point: steps that
+        already confirmed are not repeated, unconfirmed steps are retried
+        (the listener stop reuses any in-flight stop thread). The stale
+        lease is retained in all cases.
+        """
         with self._lifecycle_lock:
             with self._state_lock:
                 self._state = GuardianServiceHostState.FENCED
                 listener_started = self._listener_started
+            errors: list[str] = []
             # Initiate the physical listener stop first (G-03), but publish
             # the fence to the dispatch gate while its bounded drain runs:
             # readiness must be observable immediately, not only after the
@@ -440,26 +476,51 @@ class GuardianServiceHost:
             if listener_started:
                 try:
                     stop_thread = self._begin_listener_stop(self._listener_stop_timeout)
-                except Exception:
-                    stop_thread = None
-            if self._readiness_gate is not None:
+                except Exception as exc:
+                    errors.append(f"IPC listener stop could not start ({type(exc).__name__}: {exc})")
+                    with self._state_lock:
+                        self._fence_listener_stop_confirmed = False
+            if self._readiness_gate is not None and self._fence_gate_confirmed is not True:
                 try:
                     self._readiness_gate.owner_fence_lost()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    errors.append(f"readiness gate fence unconfirmed ({type(exc).__name__}: {exc})")
+                    with self._state_lock:
+                        self._fence_gate_confirmed = False
+                else:
+                    with self._state_lock:
+                        self._fence_gate_confirmed = True
             if stop_thread is not None:
                 try:
                     self._finish_listener_stop(stop_thread, self._listener_stop_timeout)
+                except Exception as exc:
+                    # Retain the lease reference and fenced state; do not claim
+                    # listener shutdown or permit a replacement owner. The
+                    # failure is observable and retryable via this method.
+                    errors.append(f"IPC listener stop unconfirmed ({type(exc).__name__}: {exc})")
+                    with self._state_lock:
+                        self._fence_listener_stop_confirmed = False
+                else:
                     with self._state_lock:
                         self._listener_started = False
-                except Exception:
-                    # Retain the lease reference and fenced state; do not claim
-                    # listener shutdown or permit a replacement owner.
-                    pass
-            try:
-                self._supervisor.stop_accepting()
-            except Exception:
-                pass
+                        self._fence_listener_stop_confirmed = True
+            if self._fence_supervisor_confirmed is not True:
+                try:
+                    self._supervisor.stop_accepting()
+                except Exception as exc:
+                    errors.append(f"supervisor stop unconfirmed ({type(exc).__name__}: {exc})")
+                    with self._state_lock:
+                        self._fence_supervisor_confirmed = False
+                else:
+                    with self._state_lock:
+                        self._fence_supervisor_confirmed = True
+            with self._state_lock:
+                if errors:
+                    self._fence_errors = tuple(errors)
+                elif (self._fence_listener_stop_confirmed is not False
+                        and self._fence_gate_confirmed is not False
+                        and self._fence_supervisor_confirmed is not False):
+                    self._fence_errors = ()
             return self.report()
 
     def stop(self, timeout_seconds: float | None = None) -> GuardianServiceHostReport:
