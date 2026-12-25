@@ -1,0 +1,30 @@
+﻿"""Closed child-process Handler ID registry. Entries are trusted static code only."""
+from types import MappingProxyType
+
+STATIC_HANDLER_REGISTRY = MappingProxyType({
+    "xg_platform.project_readonly_handlers:list_directory": ("xg_platform.project_readonly_handlers", "list_directory"),
+    "xg_platform.project_readonly_handlers:read_text": ("xg_platform.project_readonly_handlers", "read_text"),
+    "xg_platform.project_readonly_handlers:read_test_result": ("xg_platform.project_readonly_handlers", "read_test_result"),
+    "tests.worker_handlers:return_text": ("tests.worker_handlers", "return_text"),
+    "tests.worker_handlers:write_stdout_noise": ("tests.worker_handlers", "write_stdout_noise"),
+    "tests.worker_handlers:too_slow": ("tests.worker_handlers", "too_slow"),
+    "tests.worker_handlers:spawn_child": ("tests.worker_handlers", "spawn_child"),
+    "tests.worker_handlers:return_non_string": ("tests.worker_handlers", "return_non_string"),
+    "tests.worker_handlers:read_openai_env": ("tests.worker_handlers", "read_openai_env"),
+    "tests.worker_handlers:exit_abruptly": ("tests.worker_handlers", "exit_abruptly"),
+    "tests.worker_handlers:corrupt_protocol_stdout": ("tests.worker_handlers", "corrupt_protocol_stdout"),
+    "tests.worker_handlers:write_marker": ("tests.worker_handlers", "write_marker"),
+    "tests.worker_handlers:return_long_text": ("tests.worker_handlers", "return_long_text"),
+    "tests.worker_handlers:raise_runtime_error": ("tests.worker_handlers", "raise_runtime_error"),
+    "echo": ("tests.worker_handlers", "return_text"),
+    "noise": ("tests.worker_handlers", "write_stdout_noise"),
+    "slow": ("tests.worker_handlers", "too_slow"),
+    "child": ("tests.worker_handlers", "spawn_child"),
+    "bad": ("tests.worker_handlers", "return_non_string"),
+    "env": ("tests.worker_handlers", "read_openai_env"),
+    "crash": ("tests.worker_handlers", "exit_abruptly"),
+    "corrupt": ("tests.worker_handlers", "corrupt_protocol_stdout"),
+    "marker": ("tests.worker_handlers", "write_marker"),
+    "long": ("tests.worker_handlers", "return_long_text"),
+    "runtime_error": ("tests.worker_handlers", "raise_runtime_error"),
+})

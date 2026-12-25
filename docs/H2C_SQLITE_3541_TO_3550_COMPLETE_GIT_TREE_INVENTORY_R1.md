@@ -1,0 +1,541 @@
+# H2-C SQLite 3.54.1 → 3.55.0 Complete Git-Tree Inventory r1
+
+Date: 2026-12-20  
+Status: Complete recursive Git mirror tree comparison; official Fossil source verification still required.
+
+## Exact refs
+
+- 3.54.1 mirror commit: `57520227c95396ce39ba6ecaac8d475b78dd3964`
+- 3.55.0 mirror commit: `65ceee7c97b1ec3db2c2e76a78f3c254abc1d473`
+- Both recursive Git tree API responses reported `truncated=false`.
+- 3.54.1: 2,290 blob files.
+- 3.55.0: 2,332 blob files.
+- Added: 53; removed: 11; changed blob SHA: 407; unchanged: 1872.
+
+This supersedes the earlier assumption that the compare endpoint's 300-file cap prevents complete file inventory. The compare endpoint was capped, but both recursive Git tree responses were complete. This is a complete Git-mirror tree inventory for the two pinned commit SHAs, not yet an official Fossil manifest/source authenticity verification.
+
+## Change counts by top-level directory
+
+| Directory | Added | Removed | Changed |
+|---|---:|---:|---:|
+| <root> | 0 | 0 | 9 |
+| autosetup | 0 | 0 | 1 |
+| doc | 1 | 0 | 2 |
+| ext | 16 | 5 | 161 |
+| mptest | 0 | 0 | 1 |
+| src | 0 | 0 | 64 |
+| test | 35 | 6 | 162 |
+| tool | 1 | 0 | 7 |
+
+## Key path evidence
+
+- `src/os_win.c`: UNCHANGED; 3.54.1=8c6b258094b1b0c72648f01e55fcdeea9f62fe36; 3.55.0=8c6b258094b1b0c72648f01e55fcdeea9f62fe36
+- `tool/mksqlite3h.tcl`: UNCHANGED; 3.54.1=8ba00ab4c71e0a080c783f37f65bede3e0ef4bbc; 3.55.0=8ba00ab4c71e0a080c783f37f65bede3e0ef4bbc
+- `src/wal.c`: CHANGED; 3.54.1=77161f3df91ff37fe5174a64c3e5c9062707bba7; 3.55.0=9ede17c6c79268e70ea9685883ba4d5333a7375b
+- `src/sqlite.h.in`: CHANGED; 3.54.1=38432a75b0c842b9e03e9fb4d939e1067f274950; 3.55.0=4411cc1d0f6caeaa666797deeb38948a692ed6fc
+- `src/sqliteLimit.h`: CHANGED; 3.54.1=ff67a3df1e7219f4e515b366e2db9258c723ad53; 3.55.0=6a1e48b8358cfce6127df3528a5bb5f68cedd6d4
+- `Makefile.msc`: CHANGED; 3.54.1=4e4dca400e56666a9a19a6c1715a7e279fff7a9c; 3.55.0=88b067d6531a5db4f932f081d3c0838d62b733ee
+- `Makefile.in`: UNCHANGED; 3.54.1=b75e6de869d1205d7d4ca650826ce8fac028e7a1; 3.55.0=b75e6de869d1205d7d4ca650826ce8fac028e7a1
+- `main.mk`: CHANGED; 3.54.1=78535a21401f7867e7b2c73f69e3f90a969d3970; 3.55.0=234409cf649d6250926a2fe6c0ea4fb67a799805
+- `src/pager.c`: CHANGED; 3.54.1=b32759448f55f06690c090ff69b86d62edea70c1; 3.55.0=2687b12352d12b0efa02bdb3191ab49b74a7d43b
+- `src/btree.c`: CHANGED; 3.54.1=420ba409ce64aa75b5b658545c464f06f62b5555; 3.55.0=aa6a0d4c2a2ed68b0774ebba2777d1c90967a372
+- `src/pragma.c`: CHANGED; 3.54.1=d87e75c6e727a5159f85c325624368d255bb8d76; 3.55.0=b83a928461084cf430f7c703d0a9c1b27d4d636d
+- `src/sqliteInt.h`: CHANGED; 3.54.1=141ac1088ae5a0136d4c7e3b6ecf55e17c02815b; 3.55.0=0cd79e69030df5e52adac7b99ed20738e2200d35
+- `src/prepare.c`: CHANGED; 3.54.1=19b5546076535c148b5bd4db81fbdaac10a45312; 3.55.0=bb2418bba1664dbecbcd4734c90ba4a17db76a69
+- `src/vdbe.c`: CHANGED; 3.54.1=8cdbe572c5aada751ed27f2df5db350fcb2d3a22; 3.55.0=d9636be1f95867027d1f7f211dad6755725a4d8b
+- `src/malloc.c`: CHANGED; 3.54.1=942934644b314d3d040a677f525326f655cba37f; 3.55.0=7a5dd34765bc3aa16ba8ffb2abea75d6126abbc6
+- `src/os.c`: CHANGED; 3.54.1=b2c0871c27799947636ee1d4cd28f300b4ded9ad; 3.55.0=d79ac017f6e1c1026dfc5f303a5734e5b2617ec2
+- `src/global.c`: CHANGED; 3.54.1=020eb2c02b83161e60ca8a6415bc8b2635e06030; 3.55.0=e4c35714bfc97b3266c75571bbe352622341efe1
+
+## Full changed-path and blob-SHA inventory
+
+- CHANGED `AGENTS.md` — 3046f2f7f47c74f8578c751438aa1b4dd5116cd2 → 33f25590786c41eee6b7dbf42ea93d1e9315d353
+- CHANGED `LICENSE.md` — 5f59bb8fefd54767e2eb08a17d0dc19007958d90 → aa439fce58d0cfc4d21f0bdfbb48e09d3eda3a67
+- CHANGED `Makefile.msc` — 4e4dca400e56666a9a19a6c1715a7e279fff7a9c → 88b067d6531a5db4f932f081d3c0838d62b733ee
+- CHANGED `README.md` — 04011a9b990e38ce5c5ab38156eb40faf00698bf → 966bad3f8601d40d983e1e0e818562a41acb29e2
+- CHANGED `VERSION` — 5bf0dc11f2314a3f5abc26e4b6dff455db6fb925 → 8265151962455206d09767d7f72d0d70e5aeaeca
+- CHANGED `autosetup/sqlite-config.tcl` — 9316e0c06e50380e6e5664d9efacf9559e0d5dbd → d2f07c23be34a8a48660769053f84fa3dafadf52
+- CHANGED `doc/compile-for-unix.md` — 636dded3ef98a33be8e0528a7936268d44f1cf2e → 7dfc911d42beae4e470153eb19e30496df02660c
+- CHANGED `doc/compile-for-windows.md` — c5e3752c5d73c39d9c8367948160220eded789e2 → daf7db5a637001463cc066da108678d4cb331f04
+- CHANGED `ext/expert/expert1.test` — e9f741538afca0b9d059b1199819af541a673dc6 → 66f7de4e051adac2d950659eb9c849eb34e7b095
+- CHANGED `ext/expert/sqlite3expert.c` — 9d3cf7f7bd1361afbedaa29d7b1470e343a6ef3e → 376ef7afd18f6bec717312b7016c77d2736d9fec
+- CHANGED `ext/fts3/fts3.c` — ada95abd2d28406c182b2f4d7ab04e73228dda5b → f2791285fd17ac276c8bc41ba6ba57dfdb5d03ff
+- CHANGED `ext/fts3/fts3Int.h` — fea31aae8410ae9181d0f37f30d3d1f036b5dad0 → bc007d4888dd1492bdc1b84a9016c9a4ce056488
+- CHANGED `ext/fts3/fts3_aux.c` — 0d4cf7f182a227039f0c33c094af125333b318dd → c39a5b491f2e481667c7da8cce58e335509ae3dd
+- CHANGED `ext/fts3/fts3_expr.c` — 09cfc1192a4b16c0dac1b28ad3e6cce1f6576b39 → 683572bbcaab1d99a6808c73b2c2f8dc956869d5
+- CHANGED `ext/fts3/fts3_snippet.c` — 8ff8c18f3920ac90207b30ecb3f191ec0c50754d → 20b71dbfe0c264ea2804c07a3bdd3be078c18af7
+- CHANGED `ext/fts3/fts3_tokenizer.c` — 24c237a89d5a79142fb6cf12d00bc7260d0a28c7 → ad3df880e2ca06897ca4e8f723adb23502a33d82
+- CHANGED `ext/fts3/fts3_write.c` — bdf8f87fdbf4f7993ca31d031c5a218218eb0f90 → fea272c48b5dab0a234799ca4d45bf83c18cab07
+- CHANGED `ext/fts5/fts5Int.h` — d5404535cc0614025f21106a42bffaddf6dff6ef → 83f66655f9cf178939cfe83597b6a4330c96e7a9
+- CHANGED `ext/fts5/fts5_aux.c` — fbd84564f5aa63d5dc038a50c234980461d9e1a3 → 4c489529a063ed38dcfe839285b8b43b00dce190
+- CHANGED `ext/fts5/fts5_config.c` — cea14b500b26ddeb2a9433dc0a2bea9cded9e9d7 → 0251c37d4d3dd701da0eef949018614cb21fbafc
+- CHANGED `ext/fts5/fts5_expr.c` — 844534a9e04a27e8ba0d76629bee5026a97b2f76 → 5601d3310519035e01159afb55c895e77c04acde
+- CHANGED `ext/fts5/fts5_hash.c` — b37970cf1e8c5f1fe91b8a444d6e911303d52886 → 1b438faf90c917ef09c7b8f844e15d35c3e39a6b
+- CHANGED `ext/fts5/fts5_index.c` — 27bf3c39d520edbcefe81ebaed1b6c661e0111d0 → 5547bc52ffc7de555ab923777954028f8eb6ddb7
+- CHANGED `ext/fts5/fts5_main.c` — 8faae3c93c57197e272190745808d68c057f9fbd → a30cb063de6a80bd1cd378b3f0ce31bedff2e1a0
+- CHANGED `ext/fts5/fts5_storage.c` — 3d9babd72717ea5365a91ae7bc14b754472a354f → 07e44f56666d79e332737944d2a061cae839685d
+- CHANGED `ext/fts5/fts5_vocab.c` — 315f2cac99b3d8b48a1860d0a9b956a417b66efe → f4d2e918f561fe31180aec633108588fdd0990a5
+- CHANGED `ext/fts5/test/fts5alter.test` — bb5f78dc86f09559d12ef9cab1f1494ccd430618 → 9d7e95dfa73763aad1721a7a53ddb2564c4a5b2c
+- CHANGED `ext/fts5/test/fts5aux.test` — 42d3c4b0825f8d26cc03fefba1356dc8331f6249 → 72c595d1b82f656848e148188a0b4b661161241f
+- CHANGED `ext/fts5/test/fts5bigtok2.test` — 7bc6c85205872db1d36e771b9b478a3c8c55217b → fd3a7a2a0ebf9ef0759d8859705a8257f18a4de6
+- CHANGED `ext/fts5/test/fts5circref.test` — 8732fa17ddff0c74eb730fdca26126ec0405549a → bef9912406b5760ebfff02135ddbf18774871155
+- CHANGED `ext/fts5/test/fts5config.test` — 28f3146ea3f7b6cf742a544b282e2e21ea5850d1 → b7bc0fd10f58a5f2ecdf42098aee690a859f6662
+- CHANGED `ext/fts5/test/fts5content.test` — 05b5cc611345f8b98cd4d19387b27349c657d492 → fdf4396903a4a04d1ea11c97c29a80a76692b42e
+- CHANGED `ext/fts5/test/fts5corrupt.test` — 438fbab875c8daefe05ed85dfb4ae8dfddc789dd → 667d8300225511c386238f67f59d9729bd333c65
+- CHANGED `ext/fts5/test/fts5corrupt3.test` — 055902823bd05e94eae8cb6221b853e1941aca2f → 1c6db9f110a06368cf0a67295ec947442d8bdbd2
+- CHANGED `ext/fts5/test/fts5corrupt5.test` — 23468b4c1531f98c4db4a3fb7045be223cc93f6a → 0626d39663162836cd50478a5c1e8f3a233e3d1e
+- CHANGED `ext/fts5/test/fts5corrupt7.test` — 84a586928f07b973df33615f522d2b2d1d8f59d7 → 3348b510ba0ddcddeb40fd695a5ea1140448e029
+- CHANGED `ext/fts5/test/fts5corrupt9.test` — 6cf06f8360a9188849479f6ad7d13086fa088b3a → c5077bc009ebef3ad3adb0f078f476410dffab22
+- CHANGED `ext/fts5/test/fts5corruptB.test` — d3c4af1c4460d3b5c4e66d555958954076800574 → a16116e767597a9b4bd0d4fe1355663049740e98
+- CHANGED `ext/fts5/test/fts5fault4.test` — 2b4f6c4d2aaef69d166830731e25d5d2cd5b31c6 → 66038b886c20a4604489b04891c66955366cd258
+- CHANGED `ext/fts5/test/fts5fault8.test` — dc060a15928c324d0bb616a521ca2964ccc52a00 → 49524d5dd26bd6ac282cf0f377b4cbaf4c55a2e2
+- CHANGED `ext/fts5/test/fts5faultI.test` — a2b04af8f57063574a84d6887c4ab684d438bf99 → 3810d34e07ea2976f56252176fc9b51325e14cb9
+- CHANGED `ext/fts5/test/fts5limits.test` — 90d175aa3108f1892a1eedc33c198c40241ba5c1 → 096f95dbf9bcff144635a5ef98c984dd3a71a2d8
+- CHANGED `ext/fts5/test/fts5misc.test` — d6afbb08a8dea8e1a7d12ba89fe301cb48f518b2 → 658bfbf8673c65385ce3eab1271442fe462ebf55
+- CHANGED `ext/fts5/test/fts5near.test` — 82b92fde0c98651206df05efee702e210c315c53 → c25604d0283ade7e071a8a8eb0680fb2b4b6761f
+- CHANGED `ext/fts5/test/fts5plan.test` — 57d5254a35f080a56f8f210d16ebba7cf4d9d488 → a804cb02d5e0f2e24cb4e10fb2d0e1816f188713
+- CHANGED `ext/fts5/test/fts5rank.test` — 7a700cb97f391e2419b6911979a708cd4f08e10a → 002067c5f3025a33554eabed3fc4bbceaabbdf4a
+- CHANGED `ext/fts5/test/fts5savepoint.test` — bf6605228205b5fae0e2a8cc36940a83daaed929 → edbb46bab61e4df9629ca99716d97cf567006d24
+- CHANGED `ext/fts5/test/fts5secure.test` — 73149461629e276adb0510749026c7e0acc74a60 → ce8ae4fa4262fb5636a32d09bbe28a6c4c8a26f2
+- CHANGED `ext/fts5/test/fts5secure5.test` — ca8570211cb62bc9730f59dfa150b04624c17abf → 070fbeb7e2f332e5dc80e1247ae8fa6d7528992a
+- CHANGED `ext/fts5/test/fts5secure8.test` — 2a627338f6158cc90678130840b55067322f0772 → 106bf31b70422dfa4a02657770719c7629b18578
+- CHANGED `ext/fts5/test/fts5simple.test` — ad59bf0d9e660c4e13663ef35a47010eda21eae7 → c52e00d06e9a9d530f9f7f52a84b89237c2a831b
+- CHANGED `ext/fts5/test/fts5tokendata.test` — 7f75f4fa8ed6ebc9825e8d402c71b14f086c3f56 → ecade75035d4d3594373f72e3923993630d69bff
+- CHANGED `ext/fts5/test/fts5trigram.test` — 377e3f7813308ff40943356695d1f250607bc44a → 277ad18dad787bcfbe507166f137a37aa7c4e136
+- CHANGED `ext/fts5/test/fts5unindexed2.test` — c0abfc39801e3690067b178b3ebee37ed2184445 → 96d8ead19b187a257d0e06d6f82863fe52270318
+- CHANGED `ext/fts5/test/fts5vocab.test` — f8b7d6eba99276f3a2cf594f5ab1a6e5483b6103 → e90a60dc717667efa214cd87b2a453a39033c78e
+- CHANGED `ext/fts5/test/fts5vocab2.test` — eadcfab9c31e6740fa1cd12151de3d1888a782cb → b7cd10efc5de745d4ea0bead8d0c5a5068f6454b
+- CHANGED `ext/intck/intck1.test` — ef29c2c54c2b618210da250bc2bc729fc47e7fa3 → de257995dcc7119a348d9dc859bf3abd4eb52739
+- CHANGED `ext/intck/sqlite3intck.c` — f39a8e7887b66d9c59e445d54988e5f0c33e22a5 → c387839255f0ab4c43f371f336c80549ca116375
+- CHANGED `ext/misc/README.md` — 6d34ab9afbcbd21712a3b4eddaf8d9ee98521621 → 271e7bc77110d5e66fb27eeb5f9b6c3964043998
+- CHANGED `ext/misc/amatch.c` — a79a5643f44293e8b355e946b04d5a98fc0d2879 → 4f61b777788a949378ad2bdfc4ae666633626f7a
+- CHANGED `ext/misc/appendvfs.c` — 9397a323754132ab3727290f298d80cb077ac81a → 87afcd266ade01bbf4ef5260aece8f2cf5501bd4
+- CHANGED `ext/misc/base64.c` — 3334222f718edeb0dadb741df48ba8b29f78c4cf → d0b827758ad3dd54f529553befaca71e93893089
+- CHANGED `ext/misc/btreeinfo.c` — c99e4f7f30265f65488b789efdc88ea8fa20152c → 7d742f8b82bd950e66167b4568f8af56109c0950
+- CHANGED `ext/misc/cksumvfs.c` — b601c85daa2ac8c81cd97f1ea4b11c5409db6859 → 0a520482d8a7e494fb636b01ea5f78dd2aa002f4
+- CHANGED `ext/misc/completion.c` — 37237d9c9f26454a4c3112035b78efbfa56c2205 → 527e5e9980474517d86c6cdd057f62d250896ee1
+- CHANGED `ext/misc/csv.c` — 3feff09ca4076ef5f25e7f7a5936e01745761f9f → 6925736241a49384d04083f0ec805357478a2d4c
+- CHANGED `ext/misc/decimal.c` — 322fc427cfb11e032d570068350db51bc04de600 → 4140755bd1412d1f95d90e95030caa457b6ea6cb
+- CHANGED `ext/misc/diskused.c` — e0b8f1828b8ce0023a514b8d195362827636dc11 → 4cd164bd9c08323212e2730ae39b95e01d843d7a
+- CHANGED `ext/misc/eval.c` — 32fc8dd1b60afd4ac90d18c8492a80373100ac48 → 90c928e5e8713304efda5e5e9b7a0a4e2e8c9b8a
+- CHANGED `ext/misc/fileio.c` — eafade010a80537f6f63154a7c708cd6b14ebbb8 → 00505ba6deec5b655441dab89d467270797a93af
+- CHANGED `ext/misc/fossildelta.c` — 81491726572bef9d08d4345e002f6f26021ff5e6 → a05d3c70f8be38a2ea6650509c5b0752d0238a23
+- CHANGED `ext/misc/ieee754.c` — f551b2265a06dc77b4907b7f61d0156d355f50bf → 44cf60a6c33dd1cba32e0de41eaf4926975f05dc
+- CHANGED `ext/misc/nextchar.c` — 79c64fef153aa4f794a69269816e1919c04d59c7 → e4dbfaf0c22ecfbf40febd4a3bf0108009d149d4
+- CHANGED `ext/misc/regexp.c` — 8d3cc38442f114cf68efe19c0f4bd17578f3512c → 374b4d4da73a9950019908f470e3ccfa4e792843
+- CHANGED `ext/misc/series.c` — 7f7573e6b33275e224b5565b08a3bc9d343db3e6 → 6b4ba25ffacdaf84075672a391b963099712482a
+- CHANGED `ext/misc/sha1.c` — 11a94c2ac588ae6398681ddc262a187bea205f8f → 27ade2b1dfecd3eeeacf8cc1819b46dfd6ecfab8
+- CHANGED `ext/misc/shathree.c` — 546459e72dd191ace5422e220f4afd938a971ef3 → 7cb0027e1227e08c7ede4e7c0a92708189826911
+- CHANGED `ext/misc/spellfix.c` — 48acd983dc235caffe969ee56ea3d727802a4d44 → 6ab04007ef3d25bc95f4caf521bda8b9c4ca8a0b
+- CHANGED `ext/misc/tmstmpvfs.c` — b39d01e65dfdb26161f898eb88d1f8f5cd501974 → 076eca78ddd7e7a015ea184ab6dc34ad0eb16c90
+- CHANGED `ext/misc/vfslog.c` — cb5bc5513ab857bbd13b8a3d291c4285f39c569e → 5123b5f246272a3fa158b049bfcede444f702a01
+- CHANGED `ext/misc/vfsstat.c` — c7130983e9e822c4b2369e648645a51665baa565 → 42aff16dfd115a1bc00f4653a54f8a85f71523b9
+- CHANGED `ext/misc/vfstrace.c` — 24e75e1171090694bda643ae7ebba83f77beac3e → 530424c6cebb0e9778ec1c62fa7eab1954f172f4
+- CHANGED `ext/misc/vtablog.c` — 6c5e9d130c7e90746dc4540d6fc3008b5c00ae8e → 688ed4cad97cbe784e281f303dc70524fc9e6f34
+- CHANGED `ext/misc/zipfile.c` — edcdc6af8e232e701315a5b6dbc7ad0a3f1af235 → 1cc99c69bb4a97f8cf165c77bbef7af841fb2061
+- CHANGED `ext/qrf/README.md` — 68919fe61df266fd7bcc2477b261e1bb76c52bd6 → 394390e61331bba7c610b7d1546744ed0f81304a
+- CHANGED `ext/qrf/qrf.c` — 8a8bfceb55e0c5037661edca5d0809445c8596ea → 4e857225ba64e48638161dc605d1aeb8d176429f
+- CHANGED `ext/rbu/rbu11.test` — 513ab29f63142d516c039bc2c3c463a2be8ca2cb → 3089da04d38cbf002532a11adc8a8b57cff4cc4c
+- CHANGED `ext/rbu/rbu3.test` — 4ea6adbcdaaac27571168f4ddd423ff5e3924698 → e579f3f979281ce800a11865392a7fe3229f43de
+- CHANGED `ext/rbu/rbucorrupt.test` — f05b6d1dbbfbe300317832aa54346e58b498201b → c4ab6c5c311673cc7f3253455e814872f0ad09b8
+- CHANGED `ext/rbu/rbufault.test` — d35c389d7be165672d03981f0b1084fb6b718e8c → fdb3a613dc22ead83b92e09b3ffff51530d8006d
+- CHANGED `ext/rbu/rbufault2.test` — fafe0ede7d2d62fa7f1b0cc53c532dca901fa174 → c6265c084d5c62a9f8c51f4893c44da28edbae87
+- CHANGED `ext/rbu/rbumisc.test` — 5b4a5371f4bd70e5c513107df89938e7105dedab → 57f0a41c2bbbfc990f230b217c43bca93fc20b60
+- CHANGED `ext/rbu/rbuvacuum.test` — acd562b5d95b84a73713d8ce5e54279d86ea2949 → a19a30e3d6e41a11bac17673b1b4e455d388e11c
+- CHANGED `ext/rbu/sqlite3rbu.c` — 1e9756d1363468bcf08e0c199aecef7d24ebf8a4 → 4a5a18966a22b3934754a2985e7550829ef245b0
+- CHANGED `ext/recover/dbdata.c` — 225f1a9b3fe32d9e21526683c3dba6fd29454648 → bc93c2a14341212155f0ece4c5b23c62f08500d4
+- CHANGED `ext/recover/recover1.test` — 11a43780d971ca0d3eeecf0861879ed4efdc2b34 → ecca0c0cc24b24bf7b185621b1910e1a51065264
+- CHANGED `ext/recover/recovercorrupt2.test` — ab6c94804def26971bf10235432e4afe5080d3ad → cc054a0f1bdce0d22ec9071fd77e317ab62f5fe5
+- CHANGED `ext/recover/recovercorrupt3.test` — 9a7c2d09469001ace9c0ce32b0eaf46b13d17639 → 0722d8dee9bf02e5fc6f6414eafd3e5c4db42427
+- CHANGED `ext/recover/recovercorrupt4.test` — 25cfb88fa33a9e9d556cf36ef9b977659d069bf0 → 068c88bc4e32960b9753993eef8325c41a8dee64
+- CHANGED `ext/recover/recoverpgsz.test` — f921a7869254edd1d643aca0441825c883777d50 → 904a09275cc9dddcd6b01d30cfbd1a59f5f8541a
+- CHANGED `ext/recover/recoverrowid.test` — 5855e84fa65055bd4988bf55a607acdd994582f1 → 4f5271b5d8fba4278d6128f6e98cc854d0ced645
+- CHANGED `ext/recover/recoversql.test` — 0a6726727da7f74e61b1f7bfba58999276b2b520 → 0aa0e73299ecfc55f1b505180832b985ac08c126
+- CHANGED `ext/recover/sqlite3recover.c` — eedf178917410866ae9125dff2506c5bd2078a48 → 6ce420cf1eb822f50ec411092bd51b89f234c631
+- CHANGED `ext/recover/sqlite3recover.h` — 7a1cd1cd878f26d34f2b7aeebc39b0f8059a3735 → 044a752b6fbbac328ea2bb95ae40976a9af482de
+- CHANGED `ext/recover/test_recover.c` — f8ab41dc28143cc71b7ea924f9bf575b4431580c → 39adaa2b9d4f933d5df9368891b1a9bf9a265ff0
+- CHANGED `ext/rtree/geopoly.c` — dd2ea83e6cb0e1380a27c8705ff130624c5dd91c → e657631a10bc816e6f8976b18cb9dc4988a22fe4
+- CHANGED `ext/rtree/rtree.c` — a528ffea794f52ae24bbc0456a99eb642da84e1b → 4363055d6a0f6b7a3d18c94c54fcc4e6bacdb649
+- CHANGED `ext/rtree/rtree1.test` — bb45e78d270e8055fd175cb812da1893100d33ae → 00da9c56fddbde81b1b4078f484b8e5ab11c2e69
+- CHANGED `ext/rtree/rtree3.test` — c980863dbbc5780032bf5c60797bdda37251cd53 → f05e41813ba24008334d32d3afb46bddad335672
+- CHANGED `ext/rtree/rtreeA.test` — 379d0b2b2bb00d0c649bafda204503b2298b85dd → b1390e1450699e8e819fcc378cbdeff3bd3cf9e1
+- CHANGED `ext/rtree/rtreedoc.test` — af6885da7b3f352d015b5d5b36595e7be40243da → d685eacfbed8687f770747222140211c48df50eb
+- CHANGED `ext/rtree/util/randomshape.tcl` — 98725bc9dc270a41d0ef36f2cc0500c1d1adbe35 → 76b6a76bb4a0140c45ef94c6f56627be625f2a5b
+- CHANGED `ext/session/changeset.c` — f39570c4134c61eb58a4cbcc4c8a97192d527c64 → 95e0856728fc47a68b0da822c7f7698df695d07b
+- CHANGED `ext/session/session1.test` — b9e5ff8a208056ced1909b1984d080693ae8526e → 75781b811b196c4a3c475ae5330256f5364f19a7
+- CHANGED `ext/session/session5.test` — 9b8f9ffe12f955bccdc0095d2fc0537ab87cf2c7 → 0d142c9984cf21f2fcb4792d675b0177f7f1c684
+- CHANGED `ext/session/session6.test` — 22fa93cb3575d523cd499eb726019dccb8e1599f → 27018b5d567aa19c2f754b545906de48c42dc0b6
+- CHANGED `ext/session/sessionconflict.test` — a8be01320b66880fa43ad67b9852b012e5d243a3 → c42b8d2bd6b01254fa16dacc975a3bf4026b29e5
+- CHANGED `ext/session/sessioncorrupt.test` — dddf143c237c43d294ef2fc12ac5f95d2f62843c → d218e0b8a8a59a460a5269346333624ac14f3bbc
+- CHANGED `ext/session/sessionfault2.test` — a2dc39e437f93ffe94d2bf3ccb0b560c7e972b24 → c2e0ad3df918f6919429c6a2feabd3adf12f955b
+- CHANGED `ext/session/sessionfault3.test` — dbf8bd79e858f55233d236b0f1311c1547d48fd7 → a350dd3091346231e1001d846d6667e3a03bcf74
+- CHANGED `ext/session/sessionnoop2.test` — 30ec2e8cdce43aa08e8c5abc50530158ae2738a9 → a812afd0455ac659e525169a4784c382755e41cf
+- CHANGED `ext/session/sessionrebase2.test` — be42ece12cc07c1e469fa0fdfbc65dd6ea34bf9d → 8ea5e9df2aea4d7f4561aba6d28fd0d4d1c75527
+- CHANGED `ext/session/sqlite3session.c` — 0e22d221f8a4bee75890f24363f054473a76a15d → 1a7e961cab0e11f18e1243d47b60111a29f862f8
+- CHANGED `ext/session/sqlite3session.h` — 045a1ffeefab5a03f408161bfbd46d5e2a156728 → 23d883468bf92c43fcb8e064a6cc282c3e69c1ec
+- CHANGED `ext/session/test_session.c` — 40680ead74806f39d391e2da627c18469aaae2ae → a3467a76bdf6b35e4a88d65e7251333e29e37fb4
+- CHANGED `ext/vec1/test/vec1bucket.test` — f2c3907d3b52b7988fb2cd68e5225f587345d410 → 783b08bd1a97f9b6c066a4cbb0d04b54a3ebcc35
+- CHANGED `ext/vec1/test/vec1config.test` — 5e8cc92bc40b1007236c45b702333b28107e1ed7 → 43c4ba503dab47efdd2b2d83470821f7e70641c9
+- CHANGED `ext/vec1/test/vec1corrupt.test` — 99721374fa46be40ebc14451dfb36f3c92bd1586 → 9841e84090d42a9b2ad8c917266360dff96af478
+- CHANGED `ext/vec1/test/vec1delete.test` — 74353fcd1b05a088d4e2a1e983a74f7430448be3 → ea8da8bcd7560c9a65b5b02a70ca0cb53a7f7aa7
+- CHANGED `ext/vec1/test/vec1error.test` — a1eb042a534c7272692ade46fb714e6f3de0cc28 → d28089324d9305857234a01114d471f41cc7a5b4
+- CHANGED `ext/vec1/test/vec1fault1.test` — c8abecc07610d2cdb6059134d7b5a5074f7af9d3 → 2c7fc2cbb219259dba8e248ba965f88b374b2096
+- CHANGED `ext/vec1/test/vec1fixed.test` — 0bd7b67f2d3d2222087975974121e703d7565fcb → 43d4835fbaa14da968fcd895271666549e4055ed
+- CHANGED `ext/vec1/test/vec1nan.test` — 038b3b46c3991b3965f6dc3f1ddae989fe54ff63 → c91200fb4309a7641bdc5ef539bf7b2d051c0ba2
+- CHANGED `ext/vec1/test/vec1rollback.test` — 90d26154bedb3d4e5c8f5fd18e83f00e90054ba1 → 303399813e22b83c12905dbe977924903537e61a
+- CHANGED `ext/vec1/test/vec1rotate.test` — 8bdb6322c053d2b3f1b0107dd341ef2de89c77f0 → 1af223b7f4a9d2b09852d167e76d1a29174350b2
+- CHANGED `ext/vec1/test/vec1rotate2.test` — 78384fe69a31e3adb86bd1fc4174e94ff19ab66e → 852c6c4f780cbf8dd9d0e6c00d34b70c9cb3bc8e
+- CHANGED `ext/vec1/test/vec1train.test` — 3c79d4cdb8eeb421289604676c5b9ace5ad0a77d → 70a01674c11d22608d6365c813c5efb0e1862990
+- CHANGED `ext/vec1/test/vec1version.test` — a2f2deb0dc519d0569f1087ebed3d7c2020cee41 → 33a27f8fd5a778e8449268f4ba4d798130ca1bf9
+- CHANGED `ext/vec1/vec1.c` — c0060b2563e9e5061ab4809e6259466698b35d29 → 7d49825d57860fca573a5d727b3b427b81839ab7
+- CHANGED `ext/wasm/GNUmakefile` — c856022fdfb01171330984c1d6ea0b1551cdd2a3 → 92d760cff12575df32d5327bf5e1e3d3e5786b5e
+- CHANGED `ext/wasm/README.md` — 48a2537c660fe4881c655258325b58ee880438c9 → 116157c7f7b1334eec2459a3393790ad7830f1d0
+- CHANGED `ext/wasm/api/README.md` — 279d216bf08e1dc334268e14679c93fddf251de9 → bf72d7f6d4e81f167ee9c05b506b86f65f261e73
+- CHANGED `ext/wasm/api/extern-post-js.c-pp.js` — a3a02c8019db74c5f69a41eef947b465eebe9ad3 → 156aa51903e4a11987d65f7e733567f67d7918cc
+- CHANGED `ext/wasm/api/opfs-common-inline.c-pp.js` — 422e6db166722984cc1e28870bd3af1997ff6366 → 52fe53426ee1145c30a9c66be08166d1993b0230
+- CHANGED `ext/wasm/api/opfs-common-shared.c-pp.js` — 224a69cf117c2ae77af7ee6b427506b87443eaa6 → b200fd7f449206b4c4585c8a4dbb58cb353ad1c5
+- CHANGED `ext/wasm/api/post-js-footer.js` — f8050ddd3d1834b6c7be6fbb61839158efb050d7 → 10888ddf8bbc14e7944a2b0733573fa847644862
+- CHANGED `ext/wasm/api/post-js-header.js` — 348f80ea0bae9b1a34568ed0eff831b9afc66afd → 8bc55ce581243a64f22a57ac172a8bf13afa9684
+- CHANGED `ext/wasm/api/pre-js.c-pp.js` — 1a3d46f1d962cb1c53e6259cb8b30f54b9d48683 → 427fd7feb49a77dfdd86b63879927cb150c2c512
+- CHANGED `ext/wasm/api/sqlite3-api-glue.c-pp.js` — ab9dcedefaa2d997168f180374404408117c092c → bcc9376dcfbdecc605211b4cbe3322150bcbac78
+- CHANGED `ext/wasm/api/sqlite3-api-oo1.c-pp.js` — 460c29874df71defd701f2fa2b33dd4237868e4d → 801e3cf165f85eb38a3da77c4aeb0a0f73c6e98d
+- CHANGED `ext/wasm/api/sqlite3-api-worker1.c-pp.js` — ce011ebcb570ababcb88d22feadee62c2bbab8a4 → 1533174f292187809516428b3a5d7aafa920eb7c
+- CHANGED `ext/wasm/api/sqlite3-opfs-async-proxy.c-pp.js` — 92091c1a62613cfcb85b25948186b3f2e6b2b3ad → ec4fa55535fe8aa5342e5734fb8354efa0ee4bdb
+- CHANGED `ext/wasm/api/sqlite3-vfs-helper.c-pp.js` — c8c8c22f66817424c0bc7f9cc23cf8d1a09d92e0 → 00dc35be1901d2d4d0e171ba77fab66f0e437400
+- CHANGED `ext/wasm/api/sqlite3-vfs-kvvfs.c-pp.js` — 4e8d5086086ab172853637f127b70408db1436ff → 8500833e2d8c5d6857ae4a3d1df1122ba1146833
+- CHANGED `ext/wasm/api/sqlite3-vfs-opfs-sahpool.c-pp.js` — 0aa420f7957799df7cc71e1235d0b23c2dc1d9be → 7df849efe29a829bae1acac41c8b688a80ce73a3
+- CHANGED `ext/wasm/api/sqlite3-vfs-opfs-wl.c-pp.js` — 4d4ed44343695a6df8f924ea7c6a10b753256e77 → 93457d7b41c3e82786a880e11aac8ef47627c7fb
+- CHANGED `ext/wasm/api/sqlite3-vfs-opfs.c-pp.js` — 8687302161c250c92d565012dc7edc9d4f1f7d3f → 5e8b0be7d5bf520a8b91c50c713881de12899841
+- CHANGED `ext/wasm/api/sqlite3-vtab-helper.c-pp.js` — 2295c0e628bef241767ff6a6d0828f1f794df6f1 → f8e16068768fbed694f4b81b773e3aeeeda737bc
+- CHANGED `ext/wasm/api/sqlite3-wasm.c` — ec2ab094c958b1824fc6d3bfe6a059129bdf3091 → 81a17605fbd1909bf99c787aa400b54998659d9c
+- CHANGED `ext/wasm/api/sqlite3-worker1-promiser.c-pp.js` — bcbf3fa9f8f221b7f46e673f8ddc549c0f715361 → af9270c04cbac595d4dc634e7364433cf2349bc3
+- CHANGED `ext/wasm/api/sqlite3-worker1.c-pp.js` — 046243baa53820a1e14e72f97e92d97f9454ef2a → 1114fd36cef67901edd90723b75dbb8e381b1074
+- CHANGED `ext/wasm/demo-worker1-promiser.c-pp.js` — 1521edfc177ab7f09e80609e90211121b2947c62 → 77bbd66fecf86e1a9fcea15717377e6afcbbaea2
+- CHANGED `ext/wasm/jaccwabyt/jaccwabyt.md` — 5c30268e89e93d8dbe32e53040d567efbff1cc00 → 075238424b5ec1786b5e31b05f33038d19138e5c
+- CHANGED `ext/wasm/libcmpp.c` — 800952a08d439de4eb040235f99ec340bb41567f → 84b7ba30e509bdf5e6489cfbc975090c5e93dc45
+- CHANGED `ext/wasm/mkwasmbuilds.c` — 81f2cae3a7e6120299f80fd30636696bbe51452b → 7e4232d887da282a5d94f37ed6b0f93c4f368922
+- CHANGED `ext/wasm/module-symbols.html` — 09a8a41e1301173b30c6929bece192e92bc82ce9 → c7b578c9392f6b8f8bdb873756bd161750c24ca0
+- CHANGED `ext/wasm/tester1-worker.c-pp.html` — fb6421cfdf3eb17edd1218231c6f7fad099035e8 → 7b401530432aecf430b0c25bfb42f29e42f2dcfc
+- CHANGED `ext/wasm/tester1.c-pp.html` — 4e3a2a4664d2d1e4c67a6f5ef6e0594fca9fd07e → b8998f34dc24c9189e90012c830d860cb7236b11
+- CHANGED `ext/wasm/tester1.c-pp.js` — 5c6e1fe959cf42ebcb888e383c77e8e80df3accb → 2306551a456dfbf8d6d684f804a791e0436dd960
+- CHANGED `main.mk` — 78535a21401f7867e7b2c73f69e3f90a969d3970 → 234409cf649d6250926a2fe6c0ea4fb67a799805
+- CHANGED `manifest` — cb709cea1b87fd7fbe872cc2cc91301a82ab13e0 → 8c04ef194e81bf339b16c8af99e37cb875245203
+- CHANGED `manifest.tags` — be3c25fa7e061137c8cf8ff8b907cfc7555ebf0f → 5ab03f9e1733ffbdda326069870dd7d473b9a64a
+- CHANGED `manifest.uuid` — aaa0b3ed6d0bae1e3f67c9a917c01c2c4d8848a6 → fbf558387a4b4bbef065550f8a9ee9a148267643
+- CHANGED `mptest/mptest.c` — 25a1bcc82144db83e466f6f96b1781da9e95af4d → e9585e50921100341800467e68e47ba39024e5d2
+- CHANGED `src/alter.c` — 4c27cde85546bcfbf470285910a9c985a086573e → 7852dc4b0b8098b0e5f880ee31aeea0b8c95ab1d
+- CHANGED `src/attach.c` — d9d4586c5781c07f26c4fbb7985ccb177017d1e4 → bcfd264c9772db518ff69cfe361ade409902d412
+- CHANGED `src/backup.c` — 02791037c06e53d7659fa42846e7db1706156518 → 4fd40ee2a5dac8139900a4fa2f34bff139170534
+- CHANGED `src/btmutex.c` — 620047c1511f2a4a22df97e0b60d8e8ebd4e6f8e → 0bde4041dfc0d27e0ddcedda6506cd08b495a2f1
+- CHANGED `src/btree.c` — 420ba409ce64aa75b5b658545c464f06f62b5555 → aa6a0d4c2a2ed68b0774ebba2777d1c90967a372
+- CHANGED `src/build.c` — 3a46ec2e6258b77ae56d366a606e21f6323116e1 → 7d2a90a5a4a943e5530a10cd88120930249dbe47
+- CHANGED `src/carray.c` — e103453f423c6fd4dedd878225ed5712664cd80b → 0f63ff3eb22cc21ee10d10ee7ee44a5185d3591b
+- CHANGED `src/date.c` — 339de09ac5d627e2089c778215a74db0ce805e05 → 7e771c1e931242e4dd0a93e50e841c6c6ec139f4
+- CHANGED `src/dbpage.c` — d2a3e45669b43d7baf362fe07f5d97438050f862 → a950845125b3f8fa97dc1bccf93b97fe66aa25f4
+- CHANGED `src/dbstat.c` — 33ed9c819477bbbdd748cc7887800b30502a9879 → 8af760ff55456022be1187605efec892286d382b
+- CHANGED `src/delete.c` — 0b0b461afcf7ba3ecc9ab4e8371f3d8e9ccaf6a3 → 6e17c68bd440a40b300b23989cae14ae70787a01
+- CHANGED `src/expr.c` — 77363bfbea29ecd52270d3ace8aa2e74d834d52a → 3258196de01f92ac83bdd227299fd1369c4ff134
+- CHANGED `src/fkey.c` — bfb1409761e658b5940b9db5761a6d4606fca901 → 71e6d4a7167cb69095f4f972f7a26e49a7e9dba8
+- CHANGED `src/func.c` — 33b25f4d857823c331b8e49e70035bf917e1c28c → ce1d439fb7622dbe8c8b27fa03f2d1fafca440e2
+- CHANGED `src/global.c` — 020eb2c02b83161e60ca8a6415bc8b2635e06030 → e4c35714bfc97b3266c75571bbe352622341efe1
+- CHANGED `src/hash.c` — 35df65808e8b59a243c318216a69c83d53641fc2 → 8cc6c09663c05beffeaa1194ffb09497323bb13e
+- CHANGED `src/insert.c` — 0a63776009d8037f1d2bae24f248e453ca389271 → 0300d3f7f31d58d2127d0894dcd613aed04633ea
+- CHANGED `src/json.c` — e5d9830a3cf65b993e424aeffb575ad16896c5a8 → 0f6e23633d028a3f5c2f8ac19959dffa00ff0bc7
+- CHANGED `src/loadext.c` — cf7ff56262b2c999970377dcebdd28fc52b45e1e → 538f2664d3e42e1e8a9f389c8faf1f43521decbe
+- CHANGED `src/main.c` — c7642d413aa9aabb194ceb286818b57398dc2564 → 57159200417875b8609ba01ea120ad99cdf37846
+- CHANGED `src/malloc.c` — 942934644b314d3d040a677f525326f655cba37f → 7a5dd34765bc3aa16ba8ffb2abea75d6126abbc6
+- CHANGED `src/memdb.c` — bfafba6f6806ede4215279ae7eed94e9ffaf9c18 → ed2179baf01676154555d6bc37dc5cfa5a0c1ea3
+- CHANGED `src/mutex.c` — 21b47e511b75b450e8db21273d39344202abe1f8 → f514d94095b817755defcf63cf3e561bff91bdeb
+- CHANGED `src/os.c` — b2c0871c27799947636ee1d4cd28f300b4ded9ad → d79ac017f6e1c1026dfc5f303a5734e5b2617ec2
+- CHANGED `src/os_kv.c` — 89fa6554faee5883bde73b447c149fa727998773 → f77b176530a289e346316de9d613a44a802f12c7
+- CHANGED `src/os_unix.c` — 0c82eee13b2bc2c4107e1365078f7bd422198f41 → afc955078de02d7d48844fc96badf94ca0f27158
+- CHANGED `src/pager.c` — b32759448f55f06690c090ff69b86d62edea70c1 → 2687b12352d12b0efa02bdb3191ab49b74a7d43b
+- CHANGED `src/parse.y` — 2a60fc9dd16d299f388631d4b4170d729b679b7d → 04ce3c650753072c124f5ee989d7b10206c6a790
+- CHANGED `src/pcache1.c` — 6f61e77bebc6b504b4ac209788aaa5e9c9dac4cb → d62fea239c6abb690e5357c22adc92d590cf4194
+- CHANGED `src/pragma.c` — d87e75c6e727a5159f85c325624368d255bb8d76 → b83a928461084cf430f7c703d0a9c1b27d4d636d
+- CHANGED `src/prepare.c` — 19b5546076535c148b5bd4db81fbdaac10a45312 → bb2418bba1664dbecbcd4734c90ba4a17db76a69
+- CHANGED `src/printf.c` — 70c1ad3351f0863fd0d6cf919af8c90c72c1c3ed → 57620c98026a463674cf46f978d2078479a45e54
+- CHANGED `src/resolve.c` — c949d3a9ba43bbf0d0b63d24d450178a619929af → df912a9ba3dac8d55c2e049e3a9f3c3f0fc59255
+- CHANGED `src/select.c` — c1609d9dae05c9c5d5fbf676e49ed92f91081334 → 7171e83f5cf2bea8791997fb52ec6233e5410224
+- CHANGED `src/shell.c.in` — 365fcb091b09927a8e79493143f2c24c608f7830 → 9bc3f83f7e9ec99f03760c7d439b83ffbc9fa9ac
+- CHANGED `src/sqlite.h.in` — 38432a75b0c842b9e03e9fb4d939e1067f274950 → 4411cc1d0f6caeaa666797deeb38948a692ed6fc
+- CHANGED `src/sqliteInt.h` — 141ac1088ae5a0136d4c7e3b6ecf55e17c02815b → 0cd79e69030df5e52adac7b99ed20738e2200d35
+- CHANGED `src/sqliteLimit.h` — ff67a3df1e7219f4e515b366e2db9258c723ad53 → 6a1e48b8358cfce6127df3528a5bb5f68cedd6d4
+- CHANGED `src/test1.c` — fa2651571b149952888444d5a457259cb8b7fbd1 → e8f304fd7fc3bf311f8c1a2f6306705f361a49c1
+- CHANGED `src/test_config.c` — 7338622ad8e7badb81d0dcf6a8fb84f6ad9266df → f583cb14cba272f1f177e1877987e65f16c4d270
+- CHANGED `src/test_delete.c` — 988555b129a533844279f883b54e75db36e0b716 → 858bebcc378e2dc335eab9acb28860a1b2ee614d
+- CHANGED `src/test_vfs.c` — 0d90a53a538d454a470741edf484ec2f7daef65e → c680d640dcf2a25ef6649fcb6f42d780e271533f
+- CHANGED `src/treeview.c` — 841130215c2bfde26db5b0985a9a1d67281ce0ac → 710793ca04f67aefaaace1abfc5d45e70f0e8b29
+- CHANGED `src/trigger.c` — 4d6c870779919a1b983a3c4d02b2e6ad2134af98 → 0a861835f2af14d637876e1ae1bf51d3adb07d79
+- CHANGED `src/update.c` — ea17e96c55956a2c35cea14cbb259c33e11b59fc → da18a34a642e717139680b8f22d9144590405e6a
+- CHANGED `src/upsert.c` — e7de88a377379c2dfb1991316aa758a15593ea44 → 1366e41b2a92dd47b74291801d71688686582542
+- CHANGED `src/util.c` — c37ab9741e10cf41ad9c32dbbd46d0aa01bb53b3 → bea726b9d6e7ab96ecf497814bc39ce8688d74a0
+- CHANGED `src/vacuum.c` — 70e62e1ef1b71693a193e915a50dd19e31fc648c → 0be1368f9365664bb2792e120f6798d16747b6ef
+- CHANGED `src/vdbe.c` — 8cdbe572c5aada751ed27f2df5db350fcb2d3a22 → d9636be1f95867027d1f7f211dad6755725a4d8b
+- CHANGED `src/vdbeInt.h` — 569d599e4db2193229790b87df72cdb7913061cb → 2bfbf993ccfd41eccdc0aae7fbd91d671881eb6b
+- CHANGED `src/vdbeapi.c` — d277bc3478aa5c9f570ab4732f30ae2adf4249f3 → 27514b75cc2536886f14604ed56b60865d427e3e
+- CHANGED `src/vdbeaux.c` — 8b9b02dd2ba40d4347b7887d662a8b5c4e9cef57 → d1a16175751b48ace5a2bf2ac016728c491b3c0f
+- CHANGED `src/vdbeblob.c` — a15fec6c4827ff62ca034b93fe1f9ce1044ab84d → dfd1c9cca13840aec6e7322038291c3184bc3656
+- CHANGED `src/vdbemem.c` — 13e53fcd56152aee14a1b4ad997d64987a586826 → aa138e50628c6439a34b105ef404395b1047e1eb
+- CHANGED `src/vdbesort.c` — 238c993d0870d32f85da4a51f6716bf29bd5c240 → 97c4b1bbce6d83463adc06deb14e2ba4e0f5a2dc
+- CHANGED `src/vdbevtab.c` — 1c9909a1aa98357c7c471e03a8bd5bfa81e00422 → ad67b59e280125e3d0e4fae359138c0ecb55262d
+- CHANGED `src/vtab.c` — 65f3a44871937449127869a1517916f6dbe17c53 → db1a6de140288ab699c10957930b63b292a98546
+- CHANGED `src/wal.c` — 77161f3df91ff37fe5174a64c3e5c9062707bba7 → 9ede17c6c79268e70ea9685883ba4d5333a7375b
+- CHANGED `src/walker.c` — c8735e39b8764d656e4cedf8e32d9077f9c76ad4 → 4c769a22d0ff50aff89054c09f43d455b0f2d328
+- CHANGED `src/where.c` — b4a5b4cc4f43566883e0acf06e894538ebc47f72 → edac5e1795864008fd5e49c57ce4b8245964132e
+- CHANGED `src/whereInt.h` — 2199a8438ab5d016c2673d1a205acc1bf4ebaecf → cee7013a0ffa2ab7cced6052e9401111b39cc28a
+- CHANGED `src/wherecode.c` — 995ebeca479464cb4c467f3294edbe599ae0ebcc → 79209bb3705b49b3cf00854021ca8a1314a4488a
+- CHANGED `src/whereexpr.c` — 7fc6a301fc7cec18c7fea97f9d09035f7bb0a439 → d6c35efbd4ce74288b09fc6519b82a10aa41e58b
+- CHANGED `src/window.c` — 5b07761eb575117d7fbf88961f9ab6fc41fd253c → c924162219faf046ae8d41e772d7e6bbc2ada22f
+- CHANGED `test/alter3.test` — 464e20aee288fe364480b759eda6bc634a9d8725 → 35b5bb97c180ddd49ee449461cd7ec70e8531e45
+- CHANGED `test/alter4.test` — 7e2d7e66a8fc512f7e82870fd81e4be1f4f2fc4a → 17b06c2e9580a570bb40261d65a972aa506f7df3
+- CHANGED `test/altercol.test` — d94e0529c15b4b8d3737393338b1ab13935868d9 → 6296858c1a80e0478fab1bf2dbf916fc14a8ef86
+- CHANGED `test/altercons.test` — 646e7f3e667784943bc56d9007890ec94f63aed1 → 5d23a6ec47dcbcc134180955f46741d6a7ef64cf
+- CHANGED `test/altercons3.test` — 5fe8a868cdc2fdf3d4faa5832fd6aa08b34a3824 → fa3dfe7b62542b444fb74433be49c707189b380d
+- CHANGED `test/alterdropcol.test` — 8674e981a33a3ab2bd58f9491ee907631ffff7a7 → 0cbd02e5dbf38276b5d59e7b1e54136bafe3028b
+- CHANGED `test/altermalloc2.test` — a90be88cf56dddab49316db510323383e830dbab → ec809b0c44912737ff2d8a656add2fc5d1999903
+- CHANGED `test/altermalloc3.test` — 47efebe228cc0a11e5805c09a31980ff17504533 → 0e347b6a526cfd674556c78aa531a8c71096fb9a
+- CHANGED `test/altertab.test` — 9cc43e14de2b67e88e12edb742cc830b3e2ebb2f → 62978d6126eaa4a6dd1884f3c64aeae3064ef45a
+- CHANGED `test/altertab3.test` — ad204498db061cd67d7072efed9a530a4392fe6d → dda63370bb3cd3bd2b518b584b2b2fbc6505e1c7
+- CHANGED `test/altertrig.test` — 223feaf8f08f638670caa4c2b5141dffcff07f84 → e23b27f78d07886f25ebd49bd474e896f1acd66c
+- CHANGED `test/amatch1.test` — fc902bf7004e56f9121aa10c5e0cdb7ec65fdf84 → 5971ea9c3d5e4e7402cb6c7de0921137b2504595
+- CHANGED `test/autoindex1.test` — 4efa556ed80d6bf8770dc1871ce144e37d847ca4 → e2a8b1df0700a71bad6e9fcd6f3f21b8736a6c26
+- CHANGED `test/avfs.test` — 1503e86137ad345e2db469d496d830ac1d9051c7 → 98dd9afaffc9c5f8dbd5c2611c550b099a3d3071
+- CHANGED `test/backup.test` — ad1a383a087aae9d64a38be7690f06655547ce60 → b4d765fed2bfb9fb10c8d43ae2082b559238816a
+- CHANGED `test/backup5.test` — 00944ec70f8c686870d6e41603c8ee2b37d8132f → aa0a203d406c3773ff077d2a3fd4a34373489160
+- CHANGED `test/basexx1.test` — b34b25ff366e67ea0b1ef815932e06e063824830 → 8b5b5c7c209d214a2151f1bf5e87b2554f19196d
+- CHANGED `test/bind2.test` — 1ebf35c2e006cd9f5d8468146faf6374360b2650 → c9fed0371769abf47f02bc79df9ab48f7577beed
+- CHANGED `test/busy.test` — 896c7fa651e44eeb0c180d1afbc47c25c744f290 → 43aa1102fffce8f7138a2ccd1c4ae4d7f6ba407c
+- CHANGED `test/carray02.test` — c75ca42719cfa5c62883d184c176655fa27c3ae1 → edc702d6e465e1f857befdc004031127a075c67e
+- CHANGED `test/cast.test` — c1b564328a7b0fd1204ad193df547d5495794e59 → f6a9b76251f47076643bfd1d4007f62ba2c6114b
+- CHANGED `test/cksumvfs.test` — 16216ce41fbb77cb87b9b506930e274aca19561f → 7f63f09513cfbd6e35c7e4235f581c228c876c10
+- CHANGED `test/clierrors.sql` — dc5d7829bca2b1065dd5f9164286d7e8f0d15b6c → eb2e0e09bf642a4e2276c6c51561c164816fc049
+- CHANGED `test/collate4.test` — b8c1c573c3bc5b39e9c1dff402d15b9ac5f7a1c5 → 703ceaa21f3ba048cbb950700ae01f5dc0c13c67
+- CHANGED `test/collateB.test` — 678eb5af0f5f7ba5d19f4b383eee380ae5ec18ff → 11270c21797bb6a447431e151d9a9f071b0a77da
+- CHANGED `test/complete_sql.sql` — f09b94335b50ac06c0205d63d44876545bf141f8 → d26c692454becbcbd4c0e2061b64cef48f41be36
+- CHANGED `test/corruptI.test` — 65ef3762586aab1da2da0b33788ee19c439503c4 → 73b092fbec982f593eb8031e769ad804c00fbf0d
+- CHANGED `test/corruptL.test` — 8e3dd601240b97f660d201c0e0adc3bd4d329dbe → aeff9e2a10aa3c45b72686ed60d22b0f7ba227f1
+- CHANGED `test/corruptN.test` — 2297991aba06afc785ad700da5525fb41401be54 → 3f64217cdfe908265d396e4270ef6a56551bb371
+- CHANGED `test/csv01.test` — fd1fc9c8525ac3df1a1ffc04c729c3a7517093a9 → 4ac2c0f74226e60d4adf09ca0620b373dc7135d6
+- CHANGED `test/date.test` — a5f2c6d460ef7a1f25530350585a7ed92c112581 → f6d4381dd6ed3cb020170fa81ab391c088ca1c37
+- CHANGED `test/date2.test` — a16e25c448b7483107e90bc7e705cc3a296afaae → b9b70dfc997d8642f6b53b1ce2421009682af0a9
+- CHANGED `test/dbdata.test` — 5b1150c78f18322e8f9dfde6bdde6bfd6d686369 → 7cc997d63b3c196f1172e5467465445a95ce4673
+- CHANGED `test/dbfuzz.c` — 1587bacbbd4a65f0456f72771bc9edbe175c37fc → 145174b80e5f8d7179973525b8e7cec99cccfa9f
+- CHANGED `test/dbfuzz001.test` — 228dd16db6ccd1992e4ce0e02ae433cf56bb8268 → bcc74c732fe06feeb2b1fff73d6dfdc69b0ba7fc
+- CHANGED `test/dblwidth-a.sql` — bcd60359f1549db6640b49f7febb9edba696ba83 → 844b3ef03bbfc1ed705b3221c8830314ebb7694f
+- CHANGED `test/dbpagefault.test` — e5b246fc94bbc4ac9197cbdc30522fb41b9085b8 → cd639a53fbbfd78232d8e25ac0554f46426f8a10
+- CHANGED `test/decimal.test` — 51740393995a860d654a03723d6185e444713d72 → 2a8fea8341c66ab805a23fe51971010cf72ac0ca
+- CHANGED `test/delete4.test` — 34151446b1271c679a6f1f836e72fbdc338daf2f → d9321e7d5d7a72d5add72c19b30ddfa6bb924357
+- CHANGED `test/dotcmd01.sql` — 75595d6479868d91aa577f47b008654cf5379f63 → 70b96e3f831528b0b0fcf4cd94aac3440802d211
+- CHANGED `test/e_select.test` — e2e969dcf9d86a30d2eb9bf030c9bad6263fb980 → 3e535562d5cd0ad09b00b2f3eb3cea730c6dee69
+- CHANGED `test/e_walckpt.test` — 4aae52a780850dae95adbdef9701017eae86ef7b → 22d60e40ea14a0e6b14f52202dd21effaf673ce7
+- CHANGED `test/enc.test` — 7e6b812968253b91030d082a6e9097b462812150 → be5b45417257d10fa85bffad95d4647d744a0f69
+- CHANGED `test/extension01.test` — ba8a44edb5432322b2c9004439e326b53ca60682 → 16d1e40294716362a77fae672efa3da1742e5777
+- CHANGED `test/fkey2.test` — 6f9bdc2b7c929eeb167f435569a3299426e67358 → 5f0c5729ca0eab8e268e27acc605f638ca136daf
+- CHANGED `test/fkey8.test` — 5eb97c39dd1a90aff1494748653c5a438fa81137 → 14a6d561d0986f6c80e53adb7c66d9b54e93bd98
+- CHANGED `test/fpconv1.test` — a93489907ee9350f13bd88f42d8d3dd6855e4d29 → 245d526be2644a6c85c79973fe69e87684cc9dcc
+- CHANGED `test/fptest01.sql` — 9c82f4d591e008a67ba47ab4667a3e9f6876ce08 → eb949887ee0959884f921245b5c99c6b39fbcf51
+- CHANGED `test/fts3aa.test` — cb1bde74a46650c0381292ae8af41d20ef661d44 → 71a86735134c69ae14e3c76113dd61c18d5e8602
+- CHANGED `test/fts3aux1.test` — bf96426cde676e15f74a9e7dda544cc3e6e48e46 → 02076803bb9b4909a5ec3f834467debad1535953
+- CHANGED `test/fts3corrupt.test` — 69d5030be91eedd4ff240f002049d8dbffa0ef05 → a4bef25275b128564f60f7908839049f841e572e
+- CHANGED `test/fts3corrupt4.test` — a23a24b4a569302b19937e8cec9cc4d5969d9876 → e0e4c99b0ee5c5350bd4ef76d4aa77cd19541d9e
+- CHANGED `test/fts3fault.test` — 20e5f25de54156fdd0f6fa01eefb0cdb26baa39d → 014cfadf6008df93b45b18fe2e017f5376b77886
+- CHANGED `test/fts3fault2.test` — 913f9baa0583a9fb4b54336ccbd2f534ff58f677 → 517f725a21f11553bc8e7628f248faaa0ec35b8a
+- CHANGED `test/fts3fault3.test` — ae204718b438feaec94d0064f73f458d603a5ea6 → 0b33c6d5226f87e480102d877c210de4693eb9f8
+- CHANGED `test/fts3matchinfo.test` — af0b1cdc0db3f2d84556d505ecfda3fbcce0ed56 → 5f8760b1dfa6efab357a0f412b722b9c56671248
+- CHANGED `test/fts3shared.test` — 0943c0510fcb6300b2be9bcbfd56c64c8c40c143 → 19bb63be790c106ff7b4e6a09e65c4c3b0293d10
+- CHANGED `test/fts4docid.test` — 2328b6ec1d3cf6ea2537b13a94d29ed758077ee1 → ee2ad69a65ee9ea65f3853ddb93b13af85666590
+- CHANGED `test/fts4merge2.test` — 308b6929fab0338bc2050c26f486023a2483f2aa → 74e12e99d54221ac695a1798a02bf1569ea54f94
+- CHANGED `test/fts4onepass.test` — 344be4b1df1ffc952437ac7f08b7eff33b4059b8 → c583a402108660c6656798683a634883e7a9def8
+- CHANGED `test/func7.test` — 7d06a87440909108648d4bc15337c0084f79ac2b → 05144f03eb5fe9a7287305843ff526499a4d7a9f
+- CHANGED `test/fuzz4.test` — 821cd16555a1e91db86e0f5fbfa0b20efd4afd92 → fb71a1d5b5a447c56c5b2f466a09ae84fd52934c
+- CHANGED `test/fuzzcheck.c` — 393d29884488c217916bc77547b42bb93f6ce0ce → d594300a8d171c7c8d3829a56f43bc95491ffa44
+- CHANGED `test/fuzzinvariants.c` — 9be7f8bbb4a29db26e5e34e878e5d63379f54af6 → fe56506e8e34a67ca9ed63f84d86757a04582327
+- CHANGED `test/gencol1.test` — a247a7148dc4ae79e2109750312ec1b037f55d4b → 963919c55598efe23620f9b70f408859feada842
+- CHANGED `test/hidden.test` — 1db2cad12ed0eb47b2b42b217a8ff2cc6dccd9f7 → d784d1b9818ee62a0e965446b54923b57b403550
+- CHANGED `test/hook.test` — a4256732e11302eae9ec401dea51312f21665122 → e31780b1e8b14b7c1678140e6351b63bffb19661
+- CHANGED `test/ieee754.test` — 467416dae8609a1af0597f380eda4f72b493ed1e → aa7a589f3480c71ec1d9527dc7ea8326b8c337d3
+- CHANGED `test/import01.sql` — 78e4359dc89be275277aa33c47449d0afe44cc16 → 81d89547e57178649e4277e3d00abcc5e732772f
+- CHANGED `test/imposter1.sql` — 9604b43f47b2cbe7c9d237f651f88c89ce14f1db → a4ef8540928dedddf1581043a094007653fd7a56
+- CHANGED `test/in.test` — a3d156ba75a57999e53345f28c57261fb7f8eb71 → 9dfcd0a6d612dece6e7f26a6fbcb25b22e522429
+- CHANGED `test/in7.test` — e405ac8dcd777a83d7dba95070aa6ce8cc1a8c39 → 6cc6d86ae9c74ef0238ddb3c9b3f3a576fb51402
+- CHANGED `test/incrblob.test` — c56689ee1bbcfef977e4b7f72e69bb52536f6131 → 5303614a8f91983debb5bd87f470c52e1cdc95d7
+- CHANGED `test/incrblob3.test` — a9097e01a5cd490ac2eef3ebd6d2603193be97db → 0465215cf8a49bfcdc48bc04de4ccc0578fca09f
+- CHANGED `test/index6.test` — 007823a2834d8cdabfd662dd68cda1ff127d4538 → 0bb740b492c01592f128f03c51b7460c41b8bda9
+- CHANGED `test/indexA.test` — 518d7e18adb6d5fdd330b3f14fd4ca28c053ecf5 → 7715fabd72541fcfd9aa4e84b7734c10d2750f6f
+- CHANGED `test/indexedby.test` — 698fe8e752ce6c99a586a4147ffb5ab83810fbb7 → c5ec32ba8d049625e232ee59467ccbc5c0d8ee83
+- CHANGED `test/indexexpr1.test` — 753cd821f292c826f44ff422c67ee6ae07b97a8d → a728e9fb10706f762b391cc309e3fa0b28014ce9
+- CHANGED `test/insert4.test` — b306d294fe2733a7adfe2c0c84a79279c946af58 → ece5205a07ca20e1655ebc7cb7dba58ecd5db565
+- CHANGED `test/intck01.sql` — c451c9fa25de54dcdae081f01265a8307d559ddd → 97dc57eb23d6911d68a872339079314dd72db04c
+- CHANGED `test/intreal.test` — 372cbad1ef8236644195e89998171d883d957109 → 22cb26db7e31b7eef25aa9f95c359923be307d59
+- CHANGED `test/join.test` — ff51fb6cf1339cb222ae6cc0efec8da7ba7229d6 → 826905d615921643217fa9856c3707471644ce35
+- CHANGED `test/json501.test` — bfd21055a7ec67632ca977980a1b48928c77721b → 8f5f22c2769273ea0895a85a1a1bb3756985c6b3
+- CHANGED `test/json502.test` — 1eba00dba5b230c943770422abf5626380ddbc50 → 0eaf329970741b732e24683135e9e5cbf9e45863
+- CHANGED `test/mallocM.test` — 4da3a9e112266acd257d8eff3202a322e846c614 → 0eaa27c6c357ff42a5b860f8d55cebe74e30d7be
+- CHANGED `test/malloc_common.tcl` — 7d3c942f770a8ce9a7b12bdce7d3cb41dd94e2cd → 57f1ee06ecf8a5c8144bf8ad42cfc8dba2ff5f7f
+- CHANGED `test/merge1.test` — 686271648a212c2e4aa84fa19ab9b1499321646c → 99b608457bd3201343d7e1a1254a83fc76d092cc
+- CHANGED `test/misc8.test` — 45856d059e8305482f6be80ebf9acb2c0eefb975 → f23d95ee9f7f2bcee1b8713a41bf40d9034c8788
+- CHANGED `test/mjournal.test` — 2b4184cd6bdba95b3c7d49eaa43ac02c4e83d047 → c034379ada9ffbd2aaaf25923d8c5b3718f0ad8c
+- CHANGED `test/mmap1.test` — 6a9625427a756dc23aef5851c5ab5f22126eb6da → 1a6c95924c5510144a62bf510a253d24507f0179
+- CHANGED `test/modeA.sql` — b0d03ae0c29e256206b4f7e08dd1c9c602965f22 → 5b2abdcb390c89e25f0d5441433c2ad776c62a62
+- CHANGED `test/nan.test` — 8d8a98ab3b7c3e06193e7544bf3ce845787c728d → 71fd4bbf76b14188f44974a1aae5769b6ed8dc50
+- CHANGED `test/notify2.test` — 12c6a537ef11450c7e31afaa18be6797d1c86eed → 5a412b80c630ddf8c3fc1d5b3348341a122f2557
+- CHANGED `test/nulls1.test` — 11c31065f158186bbe6f92e6793963ff55e59351 → 63a95aaeb30b447a137b12fdeac6a8f69ba62da2
+- CHANGED `test/orderby1.test` — e5911ecd7a3055eba37b79a19f502bf954e56ba1 → f69e2d67832f3d406f3f407112cdba77e079d6b1
+- CHANGED `test/orderbyB.test` — 42d2de79829ace029e05f1398a2b4432e61fc688 → d4d5d52625b4b49a24ba4a0d9a2cfa10e14155ff
+- CHANGED `test/pagerfault.test` — 6e82b90090b73c1300d344109a3b16b717514951 → 896c36904a47c60a301b354ad66f959b38ae64b8
+- CHANGED `test/permutations.test` — a3c1b774a622e3dafdfd8f28d955103de41c4d42 → 715f9eee5d0265cdf33678e0222b897aec33624e
+- CHANGED `test/pragma6.test` — fc5566af108c51dfc5758ab6733ce790abeebe84 → faf942c6bd32d749c955df7efd900671e666d7a4
+- CHANGED `test/pragmafault.test` — 34718aeca11bef5eeb080b6a3406b52256235604 → 5922c272d6d3660d657f0404a1caa815b11d65a1
+- CHANGED `test/qrf01.test` — 5d0e6889dc45fd88cffbfe5ab1e3c2c1f1a81615 → 44ed09843ce7f1248a3efed41f30b2b8c108b498
+- CHANGED `test/recover.test` — 7035e407c1477f62069ad71cc32690d3b498c966 → 5529a52f094cc9f91a7389732a08cdd50e66f3bb
+- CHANGED `test/regexp1.sql` — 9516bd805f4dceeaf4e163aa43bc680f7066684d → 46f2b4af46cb5c2e53d4d69f1d1dd68a2087cae1
+- CHANGED `test/regexp1.test` — fb123284b1a9adae90da43297045508a4b3445b3 → 335ade5a84ce5982a34f158a6c0110b55d48a57c
+- CHANGED `test/regexp2.test` — 55ce59d05a56d9a70af107d5feb49251e4964f6a → 18d8017a57452e4edf9f42d17ebd64c869bba145
+- CHANGED `test/reprepare.test` — c13b4d48a4fc6e6d66970d3f56abebac1962cba1 → c416a00f337ebf27e3db6bfb084b8a5137bc707c
+- CHANGED `test/returning1.test` — 9ab646a3b74b5799b5303e14cbf2b4b9f9a77a44 → ebefa136d163d852669daca82a5ba232eaf46d97
+- CHANGED `test/rowvalue9.test` — baa13f4f94b25664091ae781237c60dc5b48fe43 → d31808c3c41be785b17b004ec4686d8b59beea09
+- CHANGED `test/rowvalueA.test` — aa845ca895bb86bfc8977166761fda1b39510c45 → fe156e41e2ad3241f388056fff01942bef5f4a88
+- CHANGED `test/schema.test` — a6564293ba107dd376cd980b12aa5aac99488a96 → 35141ecfbe434d7f3c75cf71e1dcc341906658f5
+- CHANGED `test/schema2.test` — 61d7f731d32999953652d3c193fb5acf0243987e → 46d84c23b624e024842a54c109778745af1a0aad
+- CHANGED `test/securedel2.test` — 9badc560d4e0cbd42498553fe5ce26f499189f93 → 756d0edd242787f642abbbc8d4f44114f2340a2d
+- CHANGED `test/seekscan1.test` — 387dc0613d817ebeadcb333064db9442d55b587a → 7fac7c70900100a340d0586da851ef6a925aeffb
+- CHANGED `test/selectE.test` — 1cabeff3702b4c686a7bc93187e608feec048312 → 3d78fa0a2cf2eeaed79f71147b81222c66bc2840
+- CHANGED `test/sha1.sql` — 56caebc42bd13c11a0a17b5577e4ea7d0b8cb5f5 → 13e9661dc5972f9a5b3a3916e21316133d3c6daf
+- CHANGED `test/shell1.test` — 168785522d002272718fd94d70a6a8d80e3b92ad → efbaf5137abec275a2a91f931b37ad67c7176e6d
+- CHANGED `test/shell2.test` — 6a1534de682344c0907c71875cfdbfce29c33f26 → fb7f91bba75cfd03dfedcf11c16b7cb7190597c4
+- CHANGED `test/shell5.test` — a95b0ee6933d91c71682030c60d473ef702d738b → 174db512314875d4c86892fbbc5aaa676b7874c6
+- CHANGED `test/shell7.test` — 9520f3d5601d10bdc4aadd2cc17d635909d99395 → 256bb9665150698ecc55f69b1955244b079224e6
+- CHANGED `test/shell8.test` — 145e2458f15f094a1a9150cad3c6783f1128a0a0 → 5841f5c65051e4628cd946393f5b8adc9defb791
+- CHANGED `test/shellA.test` — 3b28c921c382fd69f6a2b5ddd1f422ac6ba5074f → 8e04f1d58d8c41ed667a8bd319e4877cdf954a55
+- CHANGED `test/shellB.test` — 1481c862c678c1853f76d6097592b9f959dfcc62 → 9dd4ac9bb0e3950e467b9a7b12f10225186bef50
+- CHANGED `test/snapshot2.test` — 0f4f177cb391ad71f367b9ec7d1a7f755005217a → eb0c0d589241b5618247ec8edf2c2cee6f8da232
+- CHANGED `test/sorterref.test` — adf1cf53b2b9cf9cbfbc4748f424f7c638468c58 → b01f5f9cec0c35c549abbc8a76902b44e5e67a5e
+- CHANGED `test/speedtest.tcl` — c4e8e9d80dfb3e73e7931dec65e140910d62064b → a5a3840c58582b67fd2d214c83ea4a4dce4ec4fd
+- CHANGED `test/speedtest1.c` — 3d56865276a3570fef0ce01a7460d100ae33b8dc → 40664eda413921a4e3c6edbe08f4a205a0cabdb4
+- CHANGED `test/spellfix.test` — 2680f94c1554b0f5ed7a234a834eed63678e12ba → ea0e05f92aec84e916f007fb5b7371271cd54a5c
+- CHANGED `test/spellfix2.test` — d1a13284ea63dd0c75ff83037718c49edacd10ce → 332e35eeb7e56e83315197a9be21b9c74e0693d9
+- CHANGED `test/spellfix4.test` — 6b9f09b3d7995f70c78029d515758488f7e95b3a → df3c94592f8748cafdd0535009484ee880b0af10
+- CHANGED `test/sqldiff1.test` — 5a3c11cb9c1b655805ae7550ea21e8be30ff1985 → 4058fa7bdab3040e0d80c8302bb196bdfd03f702
+- CHANGED `test/sqllimits1.test` — d57dae785069575906fb4ddc05fce1b0d8982260 → dc4425d0530200beea92bd524ac8d4db8be8b541
+- CHANGED `test/stat.test` — 5341ec90b793c49da1e95d4775772859f045a063 → 4eebbc0b0e9359a46ecfa42145e4ef8aa091a966
+- CHANGED `test/strict1.test` — c4c086bdb9488041b7046d734293a35fc5fe7bb5 → 7655df7d3f9b69fed7294272a0bdfa69e9c2180a
+- CHANGED `test/subjournal.test` — 8d4c4499b08ca7c2b017e3c70e3009c79aa09804 → 2aa163b5bf2a0121c9612ff562fc147844deebaa
+- CHANGED `test/substr.test` — 1c18e2d229cc8ed31d2480fa9f0f06a6b3be0421 → e0322d7e5d01a4ef2d10df2f625c50a9d76ca4de
+- CHANGED `test/symlink.test` — fc78a047201bb64df8e3d044d9c5bbe665144280 → 1ea8a53c9e9704a99ad87ba8f44d2664ea69a9ed
+- CHANGED `test/tabfunc01.test` — cd442afaf85652cd9ba1c6056337478e22ab9de6 → 31d5a47681da26ee2e1af916b9a70f3098f42548
+- CHANGED `test/tempdb.test` — a32ef06f445fe9f6ab820f10dbcc61bbefa0d5af → 790d92bed418a93d86f898ee300a2a8fade19e87
+- CHANGED `test/tempdb2.test` — 37cb4b33badf5fb1aa92ec7218344e2290f90fb4 → 0b9e56ad0e6d164993ae68fea7b87755c62174b5
+- CHANGED `test/testrunner.tcl` — 11f125f79e26f5b63ebe7a0ea8a8d3af3609ab7e → 06fee962911be546a79aad37a3b25c582e18ed88
+- CHANGED `test/testrunner_data.tcl` — 5cb3dcf1baa4f4fe5dbb5ef6618c83737d66d876 → ad146a85c2b5364bb320f2f2166b96e1ef8550f2
+- CHANGED `test/tkt3922.test` — 86bf5feceb71fdfc3e02e641d007d8fab518c5f9 → 49a0d5f06de938727a67500f9a4c94c4c8f05320
+- CHANGED `test/trustschema1.test` — 8edaf80515b299e8d1605ec844ff66ec9cde3667 → a6e14cf74dfcb8dc01d692d88c1f0ebf93da15c8
+- CHANGED `test/upfrom2.test` — 600fa05e4bb3ae16d357780bf121e47c2333e2e2 → b766c2f64567870866aab7f42af32f663515b242
+- CHANGED `test/vacuum2.test` — 89fdb506c5bfc519e117aa0cd0b7d4000b3f389c → c236f28ebfb30e62fef4702748786fd5a601616d
+- CHANGED `test/values.test` — 240013e19c4ea9330e1df7ddb98cf831ce01479f → 3e6b54397b6ff3e100a8d91cef3312abd0c48d27
+- CHANGED `test/view.test` — 5e21f31ee8a4713f2913e23f2bb46388167c6e33 → 6d16fb4e5909cf6d78277bcd0c3a5ab44b1e7809
+- CHANGED `test/vt100-a.sql` — f141f637fdf8fc9cbc0e9c3fb2d6b0d5dea86f1d → ecf1b3bfccb1ab497d0b20a63133f87921614d9a
+- CHANGED `test/walcksum.test` — 0c9a7e55c00e7bed1b74d518f6e1800317c0f4f7 → bd85b2d093c8e17fc594a952e5ed724a720669f3
+- CHANGED `test/waliter.test` — 9b5af8717c9e1c1a71a26b8930300b00b23479bc → 50e5d85e3932f788c2210992296824cb1a040fe8
+- CHANGED `test/walmode.test` — 1c3325acf221601199104532ab679387d7ade0b3 → cbc237b5a7b81a43211a75bdb65b4b8cc6e8eb31
+- CHANGED `test/waloverwrite.test` — ff8bc5ab55f456d523f2c10fac3f4fa1677a0d63 → dff940604f26d176cc38b544c2308392572b031b
+- CHANGED `test/walro2.test` — 1eb9d1c3ee32ae10ec7f731027626164e82deda8 → 44752b8f19c957eabac12f04631e711e56fa5983
+- CHANGED `test/where9.test` — 475788153247495df176ab3c0fb3c232518e2e3d → 7ebfe3149bd5406e9815cd521046a7238da5fe8c
+- CHANGED `test/window1.test` — db9af62ac83755647e8c8123de9c1823290b44fa → c3915807331b2877b745dd780eb6c30191d82183
+- CHANGED `test/windowE.test` — 548dc84187b0538b9d57e589c90006795c7da89b → b59a8cccef572db5a69166465dde97796c6ff56d
+- CHANGED `test/with1.test` — 15424ddb900eeb1e49b5e68f14dbccdaa37ec833 → 393e0717a4692df1832a7e8e4ff9a27b4400314e
+- CHANGED `test/with2.test` — 9a002dd7c4a44953fa1c95bea7259c6436db327b → 4ca4260af317291597e2f86e222e4fb8ec530c9a
+- CHANGED `test/without_rowid3.test` — f7687455ec543d22818e19aaac433d5b18dffa8a → 4dfd6fc3d5f1fc5ac45db8d62c931b9904e7c7b7
+- CHANGED `test/zeroblob.test` — df234eea44ed527d0313f39983e7b0a4a3435fad → 93f229ffddc7ac067079e36962af34f71817cca1
+- CHANGED `test/zipfile.test` — a54e69bc3a9597b5f3a32c1d4b97fcbf4943aa59 → 7e146a12a402fd4421d24c655fdf2093b0d08189
+- CHANGED `test/zipfile2.test` — c1498872afed4fbbd074d234b716ab31687623de → 2fc198719ebbc01406b76eff2c1182a89d1109df
+- CHANGED `tool/buildtclext.tcl` — 06135f564bb6fc9693b7158e39d3068543fcfe67 → f4febb86046e2e53a7220e8de1a649a5f127cb20
+- CHANGED `tool/fuzzershell.c` — 7a7aef0290fc5a19ef1c162f968f6933286538d8 → 812a3a081e14e680e1950b8e5137c00a915d3b3a
+- CHANGED `tool/lemon.c` — bf7c294bed7c3f63f64111cbc95daad45b43eed7 → d55f743286358315748466cd467a538f2e033bbf
+- CHANGED `tool/mkctimec.tcl` — 895182a2872f59a795af3625f31e69a2030d8d3f → f52adc9f404258c0f10cc96cf791b1367202e470
+- CHANGED `tool/mktoolzip.tcl` — 041bf28cddf6161c1ef93cb44b31b25e9e704350 → 9c9fe083cbfe249198f0f808f42e754e81c64dbb
+- CHANGED `tool/sqldiff.c` — 0f8778e38f18308497244275bd4c526fbbaffc62 → e1a7d4f041cdc311011dd989263b07163a683d75
+- CHANGED `tool/sqlite3_rsync.c` — b5cab04383e68278976cb81917cf5d5cc419386e → a69c66bbfef9069b7802b1261cab236c766dd683
+- ADDED `doc/writing-test-cases.md` — 53c84a773cbb81a863e9b99a8c6f3c8fa17de168
+- ADDED `ext/fts5/test/fts5corruptC.test` — 05e8d939839016d8b15a9c2bd58e49ad44c03e23
+- ADDED `ext/fts5/test/fts5error.test` — 4be58eb92d02f1508e3d66db3f52e44c652aeacd
+- ADDED `ext/fts5/test/fts5secure9.test` — 3103bf87eadd93ebd68f109a712cb2711693d83b
+- ADDED `ext/fts5/test/fts5tokfail.test` — 6d55402e77a3e2da9920440fd4a6bedbfd9f874a
+- ADDED `ext/fts5/test/fts5vocab3.test` — e455c79f12ae286f4a2fdf2bcd3fc79f7afab1a3
+- ADDED `ext/misc/optname.c` — c0c62460e00ddaf576910ea4089dc01874f4d9cd
+- ADDED `ext/misc/tryeval.c` — 08a19de8058330a073ecfe42c69065673e1b79df
+- ADDED `ext/rbu/rbustrict.test` — 8d67e57ca561ab9459c32836719e97d00f6f9642
+- ADDED `ext/vec1/test/vec1bqcos.test` — e0ac4691a4c24515a1c34e9ee435ec30d2dd787c
+- ADDED `ext/vec1/test/vec1faultA.test` — cc7ea77e59455f312c5124ba4f4eb20db0fb4344
+- ADDED `ext/vec1/test/vec1rebuild.test` — 3f4acf8180ac9709d365010c2865f486e448bbad
+- ADDED `ext/vec1/test/vec1rowid.test` — b11fc6ac98a4965e1b65baec0ee818deedbb7a45
+- ADDED `ext/wasm/api/sqlite3-api-prologue.c-pp.js` — 36ae8eaba4c704338a0cc9090736e97bde37d918
+- ADDED `ext/wasm/common/whwasmutil.c-pp.js` — 05c7ec9b644919d695665f5eb293a9232ff9595d
+- ADDED `ext/wasm/jaccwabyt/jaccwabyt.c-pp.js` — b798616ad924e85c04f5774b9722ad37ae10d28c
+- ADDED `ext/wasm/tester1-headless.sh` — 6a765615c373b0fa1118d31afce46e84d006a833
+- ADDED `test/alterdropcol3.test` — db49c2f9ba80618f294dd627f9666d55ab8f552d
+- ADDED `test/atomic3.test` — da71d0d2a773833c5755a031c18ee3b9fe8b480a
+- ADDED `test/backupnpage.test` — 3699f641847606345bf5704d592dca18d41f947b
+- ADDED `test/bestindexH.test` — db45bad25570f50e647cff2c0d54bd26ab2376c8
+- ADDED `test/c/changeblob2.c` — bd00bdf2dd9d1c19229bc149e9369ecf09a411a9
+- ADDED `test/c/unix-nullio1.c` — 490efd1b477b053b7d3dba53325d0eb128b8103d
+- ADDED `test/c/vfsstatfault.c` — a189b0273ca4e69cb1f08ba63181ebb360f4239f
+- ADDED `test/dump.sql` — 6bb4a23745520748574613ece08e1b7b7abe256e
+- ADDED `test/fkey08.sql` — 1d9675f8eeaf6e549d6ec46415b6ac9c936e0364
+- ADDED `test/fkey09.sql` — f71ec455bf839867797173dd4c3ff18f41098e29
+- ADDED `test/fossildelta.clitest` — b709c74202399d3b18b332331152e6f3347e44ec
+- ADDED `test/fpdigits.clitest` — f6a2ad1c9b8ab60e040bcf9ac618ff8e75b6ec37
+- ADDED `test/fts3corrupt8.test` — 2eea7fc1547acb861af52c493847e905d98b890d
+- ADDED `test/havingtowhere.sql` — f9262ff217679f55bbc5f7ff1dd58c29921ef7f4
+- ADDED `test/if.sql` — 66380ee92333ba166df560ffd6285e72ec58603e
+- ADDED `test/like4.test` — 712684063ba27f90c2a2d18bc8dfdc1ff0fbedcb
+- ADDED `test/misc001.sql` — 120591c8a753756c6a6f82df057c4dc0a7eef073
+- ADDED `test/misc002.sql` — ec3298f3751c927a9c68186057a6cf1100994452
+- ADDED `test/misc003.sql` — c73fd7aafd872af28b94cf7a2dc191774666cb6d
+- ADDED `test/misc004.sql` — 5286abbb3f81d79b105a937ec5769ebe2a33e66e
+- ADDED `test/misc005.sql` — a94c805ca914d46efafd38438fd8faf99828cf7b
+- ADDED `test/negzero.sql` — df3995248d9d1e98af37929e95a38c6b638c80d4
+- ADDED `test/overflow1.sql` — 3b55d9c64b61fa420504ca475146f749dcaaf640
+- ADDED `test/pcacheleak.test` — 0cdb0255dcd3f17fd0732b1b28ee11c275b358bf
+- ADDED `test/safemode.clitest` — 6432891fe02c8d3a66277df083abd9ffa129b12c
+- ADDED `test/sandbox1.sql` — a1ee77f01a2a75ad5c84f439955f026ec079fbe5
+- ADDED `test/schemareset.test` — 90bbbdaec07d243d7bb1fda00dc191280854a5a6
+- ADDED `test/shadowname.test` — 82c48cd713fba5740f62f4a4abba533d7965b3e6
+- ADDED `test/shell-parse.clitest` — 3c0ebae1f39f730602d25787dadfa1e242c3f483
+- ADDED `test/shell-prompt.clitest` — 22fc35167b3ffbba4aa97653f1c2c3dcc8d58424
+- ADDED `test/temptrigfault.test` — acf075d9c118a8b50421c390bdff59e235a1d765
+- ADDED `test/unionall3.test` — 7a0d4ea2a042ed557a16aa7b079e63ad68f547f0
+- ADDED `test/walroshm.test` — 710058b26716f3fc73cb7e8ec514716e11c08589
+- ADDED `test/winrange.test` — d0072d4940025225358c26681ff3cfa1fe5e94cf
+- ADDED `test/zipfile3.sql` — 4e3cd0d0b6ff2769004d2d479a3ea20080016cdd
+- ADDED `tool/tuningverify.tcl` — 4c41de5fb7a1ad4c7a090046fdf54d3825b0ea6e
+- REMOVED `ext/misc/dbdump.c` — 0b93d2b9be2c322af108742fe5e8926d07672cb2
+- REMOVED `ext/misc/vtshim.c` — ed6c568f63551b47d28a976c7c59c4cc8a6da579
+- REMOVED `ext/wasm/api/sqlite3-api-prologue.js` — f2b2cc9cd2b440fca983d6cb4c871659accbd62c
+- REMOVED `ext/wasm/common/whwasmutil.js` — bca05a1eefbb07c9472dde1ff656f4c774cce932
+- REMOVED `ext/wasm/jaccwabyt/jaccwabyt.js` — 30decffa89e7d31044e5d2f77d778849e204a31f
+- REMOVED `test/analyzer1.test` — 1f0b0f63768ddebf5a007ac70d72ce72e19a1b93
+- REMOVED `test/fossildelta.sql` — 75f27ecac173330e87fc4ae5fdb5e09ec3fbf22d
+- REMOVED `test/optfuzz.c` — 2acb0ce350c2bebb3a0e2bba70550fa27a1d552d
+- REMOVED `test/safemode.sql` — 6432891fe02c8d3a66277df083abd9ffa129b12c
+- REMOVED `test/shell-prompt.sql` — 22fc35167b3ffbba4aa97653f1c2c3dcc8d58424
+- REMOVED `test/temptrigfault.tes` — 4b124e1f7ed7f142e93f7cff2cd0b85d81359351
+
+## Review implications
+
+- `src/`: 64 changed files; `src/os_win.c` unchanged by exact blob SHA. This closes the previous two-tag hash evidence gap for the Git mirror refs.
+- `test/`: 203 changed/added/removed paths. The 3.55.0 upstream test corpus is materially different; platform Python tests are not a substitute for running SQLite's Tcl/C test suite.
+- `ext/`: 182 changed/added/removed paths, including substantial FTS3/FTS5, RBU, recover, session, RTree and vector extension changes. Determine whether each extension is compiled into the intended Guardian SQLite build; unused extensions should remain excluded.
+- `tool/`: 8 changed/added/removed paths, including `tool/tuningverify.tcl`. The generator `tool/mksqlite3h.tcl` is unchanged by blob SHA.
+- Build/root files also change, including `Makefile.msc`, `Makefile.in`, `main.mk`, `README.md`, `VERSION`, and Fossil manifests. These must be part of the final reproducible build pin.
+
+## Remaining source-level review
+
+This inventory only records exact path existence and blob identity. It does not interpret all 407 changed blobs. Priority review remains:
+1. All 64 changed `src/` files, especially pager/btree/locking, memory, parser/prepare/DDL, VDBE, WAL and public API.
+2. Build-system and generated-source consistency.
+3. Test changes corresponding to every security/correctness-relevant core hunk.
+4. Extension scope and whether any extension is built/loaded.
+5. Official Fossil `manifest`, `manifest.uuid`, `make verify-source`, generated amalgamation/header hashes and compile options.
+
+No source archive was downloaded, no compiler/SDK installed, and no SQLite C code was built or executed in this inventory step.
