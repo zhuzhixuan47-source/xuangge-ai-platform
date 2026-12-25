@@ -11,7 +11,8 @@ from enum import Enum
 from typing import Any
 
 from .guardian_authorization import (
-    AuthorizationError, GuardianAuthorizationLedger, SignedAuthorizationTicket,
+    AuthorizationError, DispatchPrepareResult, GuardianAuthorizationLedger,
+    SignedAuthorizationTicket,
 )
 from .guardian_authenticated_session import (
     EstablishedSessionContext, GuardianSessionAuthority,
@@ -120,6 +121,10 @@ class _DispatchReadinessGate:
     @property
     def stop_requested(self) -> bool:
         return self._stop_requested
+
+    @property
+    def dispatch_supervisor(self) -> DispatchRecoverySupervisor:
+        return self._dispatch_supervisor
 
     def start(self, lease) -> bool:
         if self._stop_requested:
@@ -339,7 +344,24 @@ class GuardianCompositionRoot:
                 dispatcher=self._dispatch_gate.dispatcher
                 if dispatcher is None:
                     raise GuardianCompositionError("Dispatcher was not composed after both recovery gates")
-                submission=dispatcher.dispatch(ticket,session,payload)
+                try:
+                    submission=dispatcher.dispatch(ticket,session,payload)
+                except BaseException:
+                    # P0-G: a submission failure that fences the dispatcher
+                    # (queue full, owner submit failure) must fence the
+                    # whole composition synchronously; otherwise the host
+                    # keeps reporting READY/accepting while dispatch is
+                    # dead. Plain authorization rejections leave the
+                    # dispatcher READY and do not fence the host.
+                    if dispatcher.state is not GuardianDispatcherState.READY:
+                        self._host.owner_fence_lost()
+                    raise
+                if (submission.result is DispatchPrepareResult.COMMIT_UNCERTAIN
+                        or dispatcher.state is not GuardianDispatcherState.READY):
+                    # Commit outcome unknown: design contract is Guardian
+                    # enters FENCED/RECOVERY_ONLY and reconciles by
+                    # request_id after restart, never keeps accepting.
+                    self._host.owner_fence_lost()
                 if submission.future is not None:
                     # The returned Future must not complete before the host
                     # fence is observable: a waiter that sees the handler
@@ -361,6 +383,18 @@ class GuardianCompositionRoot:
             ) from exc
         finally:
             lifecycle_lock.release()
+
+    def resolve_unknown_dispatch_after_audit(self, request_id: str, *,
+            audit_record_id: str, evidence_sha256: str) -> bool:
+        """Operator recovery for a quarantined UNKNOWN dispatch (P0-G).
+
+        Records the audited resolution in the durable ledger; this root
+        stays RECOVERY_ONLY/one-shot and the handler is never replayed.
+        A fresh composition may start only after every UNKNOWN is resolved.
+        """
+        return self._dispatch_gate.dispatch_supervisor.resolve_unknown_after_audit(
+            request_id, audit_record_id=audit_record_id,
+            evidence_sha256=evidence_sha256)
 
     def owner_fence_lost(self) -> GuardianServiceHostReport:
         return self._host.owner_fence_lost()

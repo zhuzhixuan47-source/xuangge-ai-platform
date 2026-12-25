@@ -44,8 +44,28 @@ class GuardianRecoverySupervisor:
             return self._state
 
     def inspect(self):
-        """Read-only candidates; does not mutate or submit work."""
-        return self._ledger.dispatch_recovery_candidates()
+        """Read-only blockers; does not mutate or submit work.
+
+        Pending PREPARED/CLAIMED/RUNNING intents plus unresolved
+        UNKNOWN_QUARANTINED intents (P0-G): an UNKNOWN outcome blocks every
+        later composition until an audited resolution is recorded, not
+        only the process that classified it.
+        """
+        return (self._ledger.dispatch_recovery_candidates()
+                + self._ledger.unresolved_unknown_dispatch_intents())
+
+    def resolve_unknown_after_audit(self, request_id: str, *,
+            audit_record_id: str, evidence_sha256: str) -> bool:
+        """Operator entry point: record audited UNKNOWN resolution.
+
+        This supervisor instance stays RECOVERY_ONLY (one-shot); recovery
+        is a fresh composition after the audit, mirroring the readiness
+        gate. The handler is never replayed.
+        """
+        with self._lock:
+            return self._ledger.resolve_unknown_dispatch_intent_after_audit(
+                request_id, audit_record_id=audit_record_id,
+                evidence_sha256=evidence_sha256)
 
     def reconcile_after_restart(self, proof: RecoveryFenceProof) -> DispatchRecoveryReport:
         with self._lock:
@@ -59,6 +79,10 @@ class GuardianRecoverySupervisor:
             except BaseException:
                 self._state=RecoverySupervisorState.RECOVERY_ONLY
                 raise
-            if any(item[2]=="UNKNOWN_QUARANTINED" for item in outcomes):
+            if (any(item[2]=="UNKNOWN_QUARANTINED" for item in outcomes)
+                    or self._ledger.unresolved_unknown_dispatch_intents()):
+                # P0-G: a previously quarantined UNKNOWN that no audit has
+                # resolved blocks this composition too; classifying nothing
+                # new does not prove the earlier effect never happened.
                 self._state=RecoverySupervisorState.RECOVERY_ONLY
             return DispatchRecoveryReport(outcomes)

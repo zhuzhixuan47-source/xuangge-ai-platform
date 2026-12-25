@@ -766,6 +766,73 @@ class GuardianAuthorizationLedger:
                 FROM guardian_dispatch_intents WHERE state IN ('PREPARED','CLAIMED','RUNNING')
                 ORDER BY created_at,request_id""").fetchall())
 
+    def unresolved_unknown_dispatch_intents(self):
+        """UNKNOWN_QUARANTINED intents with no audited resolution (P0-G).
+
+        An UNKNOWN outcome means a handler may have produced an effect that
+        was never durably recorded. It must block every later composition
+        (not only the process that classified it) until an operator audit
+        proves whether the effect occurred and records that resolution.
+        """
+        with self._lock, closing(self._connect()) as db:
+            return tuple(db.execute("""SELECT request_id,guardian_instance_id,owner_generation,state
+                FROM guardian_dispatch_intents
+                WHERE state='UNKNOWN_QUARANTINED' AND NOT EXISTS (
+                    SELECT 1 FROM guardian_dispatch_events
+                    WHERE guardian_dispatch_events.request_id=guardian_dispatch_intents.request_id
+                      AND event_type='UNKNOWN_AUDIT_RESOLVED')
+                ORDER BY created_at,request_id""").fetchall())
+
+    def resolve_unknown_dispatch_intent_after_audit(self, request_id: str, *,
+            audit_record_id: str, evidence_sha256: str) -> bool:
+        """Record an audited UNKNOWN resolution; never replays the handler.
+
+        The intent state stays UNKNOWN_QUARANTINED forever (terminal); the
+        append-only audit event is what unblocks later compositions. The
+        audit record id is bound by digest, not stored in plaintext,
+        matching every other dispatch event. Returns False when the intent
+        is not UNKNOWN or was already resolved.
+        """
+        if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
+            raise AuthorizationError("invalid dispatch request_id")
+        if not isinstance(audit_record_id, str) or not audit_record_id.strip():
+            raise AuthorizationError("a durable audit record id is required to resolve an UNKNOWN intent")
+        if not isinstance(evidence_sha256, str) or not _SHA256.fullmatch(evidence_sha256):
+            raise AuthorizationError("audit evidence digest must be lowercase SHA-256")
+        current=self._now()
+        detail=hashlib.sha256(json.dumps({
+            "request_id":request_id,"audit_record_id":audit_record_id,
+            "evidence_sha256":evidence_sha256,
+        },sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
+        with self._lock, closing(self._connect()) as db:
+            self._begin(db)
+            try:
+                self._assert_schema_integrity(db)
+                row=db.execute("SELECT state FROM guardian_dispatch_intents WHERE request_id=?",
+                               (request_id,)).fetchone()
+                if row is None or row[0] != "UNKNOWN_QUARANTINED":
+                    db.execute("ROLLBACK")
+                    return False
+                if db.execute("""SELECT 1 FROM guardian_dispatch_events
+                        WHERE request_id=? AND event_type='UNKNOWN_AUDIT_RESOLVED'""",
+                        (request_id,)).fetchone():
+                    db.execute("ROLLBACK")
+                    return False
+                db.execute("""INSERT INTO guardian_dispatch_events
+                    (request_id,event_type,detail_sha256,occurred_at) VALUES(?,?,?,?)""",
+                    (request_id,"UNKNOWN_AUDIT_RESOLVED",detail,current))
+                try:
+                    self._commit(db)
+                except BaseException as exc:
+                    raise AuthorizationError(
+                        "UNKNOWN audit resolution commit outcome uncertain; "
+                        "Guardian must remain RECOVERY_ONLY") from exc
+                return True
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
     def dispatch_events(self, request_id: str):
         if not isinstance(request_id,str) or not _ID.fullmatch(request_id):
             raise AuthorizationError("invalid dispatch request_id")

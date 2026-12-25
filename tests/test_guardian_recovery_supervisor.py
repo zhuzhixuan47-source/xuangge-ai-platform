@@ -79,7 +79,10 @@ class GuardianRecoverySupervisorTests(unittest.TestCase):
             (self.request_ids[1],"CLAIMED","FAILED_NO_EFFECT"),
             (self.request_ids[2],"RUNNING","UNKNOWN_QUARANTINED")))
         self.assertEqual(self.supervisor.state,RecoverySupervisorState.RECOVERY_ONLY)
-        self.assertEqual(self.supervisor.inspect(),())
+        # P0-G: the unresolved UNKNOWN remains an inspect() blocker until
+        # an audited resolution is recorded.
+        self.assertEqual(self.supervisor.inspect(),
+                         ((self.request_ids[2],"d"*32,7,"UNKNOWN_QUARANTINED"),))
         for request_id,event_type in zip(self.request_ids,(
             "RECOVERY_FAILED_NO_EFFECT","RECOVERY_FAILED_NO_EFFECT","RECOVERY_UNKNOWN_QUARANTINED")):
             events=self.ledger.dispatch_events(request_id)
