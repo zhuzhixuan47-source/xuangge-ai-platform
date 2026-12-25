@@ -1,0 +1,621 @@
+"""智能体核心能力：多角色协作、任务 DAG 调度、长期记忆（全离线）。
+
+在既有地基之上补三件套，不改变安全边界：
+- 多智能体协作：总经理(commander)以任务信封派单，审计员
+  (safety_supervisor)只读独立复核并给 PASS/FAIL；审计员不能派发
+  执行任务（角色权限隔离），全流程写入协调审计表。
+- 任务分解与调度：子任务 DAG（依赖校验/环检测）、拓扑调度、
+  失败重试与跳过策略、进度状态机；Mock 规划器确定性生成分解。
+- 智能体记忆：SQLite 长期记忆（重要性/过期/标签），关键词召回
+  评分，任务完成自动沉淀经验，下次任务召回注入上下文。
+
+工具执行仍走 ReadOnlyAgentLoop（ticket/审计/成本门控），写操作
+保持 fail-closed；模型输出永不构成授权。本模块不联网、不启动
+Listener/SCM。
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from .agent_runtime import AgentRuntime
+from .readonly_agent_loop import ReadOnlyAgentLoop
+
+ROLE_GENERAL_MANAGER = "general_manager"
+ROLE_AUDITOR = "auditor"
+# 逻辑角色 -> 注册表智能体。审计员映射到 policy 模式的安全监督：
+# 它在 AgentRuntime 中被禁止作为普通执行器，天然只读。
+ROLE_AGENTS = {
+    ROLE_GENERAL_MANAGER: "commander",
+    ROLE_AUDITOR: "safety_supervisor",
+}
+# 审计员只允许复核类能力，任何执行/写能力一律拒绝。
+AUDITOR_ALLOWED_CAPABILITIES = frozenset({"task.review", "memory.read"})
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _tokens(text: str) -> set[str]:
+    lowered = text.casefold()
+    tokens = set(re.findall(r"[a-z0-9_]+", lowered))
+    for run in re.findall(r"[一-鿿]+", lowered):
+        tokens.update(run[i:i + 2] for i in range(len(run) - 1))
+        tokens.update(run)
+    return tokens
+
+
+# ---------------------------------------------------------------- 记忆
+@dataclass(frozen=True)
+class MemoryRecord:
+    memory_id: str
+    content: str
+    tags: tuple[str, ...]
+    importance: float
+    source: str
+    created_at: str
+    expires_at: str | None
+    score: float = 0.0
+
+
+class AgentMemoryStore:
+    """长期记忆：重要性、过期、标签与关键词召回评分。"""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS agent_memories (
+                    id TEXT PRIMARY KEY, content TEXT NOT NULL,
+                    tags_json TEXT NOT NULL, importance REAL NOT NULL,
+                    source TEXT NOT NULL, created_at TEXT NOT NULL,
+                    expires_at TEXT, access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_at TEXT)
+            """)
+            db.commit()
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def remember(self, content: str, *, tags: list[str] | None = None,
+                 importance: float = 0.5, source: str = "agent",
+                 ttl_days: float | None = None,
+                 now: datetime | None = None) -> MemoryRecord:
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("memory content must not be empty")
+        if len(content) > 20_000:
+            raise ValueError("memory content exceeds size limit")
+        if not 0.0 <= importance <= 1.0:
+            raise ValueError("importance must be within [0, 1]")
+        tags = tags or []
+        if len(tags) > 30 or not all(
+                isinstance(t, str) and t.strip() for t in tags):
+            raise ValueError("tags must be non-empty strings")
+        moment = now or _now()
+        expires = (moment + timedelta(days=ttl_days)).isoformat() \
+            if ttl_days is not None else None
+        record = MemoryRecord(
+            memory_id=str(uuid.uuid4()), content=content.strip(),
+            tags=tuple(tags), importance=float(importance), source=source,
+            created_at=moment.isoformat(), expires_at=expires)
+        with closing(self._connect()) as db:
+            db.execute(
+                "INSERT INTO agent_memories VALUES (?,?,?,?,?,?,?,0,NULL)",
+                (record.memory_id, record.content,
+                 json.dumps(list(record.tags), ensure_ascii=False),
+                 record.importance, record.source, record.created_at,
+                 record.expires_at))
+            db.commit()
+        return record
+
+    def recall(self, query: str, *, tags: list[str] | None = None,
+               limit: int = 5, now: datetime | None = None,
+               min_score: float = 0.0) -> list[MemoryRecord]:
+        """关键词+标签+重要性评分召回；过期记忆不召回并顺手清理。"""
+        if not 1 <= limit <= 50:
+            raise ValueError("limit must be within [1, 50]")
+        moment = now or _now()
+        self.purge_expired(now=moment)
+        query_tokens = _tokens(query or "")
+        wanted_tags = {t.casefold() for t in (tags or [])}
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT * FROM agent_memories").fetchall()
+            scored: list[MemoryRecord] = []
+            for row in rows:
+                row_tags = tuple(json.loads(row["tags_json"]))
+                overlap = len(query_tokens & _tokens(row["content"]))
+                tag_hits = len(wanted_tags
+                               & {t.casefold() for t in row_tags})
+                if overlap == 0 and tag_hits == 0:
+                    continue
+                score = overlap * 2.0 + tag_hits * 3.0 \
+                    + float(row["importance"])
+                if score < min_score:
+                    continue
+                scored.append(MemoryRecord(
+                    memory_id=row["id"], content=row["content"],
+                    tags=row_tags, importance=float(row["importance"]),
+                    source=row["source"], created_at=row["created_at"],
+                    expires_at=row["expires_at"], score=score))
+            scored.sort(key=lambda r: (-r.score, r.created_at))
+            top = scored[:limit]
+            for record in top:
+                db.execute(
+                    "UPDATE agent_memories SET access_count="
+                    "access_count+1, last_accessed_at=? WHERE id=?",
+                    (moment.isoformat(), record.memory_id))
+            db.commit()
+        return top
+
+    def purge_expired(self, *, now: datetime | None = None) -> int:
+        moment = (now or _now()).isoformat()
+        with closing(self._connect()) as db:
+            cursor = db.execute(
+                "DELETE FROM agent_memories WHERE expires_at IS NOT NULL "
+                "AND expires_at <= ?", (moment,))
+            db.commit()
+            return cursor.rowcount
+
+    def count(self) -> int:
+        with closing(self._connect()) as db:
+            return int(db.execute(
+                "SELECT COUNT(*) FROM agent_memories").fetchone()[0])
+
+
+# ------------------------------------------------------------ 任务信封
+@dataclass(frozen=True)
+class TaskEnvelope:
+    """角色间派单信封：目标/上下文/验收标准缺一不可。"""
+    envelope_id: str
+    from_role: str
+    to_role: str
+    goal: str
+    capability: str
+    context: dict[str, Any] = field(default_factory=dict)
+    acceptance: tuple[str, ...] = ()
+    parent_task_id: str = ""
+
+    def __post_init__(self) -> None:
+        if self.from_role not in ROLE_AGENTS or \
+                self.to_role not in ROLE_AGENTS:
+            raise ValueError("unknown role in envelope")
+        if not self.goal.strip() or not self.capability.strip():
+            raise ValueError("envelope goal/capability must not be empty")
+        if not self.acceptance:
+            raise ValueError("envelope requires acceptance criteria")
+        if len(json.dumps(self.context, ensure_ascii=False)) > 20_000:
+            raise ValueError("envelope context exceeds size limit")
+
+
+@dataclass(frozen=True)
+class AuditVerdict:
+    verdict: str               # PASS | FAIL
+    checks: tuple[tuple[str, bool], ...]
+    summary: str
+    auditor_agent_id: str
+
+
+class RolePermissionError(PermissionError):
+    pass
+
+
+class CoordinationAudit:
+    """协调审计：派单/复核全流程 append-only 落表。"""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS coordination_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+                    event TEXT NOT NULL, from_role TEXT, to_role TEXT,
+                    envelope_id TEXT, detail TEXT NOT NULL)
+            """)
+            db.commit()
+
+    def record(self, event: str, *, from_role: str = "",
+               to_role: str = "", envelope_id: str = "",
+               detail: str = "") -> None:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute(
+                "INSERT INTO coordination_audit"
+                "(at,event,from_role,to_role,envelope_id,detail) "
+                "VALUES (?,?,?,?,?,?)",
+                (_now().isoformat(), event, from_role, to_role,
+                 envelope_id, detail[:2000]))
+            db.commit()
+
+    def events(self) -> list[dict]:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute(
+                "SELECT * FROM coordination_audit ORDER BY id")]
+
+
+class MultiAgentCoordinator:
+    """总经理派单、审计员只读复核；角色权限隔离。"""
+
+    def __init__(self, runtime: AgentRuntime, audit: CoordinationAudit):
+        self.runtime = runtime
+        self.audit = audit
+        for role, agent_id in ROLE_AGENTS.items():
+            agent = runtime.agents.get(agent_id)
+            if agent is None or not agent.enabled:
+                raise RolePermissionError(
+                    f"role {role} agent {agent_id} missing/disabled")
+
+    def delegate(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        """校验派单权限并留审计；不执行任何工具。"""
+        if envelope.from_role == ROLE_AUDITOR:
+            self.audit.record(
+                "delegate_denied", from_role=envelope.from_role,
+                to_role=envelope.to_role,
+                envelope_id=envelope.envelope_id,
+                detail="auditor is read-only and cannot delegate execution")
+            raise RolePermissionError(
+                "auditor is read-only and cannot delegate execution tasks")
+        if envelope.to_role == ROLE_AUDITOR and \
+                envelope.capability not in AUDITOR_ALLOWED_CAPABILITIES:
+            self.audit.record(
+                "delegate_denied", from_role=envelope.from_role,
+                to_role=envelope.to_role,
+                envelope_id=envelope.envelope_id,
+                detail=f"auditor capability {envelope.capability} denied")
+            raise RolePermissionError(
+                "auditor only accepts review/read capabilities")
+        self.audit.record(
+            "delegated", from_role=envelope.from_role,
+            to_role=envelope.to_role, envelope_id=envelope.envelope_id,
+            detail=f"goal={envelope.goal[:200]} "
+                   f"capability={envelope.capability}")
+        return envelope
+
+    def audit_review(self, envelope: TaskEnvelope, *, output: str,
+                     audit_id: str | None,
+                     required_markers: tuple[str, ...] = ()
+                     ) -> AuditVerdict:
+        """审计员独立复核：只读检查产出与验收标准，不修改任何状态
+        （协调审计除外）。"""
+        if envelope.to_role != ROLE_AUDITOR:
+            raise RolePermissionError("review envelope must target auditor")
+        checks = (
+            ("output_nonempty", bool(output and output.strip())),
+            ("audit_id_present", bool(audit_id)),
+            ("acceptance_defined", bool(envelope.acceptance)),
+            ("required_markers_present",
+             all(marker in (output or "") for marker in required_markers)),
+        )
+        verdict = "PASS" if all(ok for _, ok in checks) else "FAIL"
+        summary = (f"审计员复核 {verdict}："
+                   + "；".join(f"{name}={'ok' if ok else 'missing'}"
+                               for name, ok in checks))
+        self.audit.record(
+            "audit_review", from_role=ROLE_GENERAL_MANAGER,
+            to_role=ROLE_AUDITOR, envelope_id=envelope.envelope_id,
+            detail=summary)
+        return AuditVerdict(
+            verdict=verdict, checks=checks, summary=summary,
+            auditor_agent_id=ROLE_AGENTS[ROLE_AUDITOR])
+
+
+# ------------------------------------------------------------ DAG 调度
+NODE_PENDING = "pending"
+NODE_RUNNING = "running"
+NODE_SUCCEEDED = "succeeded"
+NODE_FAILED = "failed"
+NODE_SKIPPED = "skipped"
+NODE_BLOCKED = "blocked"
+
+
+@dataclass(frozen=True)
+class NodeSpec:
+    node_id: str
+    title: str
+    agent_id: str
+    capability: str
+    depends_on: tuple[str, ...] = ()
+    tool_id: str | None = None
+    arguments: dict[str, Any] = field(default_factory=dict)
+    acceptance: tuple[str, ...] = ("产出非空",)
+    max_retries: int = 0
+    on_failure: str = "skip_dependents"  # skip_dependents|fail_fast|continue
+
+    def __post_init__(self) -> None:
+        if not self.node_id.strip() or not self.title.strip():
+            raise ValueError("node id/title must not be empty")
+        if self.max_retries < 0 or self.max_retries > 5:
+            raise ValueError("max_retries must be within [0, 5]")
+        if self.on_failure not in {"skip_dependents", "fail_fast",
+                                   "continue"}:
+            raise ValueError("unknown on_failure policy")
+
+
+@dataclass
+class NodeOutcome:
+    node_id: str
+    state: str = NODE_PENDING
+    attempts: int = 0
+    output: str = ""
+    detail: str = ""
+    audit_id: str | None = None
+    history: list[str] = field(default_factory=list)
+
+    def transition(self, state: str) -> None:
+        self.state = state
+        self.history.append(state)
+
+
+class NodeExecutionError(RuntimeError):
+    """节点执行失败；retryable=False 时不重试。"""
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def validate_dag(nodes: tuple[NodeSpec, ...]) -> tuple[NodeSpec, ...]:
+    """校验唯一性/依赖存在/无环，返回拓扑序。"""
+    if not nodes:
+        raise ValueError("at least one node is required")
+    by_id: dict[str, NodeSpec] = {}
+    for node in nodes:
+        if node.node_id in by_id:
+            raise ValueError(f"duplicate node id: {node.node_id}")
+        by_id[node.node_id] = node
+    for node in nodes:
+        for dep in node.depends_on:
+            if dep not in by_id:
+                raise ValueError(f"unknown dependency {dep} of {node.node_id}")
+            if dep == node.node_id:
+                raise ValueError("node cannot depend on itself")
+    ordered: list[NodeSpec] = []
+    marks: dict[str, int] = {}
+
+    def visit(node: NodeSpec) -> None:
+        mark = marks.get(node.node_id, 0)
+        if mark == 1:
+            raise ValueError("dependency cycle detected")
+        if mark == 2:
+            return
+        marks[node.node_id] = 1
+        for dep in node.depends_on:
+            visit(by_id[dep])
+        marks[node.node_id] = 2
+        ordered.append(node)
+
+    for node in nodes:
+        visit(node)
+    return tuple(ordered)
+
+
+class DagScheduler:
+    """拓扑调度：重试、失败策略、进度状态机。executor 由调用方注入，
+    返回 (output, audit_id)，失败抛 NodeExecutionError。"""
+
+    def __init__(self, executor: Callable[
+            [NodeSpec, dict[str, NodeOutcome]], tuple[str, str | None]]):
+        self.executor = executor
+
+    def run(self, nodes: tuple[NodeSpec, ...], *,
+            on_progress: Callable[[NodeOutcome], None] | None = None
+            ) -> dict[str, NodeOutcome]:
+        ordered = validate_dag(nodes)
+        outcomes = {n.node_id: NodeOutcome(n.node_id) for n in ordered}
+        aborted = False
+        for node in ordered:
+            outcome = outcomes[node.node_id]
+            if aborted:
+                outcome.transition(NODE_SKIPPED)
+                outcome.detail = "fail_fast aborted"
+                continue
+            dep_states = [outcomes[d].state for d in node.depends_on]
+            if any(s in (NODE_FAILED, NODE_SKIPPED, NODE_BLOCKED)
+                   for s in dep_states):
+                # 依赖失败：除非全部失败依赖都声明 continue，否则跳过。
+                blockers = [d for d in node.depends_on
+                            if outcomes[d].state != NODE_SUCCEEDED]
+                node_by_id = {n.node_id: n for n in ordered}
+                if all(node_by_id[d].on_failure == "continue"
+                       for d in blockers):
+                    pass  # 继续执行
+                else:
+                    outcome.transition(NODE_SKIPPED)
+                    outcome.detail = f"dependency not succeeded: {blockers}"
+                    if on_progress:
+                        on_progress(outcome)
+                    continue
+            outcome.transition(NODE_RUNNING)
+            while True:
+                outcome.attempts += 1
+                try:
+                    output, audit_id = self.executor(node, outcomes)
+                except NodeExecutionError as exc:
+                    outcome.detail = str(exc)
+                    if exc.retryable and \
+                            outcome.attempts <= node.max_retries:
+                        continue
+                    outcome.transition(NODE_FAILED)
+                    if node.on_failure == "fail_fast":
+                        aborted = True
+                    break
+                outcome.output = output
+                outcome.audit_id = audit_id
+                outcome.transition(NODE_SUCCEEDED)
+                break
+            if on_progress:
+                on_progress(outcome)
+        return outcomes
+
+
+class MockPlanner:
+    """确定性 Mock 规划器：复合任务 -> 只读执行/汇总/审计三节点 DAG。
+    真实模型接入后可替换分解来源，调度与安全门不变。"""
+
+    def decompose(self, *, goal: str, tool_id: str,
+                  arguments: dict[str, Any],
+                  executor_agent: str = "engineering",
+                  recalled: list[MemoryRecord] | None = None
+                  ) -> tuple[NodeSpec, ...]:
+        memory_note = ""
+        if recalled:
+            memory_note = f"（召回 {len(recalled)} 条相关记忆）"
+        return (
+            NodeSpec(
+                node_id="execute", title=f"只读执行：{goal}{memory_note}",
+                agent_id=executor_agent, capability="project.read",
+                tool_id=tool_id, arguments=dict(arguments),
+                acceptance=("工具执行成功", "产出非空", "有审计记录")),
+            NodeSpec(
+                node_id="summarize", title="总经理汇总产出",
+                agent_id=ROLE_AGENTS[ROLE_GENERAL_MANAGER],
+                capability="task.summarize", depends_on=("execute",),
+                acceptance=("汇总非空",)),
+            NodeSpec(
+                node_id="audit", title="审计员独立复核",
+                agent_id=ROLE_AGENTS[ROLE_AUDITOR],
+                capability="task.review", depends_on=("execute", "summarize"),
+                acceptance=("给出 PASS/FAIL",)),
+        )
+
+
+# ------------------------------------------------------------ 复合服务
+@dataclass(frozen=True)
+class CompositeResult:
+    task_id: str
+    status: str                # completed | audit_failed | failed
+    verdict: str | None
+    node_states: dict[str, str]
+    output: str
+    audit_id: str | None
+    recalled_memory_ids: tuple[str, ...]
+    stored_memory_id: str | None
+    summary: str
+
+
+class CompositeAgentService:
+    """端到端：召回记忆 -> 分解 DAG -> 多角色执行 -> 审计 -> 沉淀。"""
+
+    def __init__(self, *, runtime: AgentRuntime,
+                 readonly_loop: ReadOnlyAgentLoop,
+                 memory: AgentMemoryStore,
+                 coordinator: MultiAgentCoordinator,
+                 planner: MockPlanner | None = None):
+        self.runtime = runtime
+        self.loop = readonly_loop
+        self.memory = memory
+        self.coordinator = coordinator
+        self.planner = planner or MockPlanner()
+
+    def run_composite(self, *, task_id: str, goal: str, tool_id: str,
+                      arguments: dict[str, Any],
+                      model_fixture: Any = None,
+                      executor_agent: str = "engineering",
+                      tags: list[str] | None = None) -> CompositeResult:
+        recalled = self.memory.recall(goal, tags=tags, limit=5)
+        nodes = self.planner.decompose(
+            goal=goal, tool_id=tool_id, arguments=arguments,
+            executor_agent=executor_agent, recalled=recalled)
+        verdict_holder: dict[str, AuditVerdict] = {}
+
+        def executor(node: NodeSpec,
+                     outcomes: dict[str, NodeOutcome]
+                     ) -> tuple[str, str | None]:
+            if node.node_id == "execute":
+                envelope = TaskEnvelope(
+                    envelope_id=f"{task_id}:execute",
+                    from_role=ROLE_GENERAL_MANAGER,
+                    to_role=ROLE_GENERAL_MANAGER, goal=node.title,
+                    capability=node.capability,
+                    context={"tool_id": node.tool_id,
+                             "recalled": [r.memory_id for r in recalled]},
+                    acceptance=node.acceptance, parent_task_id=task_id)
+                self.coordinator.delegate(envelope)
+                result = self.loop.run(
+                    agent_id=node.agent_id, task_id=f"{task_id}:execute",
+                    goal=goal, tool_id=node.tool_id or "",
+                    arguments=node.arguments,
+                    model_fixture=model_fixture)
+                if result.status != "completed":
+                    raise NodeExecutionError(
+                        f"readonly loop {result.status}: {result.summary}",
+                        retryable=False)
+                return result.output, result.audit_id
+            if node.node_id == "summarize":
+                plan = self.runtime.dispatch(
+                    node.agent_id, task_id=f"{task_id}:summarize",
+                    goal=f"汇总任务「{goal}」的只读产出",
+                    capability=node.capability,
+                    memory_context=tuple(
+                        {"source": r.source, "content": r.content}
+                        for r in recalled))
+                if plan.status != "planned_only":
+                    raise NodeExecutionError(
+                        f"summarize blocked: {plan.status}",
+                        retryable=False)
+                return plan.summary, None
+            if node.node_id == "audit":
+                envelope = TaskEnvelope(
+                    envelope_id=f"{task_id}:audit",
+                    from_role=ROLE_GENERAL_MANAGER, to_role=ROLE_AUDITOR,
+                    goal=f"复核任务「{goal}」产出",
+                    capability="task.review",
+                    context={"parent_task_id": task_id},
+                    acceptance=nodes[0].acceptance,
+                    parent_task_id=task_id)
+                self.coordinator.delegate(envelope)
+                verdict = self.coordinator.audit_review(
+                    envelope, output=outcomes["execute"].output,
+                    audit_id=outcomes["execute"].audit_id)
+                verdict_holder["verdict"] = verdict
+                if verdict.verdict != "PASS":
+                    raise NodeExecutionError(
+                        verdict.summary, retryable=False)
+                return verdict.summary, None
+            raise NodeExecutionError(
+                f"unknown node {node.node_id}", retryable=False)
+
+        outcomes = DagScheduler(executor).run(nodes)
+        states = {nid: o.state for nid, o in outcomes.items()}
+        verdict = verdict_holder.get("verdict")
+        execute = outcomes["execute"]
+        if execute.state != NODE_SUCCEEDED:
+            return CompositeResult(
+                task_id=task_id, status="failed",
+                verdict=verdict.verdict if verdict else None,
+                node_states=states, output="", audit_id=None,
+                recalled_memory_ids=tuple(r.memory_id for r in recalled),
+                stored_memory_id=None,
+                summary=f"执行节点未成功：{execute.detail}")
+        if outcomes["audit"].state != NODE_SUCCEEDED:
+            return CompositeResult(
+                task_id=task_id, status="audit_failed",
+                verdict=verdict.verdict if verdict else "FAIL",
+                node_states=states, output=execute.output,
+                audit_id=execute.audit_id,
+                recalled_memory_ids=tuple(r.memory_id for r in recalled),
+                stored_memory_id=None,
+                summary="审计未通过，经验不沉淀。")
+        stored = self.memory.remember(
+            f"任务「{goal}」经 {tool_id} 只读执行成功并通过审计；"
+            f"产出摘要：{execute.output[:200]}",
+            tags=(tags or []) + ["experience", tool_id],
+            importance=0.7, source=f"composite:{task_id}")
+        return CompositeResult(
+            task_id=task_id, status="completed", verdict="PASS",
+            node_states=states, output=execute.output,
+            audit_id=execute.audit_id,
+            recalled_memory_ids=tuple(r.memory_id for r in recalled),
+            stored_memory_id=stored.memory_id,
+            summary="复合任务完成：分解→执行→汇总→审计 PASS→记忆沉淀。")

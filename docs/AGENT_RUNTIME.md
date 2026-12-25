@@ -42,3 +42,10 @@
 ## 本地仪表盘（2026-12-25，零成本）
 - `tools/dashboard.py`：生成自包含静态 HTML 到 `data/dashboard.html`（内联 CSS/SVG，无 CDN/字体/脚本，不启动服务器，离线双击可开）。内容：平台状态（复用 `platform_status.collect_status`）、模拟账户（`data/paper_trading/*.json` 的权益/持仓/盈亏）、三策略回测对比表 + 纯 SVG 价格曲线（`data/candles/*.json`，单笔名义约 5,000）、最近审计摘要；中文深色界面，标注生成时间与“模拟非实盘”。
 - 缺数据/文件损坏时优雅降级为“未启用/暂无数据/已跳过”提示，不崩溃；凭据只报环境变量存在性，不显示值。`--data-dir/--output/--audit-db` 可调。
+
+## 智能体核心三件套（2026-12-25，零成本、拉回主线）
+- 现状盘点：已有规则路由（orchestrator）、规划-only AgentRuntime、规则拆解协作预览（collaboration）、SQLite 共享记忆基础（memory_store/shared_memory）、只读执行闭环（readonly_agent_loop）；缺口为多角色真实派单/复核、DAG 调度、长期记忆召回。
+- `agent_core.MultiAgentCoordinator`：总经理(commander)以任务信封（目标/上下文/验收标准）派单，审计员(safety_supervisor，policy 模式天然只读)独立复核给 PASS/FAIL；审计员不能派发执行任务、只接受 task.review/memory.read，违规拒绝并留协调审计（coordination_audit 表）。
+- `agent_core.DagScheduler` + `MockPlanner`：子任务 DAG 依赖校验/环检测、拓扑调度、失败重试（max_retries）、跳过策略（skip_dependents/fail_fast/continue）、进度状态机（pending/running/succeeded/failed/skipped + history）。
+- `agent_core.AgentMemoryStore`：SQLite 长期记忆（重要性 0-1、TTL 过期自动清理、标签），关键词（中英文分词）+标签+重要性评分召回，召回计数。
+- `agent_core.CompositeAgentService`：端到端 召回记忆→Mock 分解（执行/汇总/审计三节点）→只读闭环执行（ticket/审计/成本门控不变）→审计 PASS 后自动沉淀经验记忆，下次任务召回注入。写工具仍 fail-closed 且不沉淀记忆。真实模型接入后仅替换规划器分解来源，调度与安全门不变。
