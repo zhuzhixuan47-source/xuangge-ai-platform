@@ -281,6 +281,16 @@ def collect_reports(data_dir: Path) -> dict:
     return {"reports": reports}
 
 
+def collect_backups_section(data_dir: Path) -> dict:
+    """Backup zip summary; missing/corrupt degrades gracefully."""
+    try:
+        from xg_platform.data_backup import collect_backups
+        return collect_backups(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"backups": [], "total": 0, "latest": None,
+                "error": type(exc).__name__}
+
+
 def collect_dashboard(data_dir: Path | None = None,
                       audit_db: str | None = None,
                       registry_path: Path | None = None) -> dict:
@@ -296,6 +306,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "knowledge": collect_knowledge(data_dir),
         "evaluation": collect_evaluation(data_dir),
         "reports": collect_reports(data_dir),
+        "backups": collect_backups_section(data_dir),
         "skills": collect_skills(),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -825,6 +836,30 @@ def _reports_section(reports_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _backups_section(backups_data: dict) -> str:
+    head = '<section class="card"><h2>备份与恢复 BACKUP</h2>'
+    backups_data = backups_data or {}
+    if backups_data.get("error"):
+        return (head + '<p class="note">备份目录读取失败'
+                f'（{_esc(backups_data["error"])}）。</p></section>')
+    backups = backups_data.get("backups") or []
+    intro = ('<p class="empty">一键备份 data 关键库+config+skills'
+             '（排除密钥，清单哈希校验，轮转保留）· '
+             '<code>py tools\\backup.py create</code> · '
+             '恢复演练 <code>drill</code> 不碰现网 · '
+             '清理 <code>cleanup</code> 默认 dry-run。</p>')
+    if not backups:
+        return (head + intro + '<p class="empty">备份库尚无 zip'
+                '（data/backups/ 为空）。</p></section>')
+    rows = "".join(
+        f"<tr><td><code>{_esc(b['name'])}</code></td>"
+        f"<td>{b['size_bytes']}</td><td>{_esc(b['modified'])}</td></tr>"
+        for b in backups)
+    return (head + intro + '<div class="tablewrap"><table>'
+            "<tr><th>备份文件</th><th>字节</th><th>生成时间</th></tr>"
+            + rows + "</table></div></section>")
+
+
 def _health_section(health: dict) -> str:
     head = '<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>'
     health = health or {}
@@ -969,6 +1004,10 @@ def _kpi_section(dashboard: dict) -> str:
                       is not None else "-"),
                   f"未确认告警 {(health.get('alerts') or {}).get('unacknowledged', 0)} 条",
                   ""))
+    backups = dashboard.get("backups") or {}
+    cards.append(("数据备份 BACKUP",
+                  str(backups.get("total", 0)),
+                  "最近 " + str(backups.get("latest") or "无"), ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -1011,6 +1050,7 @@ def render_html(dashboard: dict) -> str:
         + _knowledge_section(dashboard.get("knowledge") or {})
         + _evaluation_section(dashboard.get("evaluation") or {})
         + _reports_section(dashboard.get("reports") or {})
+        + _backups_section(dashboard.get("backups") or {})
         + _paper_section(dashboard["paper_accounts"])
         + _backtest_section(dashboard["backtests"])
         + _audit_section(dashboard["status"]["audit"])

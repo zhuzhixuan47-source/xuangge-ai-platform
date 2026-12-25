@@ -32,6 +32,7 @@ from .agent_improvement import (
     format_evaluation)
 from .agent_runtime import AgentRuntime, SafePlanningAgent
 from .agent_scheduler import AgentScheduler, ScheduledJob
+from .data_backup import collect_backups, create_backup
 from .knowledge_base import KnowledgeBase
 from .observability import (AlertStore, collect_alerts,
                             collect_health, format_health)
@@ -640,7 +641,8 @@ class AgentChatService:
                 "tools/approvals.py）· /tasks 最近任务 · "
                 "/schedule 定时任务 · /evaluate 能力评估 · "
                 "/reviews 最近复盘 · /health 健康检查 · "
-                "/alerts [ack <id>] 告警中心 · /exit 退出\n"
+                "/alerts [ack <id>] 告警中心 · /backup [create] 数据备份 · "
+                "/exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
                 "做一次项目巡检")
@@ -667,9 +669,30 @@ class AgentChatService:
                 self.root, self.data_dir, raise_alerts=True))
         if command == "alerts":
             return self._alerts_text(argument)
+        if command == "backup":
+            return self._backup_text(argument)
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _backup_text(self, argument: str) -> str:
+        if argument.strip().casefold() == "create":
+            result = create_backup(self.root)
+            manifest = result["manifest"]
+            return (f"备份完成：{result['name']}（文件 "
+                    f"{manifest['file_count']} 个 / "
+                    f"{manifest['total_bytes']} 字节，密钥未入包，"
+                    f"轮转保留最近 {result['keep']} 份）。")
+        data = collect_backups(self.data_dir)
+        if not data.get("backups"):
+            return ("尚无数据备份。用 /backup create 一键备份"
+                    "（data 关键库+config+skills，排除密钥），"
+                    "恢复演练用 py tools\\backup.py drill <zip>。")
+        lines = [f"数据备份共 {data['total']} 份"
+                 "（/backup create 新增，演练/恢复用 tools/backup.py）："]
+        lines += [f"- {b['name']}（{b['size_bytes']} 字节，"
+                  f"{b['modified']}）" for b in data["backups"][:10]]
+        return "\n".join(lines)
 
     def _alerts_text(self, argument: str) -> str:
         store = AlertStore(self.data_dir / "agent_state.sqlite3")
