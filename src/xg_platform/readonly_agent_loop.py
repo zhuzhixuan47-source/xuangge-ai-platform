@@ -24,6 +24,7 @@ from typing import Any
 from .agent_runtime import AgentRuntime
 from .isolated_worker import HandlerRef, WorkerError, WorkerResult, WorkerTimeoutError
 from .offline_model_gateway import GatewayTestFixture, OfflineModelGateway
+from .plugins import ALLOWED_PLUGIN_CAPABILITIES, RESERVED_TOOL_PREFIXES
 from .registry import Agent
 from .tool_gateway import ToolDeniedError, ToolGateway, ToolSpec
 from .worker_handler_registry import STATIC_HANDLER_REGISTRY
@@ -237,14 +238,48 @@ _SANDBOX_SPECS = (
 )
 
 
+def _validated_plugin_registrations(plugin_tools) -> dict:
+    """插件工具注册二次校验：只读+能力白名单+非内置命名空间。
+
+    清单层（plugins.parse_plugin）已校验一遍；这里在注册进网关/
+    闭环前再验，任何越界直接拒绝构造（fail-closed）。
+    """
+    registrations: dict[str, tuple[ToolSpec, HandlerRef]] = {}
+    for spec, ref in plugin_tools or ():
+        if not isinstance(spec, ToolSpec) \
+                or not isinstance(ref, HandlerRef):
+            raise ValueError("plugin tools must be (ToolSpec, HandlerRef)")
+        if spec.risk != "read_only" \
+                or spec.capability not in ALLOWED_PLUGIN_CAPABILITIES:
+            raise ValueError(
+                f"plugin tool {spec.tool_id} risk/capability denied")
+        if spec.tool_id in _TOOL_CAPABILITIES \
+                or spec.tool_id.startswith(RESERVED_TOOL_PREFIXES):
+            raise ValueError(
+                f"plugin tool {spec.tool_id} collides with built-ins")
+        if f"{ref.module}:{ref.function}" not in STATIC_HANDLER_REGISTRY:
+            raise ValueError(
+                f"plugin tool {spec.tool_id} handler is not in the "
+                "static trusted registry")
+        if spec.tool_id in registrations:
+            raise ValueError(f"duplicate plugin tool {spec.tool_id}")
+        registrations[spec.tool_id] = (spec, ref)
+    return registrations
+
+
 def create_offline_readonly_tool_gateway(
         *, audit_database: str | Path, agents: dict[str, Agent],
         enable_okx_readonly: bool = False,
         enable_paper_trading: bool = False,
         enable_write_approval: bool = False,
         enable_web_fetch: bool = False,
-        enable_code_sandbox: bool = False) -> ToolGateway:
-    """OKX/paper/write/web/sandbox tools register only when enabled."""
+        enable_code_sandbox: bool = False,
+        plugin_tools=()) -> ToolGateway:
+    """OKX/paper/write/web/sandbox tools register only when enabled.
+
+    plugin_tools 只应传入已显式启用插件的工具注册表
+    （plugins.plugin_tool_registrations）；禁用插件的工具不注册。
+    """
     root = Path(__file__).resolve().parents[2]
     specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ()) \
         + (_PAPER_SPECS if enable_paper_trading else ()) \
@@ -262,6 +297,12 @@ def create_offline_readonly_tool_gateway(
         handlers.update(_WEB_HANDLERS)
     if enable_code_sandbox:
         handlers.update(_SANDBOX_HANDLERS)
+    plugin_registrations = _validated_plugin_registrations(plugin_tools)
+    specs = specs + tuple(
+        spec for spec, _ref in plugin_registrations.values())
+    handlers.update({
+        tool_id: ref
+        for tool_id, (_spec, ref) in plugin_registrations.items()})
     return ToolGateway(
         specs, handlers, audit_database,
         agents=agents, import_root=root,
@@ -293,10 +334,17 @@ class ReadOnlyAgentLoop:
                  enable_paper_trading: bool = False,
                  enable_write_approval: bool = False,
                  enable_web_fetch: bool = False,
-                 enable_code_sandbox: bool = False):
+                 enable_code_sandbox: bool = False,
+                 plugin_tools=()):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
+        # 插件工具：仅已显式启用插件的注册表进入闭环 allowlist；
+        # 禁用插件的工具不在此表，调用直接 blocked（不发票据）。
+        self._plugin_capabilities = {
+            tool_id: spec.capability
+            for tool_id, (spec, _ref) in
+            _validated_plugin_registrations(plugin_tools).items()}
         # OKX capability is opt-in at both layers: gateway registration
         # and this loop flag; the connector transport stays disabled
         # until a further explicit decision.
@@ -323,9 +371,11 @@ class ReadOnlyAgentLoop:
                 execution_started=False)
 
         # 1) Allowlist first: writes / unknown tools never reach a ticket.
-        if tool_id not in _TOOL_CAPABILITIES:
+        #    插件工具仅在插件显式启用并注册后才在 allowlist 内。
+        if tool_id not in _TOOL_CAPABILITIES \
+                and tool_id not in self._plugin_capabilities:
             return blocked("blocked_tool_not_allowlisted",
-                           "工具不在只读 allowlist 内，已拒绝（写操作保持 fail-closed）。")
+                           "工具不在只读 allowlist 内，已拒绝（写操作保持 fail-closed；插件工具需先显式启用插件）。")
         if tool_id in OKX_TOOL_IDS and not self.enable_okx_readonly:
             return blocked("blocked_okx_not_enabled",
                            "okx.readonly 默认禁用，需显式开启后才能查询。")
@@ -341,9 +391,11 @@ class ReadOnlyAgentLoop:
         if tool_id in WRITE_TOOL_IDS and not self.enable_write_approval:
             return blocked("blocked_write_not_enabled",
                            "project.write_text 默认禁用；启用后仍需人工审批批准。")
-        capability = _TOOL_CAPABILITIES[tool_id]
+        capability = _TOOL_CAPABILITIES.get(tool_id) \
+            or self._plugin_capabilities[tool_id]
+        expected_risk = _TOOL_RISKS.get(tool_id, "read_only")
         spec = self.tool_gateway.specs.get(tool_id)
-        if spec is None or spec.risk != _TOOL_RISKS[tool_id] \
+        if spec is None or spec.risk != expected_risk \
                 or spec.capability != capability:
             return blocked("blocked_tool_not_readonly",
                            f"工具规格与 {capability} 不符，已拒绝。")
@@ -378,7 +430,8 @@ class ReadOnlyAgentLoop:
             charge = str(gateway_result.charged_usd)
 
         if tool_id in PAPER_TOOL_IDS or tool_id in SANDBOX_TOOL_IDS \
-                or tool_id == "data.analyze":
+                or tool_id == "data.analyze" \
+                or tool_id in self._plugin_capabilities:
             # Gateway requires exact-schema arguments; fill neutral
             # defaults for omitted optional paper fields.
             defaults = {"string": "", "integer": 0, "boolean": False}

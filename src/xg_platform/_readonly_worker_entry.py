@@ -42,6 +42,10 @@ _ALLOWED = {
     # Document/data handlers: project-confined read-only parsing.
     "xg_platform.document_tools:doc_parse",
     "xg_platform.document_tools:data_analyze",
+    # Built-in plugin handlers: pure text computation, read-only.
+    # Plugin manifests may only reference these trusted handlers.
+    "xg_platform.plugin_text_tools:word_count",
+    "xg_platform.plugin_text_tools:keywords",
 }
 
 

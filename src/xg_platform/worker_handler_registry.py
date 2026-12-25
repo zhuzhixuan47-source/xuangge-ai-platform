@@ -17,6 +17,8 @@ STATIC_HANDLER_REGISTRY = MappingProxyType({
     "xg_platform.code_sandbox:test_run": ("xg_platform.code_sandbox", "test_run"),
     "xg_platform.document_tools:doc_parse": ("xg_platform.document_tools", "doc_parse"),
     "xg_platform.document_tools:data_analyze": ("xg_platform.document_tools", "data_analyze"),
+    "xg_platform.plugin_text_tools:word_count": ("xg_platform.plugin_text_tools", "word_count"),
+    "xg_platform.plugin_text_tools:keywords": ("xg_platform.plugin_text_tools", "keywords"),
     "tests.worker_handlers:return_text": ("tests.worker_handlers", "return_text"),
     "tests.worker_handlers:write_stdout_noise": ("tests.worker_handlers", "write_stdout_noise"),
     "tests.worker_handlers:too_slow": ("tests.worker_handlers", "too_slow"),

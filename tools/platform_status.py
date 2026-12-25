@@ -55,8 +55,11 @@ def _components() -> dict:
     from xg_platform.readonly_agent_loop import (
         OKX_TOOL_IDS, READONLY_TOOL_IDS, SANDBOX_TOOL_IDS)
 
+    from xg_platform.plugins import collect_plugins
+
     provider = OpenAICompatibleConfig()
     okx = OkxReadOnlyConfig()
+    plugins_data = collect_plugins(data_dir=ROOT / "data")
     guardian_modules = [
         "guardian_composition_root", "guardian_service_host",
         "guardian_dispatcher", "guardian_authorization",
@@ -76,6 +79,14 @@ def _components() -> dict:
             "okx_enabled_by_default": False,
             "sandbox_tools": sorted(SANDBOX_TOOL_IDS),
             "sandbox_enabled_by_default": False,
+        },
+        "plugins": {
+            "total": len(plugins_data.get("plugins") or []),
+            "enabled": [p["name"] for p in
+                        plugins_data.get("plugins") or []
+                        if p.get("enabled")],
+            "enabled_by_default": False,
+            "error": plugins_data.get("error"),
         },
         "model_provider": {
             "base_url": provider.base_url,
@@ -152,6 +163,9 @@ def _print_human(status: dict) -> None:
     print(f"只读闭环: project 工具 {comp['readonly_loop']['project_tools']}; "
           f"OKX 工具 {comp['readonly_loop']['okx_tools']} "
           f"(默认启用={comp['readonly_loop']['okx_enabled_by_default']})")
+    print(f"插件: 共 {comp['plugins']['total']} 个; "
+          f"已启用 {comp['plugins']['enabled'] or '无'} "
+          f"(默认禁用, tools/plugins.py 管理)")
     provider = comp["model_provider"]
     print(f"模型 provider: {provider['model']} @ {provider['base_url']}; "
           f"transport_enabled={provider['transport_enabled']}; "

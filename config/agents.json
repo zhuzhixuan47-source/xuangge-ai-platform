@@ -45,7 +45,8 @@
         "project.write",
         "tests.run",
         "web.read",
-        "code.run"
+        "code.run",
+        "text.process"
       ]
     },
     {

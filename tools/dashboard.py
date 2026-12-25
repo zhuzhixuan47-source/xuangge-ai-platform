@@ -222,6 +222,16 @@ def collect_skills(skills_dir: Path | None = None) -> dict:
         skills.values(), key=lambda item: item.name)], "error": None}
 
 
+def collect_plugins_section(data_dir: Path) -> dict:
+    """Plugin manifests + enable state; invalid packs degrade to note."""
+    try:
+        from xg_platform.plugins import collect_plugins
+        return collect_plugins(data_dir=data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"plugins": [], "enabled_count": 0,
+                "error": type(exc).__name__}
+
+
 def collect_knowledge(data_dir: Path) -> dict:
     """Knowledge base section data; missing/corrupt DB degrades."""
     try:
@@ -319,6 +329,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "backups": collect_backups_section(data_dir),
         "benchmark": collect_benchmark_section(data_dir),
         "skills": collect_skills(),
+        "plugins": collect_plugins_section(data_dir),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
         "status": collect_status(audit_db),
@@ -745,6 +756,35 @@ def _skills_section(skills_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _plugins_section(plugins_data: dict) -> str:
+    head = '<section class="card"><h2>插件扩展 PLUGINS</h2>'
+    plugins_data = plugins_data or {}
+    intro = ('<p class="empty">插件清单 plugins/*.json 只声明只读工具'
+             '（能力白名单+内置受信处理器），默认禁用，'
+             '<code>py tools\\plugins.py enable &lt;名称&gt;</code> '
+             '显式启用后才注册进闭环（票据+审计）。</p>')
+    if plugins_data.get("error"):
+        return (head + intro + '<p class="note">插件清单/状态校验失败'
+                f'（{_esc(plugins_data["error"])}），全部未启用，'
+                '用 tools/plugins.py list 查看详情。</p></section>')
+    rows_data = plugins_data.get("plugins") or []
+    if not rows_data:
+        return (head + intro + '<p class="empty">暂无插件'
+                '（plugins/ 目录为空）。</p></section>')
+    rows = "".join(
+        "<tr>"
+        f"<td>{_esc(p['title'])}<br><code>{_esc(p['name'])}"
+        f" v{_esc(p['version'])}</code></td>"
+        f"<td>{_esc(p['description'])}</td>"
+        f"<td>{_esc(', '.join(p['capabilities']))}</td>"
+        f"<td>{_esc(' / '.join(t['tool_id'] for t in p['tools']))}</td>"
+        f"<td>{'✅ 已启用' if p.get('enabled') else '⛔ 已禁用'}</td></tr>"
+        for p in rows_data)
+    return (head + intro + '<div class="tablewrap"><table><tr><th>插件</th>'
+            "<th>描述</th><th>能力</th><th>工具</th><th>状态</th></tr>"
+            + rows + "</table></div></section>")
+
+
 def _knowledge_section(knowledge: dict) -> str:
     head = '<section class="card"><h2>知识库 KNOWLEDGE</h2>'
     if knowledge.get("error"):
@@ -1048,6 +1088,11 @@ def _kpi_section(dashboard: dict) -> str:
     cards.append(("数据备份 BACKUP",
                   str(backups.get("total", 0)),
                   "最近 " + str(backups.get("latest") or "无"), ""))
+    plugins_data = dashboard.get("plugins") or {}
+    cards.append(("插件 PLUGINS",
+                  f"{plugins_data.get('enabled_count', 0)}/"
+                  f"{len(plugins_data.get('plugins') or [])}",
+                  "已启用/总数 · 默认禁用", ""))
     cards.append(("待审批 APPROVALS",
                   str(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -1087,6 +1132,7 @@ def render_html(dashboard: dict) -> str:
         + _agents_section(dashboard["agents"])
         + _goals_section(dashboard.get("goals") or {})
         + _skills_section(dashboard.get("skills") or {})
+        + _plugins_section(dashboard.get("plugins") or {})
         + _knowledge_section(dashboard.get("knowledge") or {})
         + _evaluation_section(dashboard.get("evaluation") or {})
         + _reports_section(dashboard.get("reports") or {})

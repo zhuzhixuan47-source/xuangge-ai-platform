@@ -42,6 +42,9 @@ from .knowledge_base import KnowledgeBase
 from .observability import (AlertStore, collect_alerts,
                             collect_health, format_health)
 from .orchestrator import DOMAIN_AGENT
+from .plugins import (
+    PluginError, collect_plugins, enabled_plugins,
+    plugin_tool_registrations)
 from .readonly_agent_loop import (
     ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
 )
@@ -146,6 +149,25 @@ def route_task(text: str) -> RoutedTask:
             "test.run", {"path": test_match.group(1)}, "execute",
             "沙箱运行项目测试（白名单 tests/，需显式开启）"
             "→ 审计员复核")
+    plugin_match = re.match(
+        r"^(字数统计|统计字数|提取关键词|关键词提取)\s*[:：]\s*(.+)$",
+        goal, re.S)
+    if plugin_match:
+        # 示例插件 text_tools 的工具；插件未启用时闭环直接拦截，
+        # 提示用 tools/plugins.py enable text_tools 显式启用。
+        text_arg = plugin_match.group(2).strip()[:4000]
+        if plugin_match.group(1) in ("字数统计", "统计字数"):
+            return RoutedTask(
+                goal, "engineering", "engineering", "engineering",
+                "text.word_count", {"text": text_arg}, "execute",
+                "插件 text_tools 字数统计（只读纯计算，插件需显式"
+                "启用）→ 审计员复核")
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering",
+            "text.keywords", {"text": text_arg, "limit": 10},
+            "execute",
+            "插件 text_tools 关键词提取（只读纯计算，插件需显式"
+            "启用）→ 审计员复核")
     if any(w in lowered for w in ("生成报告", "出报告", "写报告",
                                   "汇总报告", "platform report")):
         return RoutedTask(
@@ -381,16 +403,32 @@ class AgentChatService:
         self.registry_path = Path(registry_path)
         self.config_agents = load_registry(self.registry_path)
         self.runtime = AgentRuntime(self.registry_path)
+        # 插件：仅显式启用且清单校验通过的插件工具注册进闭环；
+        # 清单/状态损坏 fail-closed（全部不启用，不拖垮对话入口）。
+        try:
+            self.enabled_plugin_list = enabled_plugins(
+                self.root / "plugins", data_dir=self.data_dir)
+            self.plugin_tools = plugin_tool_registrations(
+                self.enabled_plugin_list)
+            self.plugin_error = None
+        except PluginError as exc:
+            self.enabled_plugin_list = ()
+            self.plugin_tools = ()
+            self.plugin_error = type(exc).__name__
+        plugin_capabilities = tuple(sorted({
+            spec.capability for spec, _ref in self.plugin_tools}))
         self.session_executor_enabled = False
         if enable_session_executor:
             engineering = self.runtime.agents.get("engineering")
             if engineering is not None:
                 # 会话级最小权限覆盖：只读执行，不改持久配置，
-                # 不授予 project.write/okx/paper 任何能力。
+                # 不授予 project.write/okx/paper 任何能力；插件
+                # 能力仅授予已启用插件声明的白名单能力。
                 permissions = ("project.read",) \
                     + (("web.read",) if enable_web_fetch else ()) \
                     + (("code.run", "tests.run")
-                       if enable_code_sandbox else ())
+                       if enable_code_sandbox else ()) \
+                    + plugin_capabilities
                 self.runtime.agents["engineering"] = replace(
                     engineering, enabled=True,
                     permissions=permissions)
@@ -408,11 +446,13 @@ class AgentChatService:
             audit_database=self.data_dir / "tool_audit.sqlite3",
             agents=self.runtime.agents,
             enable_web_fetch=self.enable_web_fetch,
-            enable_code_sandbox=self.enable_code_sandbox)
+            enable_code_sandbox=self.enable_code_sandbox,
+            plugin_tools=self.plugin_tools)
         self.loop = ReadOnlyAgentLoop(
             agent_runtime=self.runtime, tool_gateway=gateway,
             enable_web_fetch=self.enable_web_fetch,
-            enable_code_sandbox=self.enable_code_sandbox)
+            enable_code_sandbox=self.enable_code_sandbox,
+            plugin_tools=self.plugin_tools)
         self.knowledge = KnowledgeBase(
             self.data_dir / "knowledge.sqlite3")
         self.improvement = ImprovementEngine(
@@ -879,6 +919,7 @@ class AgentChatService:
         if command in ("help", "h", "?"):
             return (
                 "命令：/status 平台与角色状态 · /skills 技能列表 · "
+                "/plugins 插件列表 · "
                 "/knowledge [关键词] 知识库检索 · /memory [关键词] 记忆 · "
                 "/approvals 待审批写请求（只读查看，决定用 "
                 "tools/approvals.py）· /tasks 最近任务 · "
@@ -892,6 +933,8 @@ class AgentChatService:
                 "做一次项目巡检")
         if command == "skills":
             return self._skills_text()
+        if command == "plugins":
+            return self._plugins_text()
         if command == "knowledge":
             return self._knowledge_text(argument)
         if command == "status":
@@ -1030,6 +1073,26 @@ class AgentChatService:
                 f" 触发：{'/'.join(skill.triggers)}")
         return "\n".join(lines)
 
+    def _plugins_text(self) -> str:
+        data = collect_plugins(
+            self.root / "plugins", data_dir=self.data_dir)
+        if data.get("error"):
+            return (f"插件清单/状态校验失败（{data['error']}），"
+                    "全部插件未启用。用 tools/plugins.py list 查看详情。")
+        rows = data.get("plugins") or []
+        if not rows:
+            return "暂无插件（plugins/ 目录为空）。"
+        lines = [f"插件 {len(rows)} 个（启用 {data['enabled_count']}，"
+                 "默认禁用，管理用 tools/plugins.py "
+                 "enable|disable <名称>）："]
+        for row in rows:
+            tools = "/".join(t["tool_id"] for t in row["tools"])
+            lines.append(
+                f"- {row['title']}({row['name']} v{row['version']})"
+                f" [{'已启用' if row['enabled'] else '已禁用'}]："
+                f"{row['description']} 工具：{tools}")
+        return "\n".join(lines)
+
     def _status_text(self) -> str:
         lines = ["轩哥AI智能体平台 · 本地对话入口状态"]
         for agent_id in ("commander", "engineering", "safety_supervisor"):
@@ -1061,6 +1124,7 @@ class AgentChatService:
         lines.append("安全门：写操作需人工审批 · OKX/模拟交易未开启 · "
                      f"web.fetch {'已开启' if self.enable_web_fetch else '未开启'} · "
                      f"代码沙箱 {'已开启' if self.enable_code_sandbox else '未开启'} · "
+                     f"插件启用 {len(self.enabled_plugin_list)} 个 · "
                      "生产 Listener/SCM 未启动 · Mock 规划器零成本")
         return "\n".join(lines)
 

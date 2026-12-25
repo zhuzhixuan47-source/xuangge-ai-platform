@@ -1,7 +1,8 @@
 """平台数据备份 / 恢复演练 / 数据清理（零成本、离线）。
 
 一键备份：data/ 关键库（*.sqlite3 一致性快照、tasks.json、
-paper_trading/*.json）+ config/*.json + skills/*.json 打包 zip，
+paper_trading/*.json、plugin_state.json）+ config/*.json +
+skills/*.json + plugins/*.json 打包 zip，
 带清单（manifest.json：逐文件 sha256/大小/类型）与哈希校验，
 保留最近 N 份轮转。密钥类文件（.env*、*secret*、*token*、*.key、
 *.pem、credentials*、隐藏文件、符号链接、锁/WAL 侧车）硬排除，
@@ -40,7 +41,7 @@ MANIFEST_NAME = "manifest.json"
 BACKUP_PREFIX = "xg-backup-"
 DEFAULT_KEEP = 7
 MAX_KEEP = 100
-_ALLOWED_TOP = ("data", "config", "skills")
+_ALLOWED_TOP = ("data", "config", "skills", "plugins")
 
 _SECRET_NAME = re.compile(
     r"(^\.env($|\.)|secret|token|credential|passwd|password|"
@@ -115,11 +116,13 @@ def collect_backup_sources(root: Path) -> list[tuple[Path, str, str]]:
         for path in sorted(data_dir.glob("*.sqlite3")):
             consider(path, f"data/{path.name}", "sqlite")
         consider(data_dir / "tasks.json", "data/tasks.json", "json")
+        consider(data_dir / "plugin_state.json",
+                 "data/plugin_state.json", "json")
         paper = data_dir / "paper_trading"
         if paper.is_dir():
             for path in sorted(paper.glob("*.json")):
                 consider(path, f"data/paper_trading/{path.name}", "json")
-    for top in ("config", "skills"):
+    for top in ("config", "skills", "plugins"):
         folder = root / top
         if folder.is_dir():
             for path in sorted(folder.glob("*.json")):
