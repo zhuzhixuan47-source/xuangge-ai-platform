@@ -153,6 +153,8 @@ def collect_backup_sources(root: Path) -> list[tuple[Path, str, str]]:
         consider(data_dir / "tasks.json", "data/tasks.json", "json")
         consider(data_dir / "plugin_state.json",
                  "data/plugin_state.json", "json")
+        consider(data_dir / "plugin_usage.json",
+                 "data/plugin_usage.json", "json")
         consider(data_dir / "skill_state.json",
                  "data/skill_state.json", "json")
         paper = data_dir / "paper_trading"

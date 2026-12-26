@@ -258,3 +258,9 @@
 - 消息告警一键处理流：未确认/critical 计数摘要、「全部确认」「仅确认 critical」二次确认后逐条走既有 `/api/alerts/ack`（token+CSRF+审计不变），无可确认时按钮禁用。
 - 外观：深色/浅色主题切换与标准/大字字体（「我的」页设置），偏好只存浏览器 localStorage（`xg-console-theme`/`xg-console-font`），不上传；浅色为 CSS 变量覆盖，零外部资源。
 - 安全口径不变：仅 127.0.0.1、token 鉴权（401 不泄数据）、CSRF 自定义头+同源 Origin、审批二次确认+哈希、审计哈希链、CSP/no-store、动态内容全 `esc()` 转义、零外部资源。不启动 Listener/SCM、不发真实请求。
+
+## 插件生态深化（2026-12-26）
+- 新增 3 个内置插件（能力白名单不变，均为 `text.process`、默认禁用）：`format_tools` 数据格式转换（`format.convert` JSON/YAML/CSV 互转，YAML 为纯标准库子集解析/生成，锚点/标签/重复键拒绝）、`text_analysis` 文本分析增强（`text.sentiment` 本地词典+否定翻转、`text.summarize` 抽取式摘要，依赖 `text_tools>=1.0.0`）、`math_tools` 数学计算（`math.evaluate` AST 白名单安全求值绝不 eval、幂/量级有界，`math.statistics` 数值统计）。处理器登记进 `BUILTIN_PLUGIN_HANDLERS`、静态 worker 注册表与离线 worker 入口；对话路由新增「情感分析：/文本摘要：/数值统计：/计算：/格式转换 json转yaml：」。
+- 插件目录与评分：清单新增可选 `category`/`rating`（0..5）/`dependencies`（名称+最低版本）；`plugins/catalog.json` 为保留名目录，与清单严格交叉校验（漏登/漂移报错），`tools/plugins.py catalog|search <词>` 检索。
+- 依赖校验：加载时查存在性/最低版本/无环/自依赖；启用时依赖必须先启用，被已启用插件依赖者不能先禁用；状态被篡改时依赖未启用的插件不算启用。
+- 沙箱资源配额：`PluginUsageStore` 记 `data/plugin_usage.json`（原子写、保留 31 天、只记聚合计数、损坏 fail-closed），单插件每日默认 200 次 / 100 万输出字符；闭环发票据前预检超限 `blocked_plugin_quota` 不执行，执行后记调用/输出/失败。`tools/plugins.py usage` 查看；仪表盘/控制台/`/plugins` 显示分类/评分/依赖/今日调用；备份范围新增 `data/plugin_usage.json`。

@@ -47,8 +47,8 @@ from .observability import (AlertStore, collect_alerts,
                             collect_health, format_health)
 from .orchestrator import DOMAIN_AGENT
 from .plugins import (
-    PluginError, collect_plugins, enabled_plugins,
-    plugin_tool_registrations)
+    PluginError, PluginUsageStore, collect_plugins, enabled_plugins,
+    plugin_tool_owners, plugin_tool_registrations)
 from .readonly_agent_loop import (
     READONLY_TOOL_IDS, ReadOnlyAgentLoop,
     create_offline_readonly_tool_gateway,
@@ -186,23 +186,56 @@ def _route_normalized(goal: str, normalized: str) -> RoutedTask:
             "沙箱运行项目测试（白名单 tests/，需显式开启）"
             "→ 审计员复核")
     plugin_match = re.match(
-        r"^(字数统计|统计字数|提取关键词|关键词提取)\s*[:：]\s*(.+)$",
+        r"^(字数统计|统计字数|提取关键词|关键词提取|情感分析|文本摘要|"
+        r"数值统计|数学计算|计算)\s*[:：]\s*(.+)$",
         goal, re.S)
     if plugin_match:
-        # 示例插件 text_tools 的工具；插件未启用时闭环直接拦截，
-        # 提示用 tools/plugins.py enable text_tools 显式启用。
+        # 内置插件工具；插件未启用时闭环直接拦截，提示用
+        # tools/plugins.py enable <名称> 显式启用（依赖先启用）。
         text_arg = plugin_match.group(2).strip()[:4000]
-        if plugin_match.group(1) in ("字数统计", "统计字数"):
-            return RoutedTask(
-                goal, "engineering", "engineering", "engineering",
-                "text.word_count", {"text": text_arg}, "execute",
-                "插件 text_tools 字数统计（只读纯计算，插件需显式"
-                "启用）→ 审计员复核")
+        verb = plugin_match.group(1)
+        plugin_routes = {
+            "字数统计": ("text.word_count", {"text": text_arg},
+                         "text_tools 字数统计"),
+            "统计字数": ("text.word_count", {"text": text_arg},
+                         "text_tools 字数统计"),
+            "提取关键词": ("text.keywords",
+                           {"text": text_arg, "limit": 10},
+                           "text_tools 关键词提取"),
+            "关键词提取": ("text.keywords",
+                           {"text": text_arg, "limit": 10},
+                           "text_tools 关键词提取"),
+            "情感分析": ("text.sentiment", {"text": text_arg},
+                         "text_analysis 情感分析（依赖 text_tools）"),
+            "文本摘要": ("text.summarize",
+                         {"text": text_arg, "max_sentences": 3},
+                         "text_analysis 抽取式摘要（依赖 text_tools）"),
+            "数值统计": ("math.statistics", {"text": text_arg},
+                         "math_tools 数值统计"),
+            "数学计算": ("math.evaluate",
+                         {"expression": text_arg[:500]},
+                         "math_tools 表达式安全求值"),
+            "计算": ("math.evaluate", {"expression": text_arg[:500]},
+                     "math_tools 表达式安全求值"),
+        }
+        tool_id, arguments, label = plugin_routes[verb]
         return RoutedTask(
             goal, "engineering", "engineering", "engineering",
-            "text.keywords", {"text": text_arg, "limit": 10},
+            tool_id, arguments, "execute",
+            f"插件 {label}（只读纯计算，插件需显式启用）→ 审计员复核")
+    format_match = re.match(
+        r"^(?:格式转换|转换格式)\s+"
+        r"(json|yaml|csv)\s*(?:转|到|->|→)\s*(json|yaml|csv)"
+        r"\s*[:：]\s*(.+)$", goal, re.S | re.I)
+    if format_match:
+        return RoutedTask(
+            goal, "engineering", "engineering", "engineering",
+            "format.convert",
+            {"text": format_match.group(3).strip()[:4000],
+             "from_format": format_match.group(1).lower(),
+             "to_format": format_match.group(2).lower()},
             "execute",
-            "插件 text_tools 关键词提取（只读纯计算，插件需显式"
+            "插件 format_tools 格式转换（只读纯计算，插件需显式"
             "启用）→ 审计员复核")
     if any(w in lowered for w in ("生成报告", "出报告", "写报告",
                                   "汇总报告", "platform report")):
@@ -502,7 +535,10 @@ class AgentChatService:
             agent_runtime=self.runtime, tool_gateway=gateway,
             enable_web_fetch=self.enable_web_fetch,
             enable_code_sandbox=self.enable_code_sandbox,
-            plugin_tools=self.plugin_tools)
+            plugin_tools=self.plugin_tools,
+            plugin_usage_store=PluginUsageStore(self.data_dir),
+            plugin_tool_owners=plugin_tool_owners(
+                self.enabled_plugin_list))
         self.knowledge = KnowledgeBase(
             self.data_dir / "knowledge.sqlite3")
         self.improvement = ImprovementEngine(
@@ -1473,10 +1509,16 @@ class AgentChatService:
                  "enable|disable <名称>）："]
         for row in rows:
             tools = "/".join(t["tool_id"] for t in row["tools"])
+            deps = "/".join(d["name"] for d in row.get("dependencies")
+                            or []) or "无"
+            usage = row.get("usage_today") or {}
             lines.append(
                 f"- {row['title']}({row['name']} v{row['version']})"
-                f" [{'已启用' if row['enabled'] else '已禁用'}]："
-                f"{row['description']} 工具：{tools}")
+                f"[{row.get('category', '通用')} "
+                f"评分{row.get('rating', 0):.1f} "
+                f"{'已启用' if row['enabled'] else '已禁用'}]："
+                f"{row['description']} 工具：{tools}；依赖：{deps}；"
+                f"今日调用 {usage.get('calls', 0)} 次")
         return "\n".join(lines)
 
     def _status_text(self) -> str:

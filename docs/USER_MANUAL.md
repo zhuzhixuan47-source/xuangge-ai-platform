@@ -191,11 +191,31 @@ py tools\rules.py disable <id或名称>
 
 ```powershell
 py tools\plugins.py list                    # 默认全部禁用
+py tools\plugins.py catalog                 # 插件目录（分类/评分/依赖）
+py tools\plugins.py search 数学              # 按名称/分类/工具检索目录
+py tools\plugins.py usage                   # 今日用量与配额
 py tools\plugins.py enable text_tools       # 显式启用示例插件
+py tools\plugins.py enable text_analysis    # 依赖 text_tools，先启用它
+py tools\plugins.py enable format_tools
+py tools\plugins.py enable math_tools
 py tools\agent_chat.py 字数统计：你好世界 hello
 py tools\agent_chat.py 提取关键词：智能体平台 智能体平台
+py tools\agent_chat.py 情感分析：平台稳定可靠，非常满意
+py tools\agent_chat.py 文本摘要：第一句。第二句。第三句。
+py tools\agent_chat.py 计算：1+2*3
+py tools\agent_chat.py 数值统计：1,2,3,4
 py tools\plugins.py disable text_tools
 ```
+
+内置插件 4 个：`text_tools` 文本处理（字数统计/关键词）、
+`format_tools` 数据格式转换（JSON/YAML/CSV 互转，对话示例
+「格式转换 json转yaml：{"a": 1}」）、`text_analysis` 文本分析增强
+（情感分析/抽取式摘要，依赖 `text_tools`）、`math_tools` 数学计算
+（表达式安全求值/数值统计）。目录 `plugins/catalog.json` 带分类与
+评分，与清单严格交叉校验防漂移；依赖未启用时插件不能启用，被
+依赖的插件不能先禁用。沙箱配额：单插件每日默认 200 次调用 /
+100 万输出字符，超限在发票据前拦截，用量记
+`data/plugin_usage.json`（只记聚合计数），`usage` 命令查看。
 
 - 插件只能声明只读能力（`project.read`/`memory.read`/`task.summarize`/
   `text.process`），不能伪装内置工具，处理器必须是平台内置受信注册表，
@@ -353,7 +373,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover\|plan\|templates` |
 | 任务队列 | `py tools\queue.py submit\|list\|status\|cancel\|tick` |
 | 自动化规则 | `py tools\rules.py list\|add\|enable\|disable\|remove\|tick` |
-| 插件 | `py tools\plugins.py list\|show\|enable\|disable` |
+| 插件 | `py tools\plugins.py list\|catalog\|search\|usage\|show\|enable\|disable` |
 | 健康/告警 | `py tools\health.py [alerts\|ack <id>\|verify-chains]` |
 | 审批 | `py tools\approvals.py list\|show\|approve\|reject\|policy` |
 | 备份 | `py tools\backup.py create\|list\|verify\|drill\|restore\|cleanup` |

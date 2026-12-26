@@ -1046,17 +1046,25 @@ def _plugins_section(plugins_data: dict) -> str:
     if not rows_data:
         return (head + intro + '<p class="empty">暂无插件'
                 '（plugins/ 目录为空）。</p></section>')
-    rows = "".join(
-        "<tr>"
-        f"<td>{_esc(p['title'])}<br><code>{_esc(p['name'])}"
-        f" v{_esc(p['version'])}</code></td>"
-        f"<td>{_esc(p['description'])}</td>"
-        f"<td>{_esc(', '.join(p['capabilities']))}</td>"
-        f"<td>{_esc(' / '.join(t['tool_id'] for t in p['tools']))}</td>"
-        f"<td>{'✅ 已启用' if p.get('enabled') else '⛔ 已禁用'}</td></tr>"
-        for p in rows_data)
+    def _row(p):
+        deps = "/".join(d["name"] for d in p.get("dependencies") or []) \
+            or "无"
+        usage = p.get("usage_today") or {}
+        return (
+            "<tr>"
+            f"<td>{_esc(p['title'])}<br><code>{_esc(p['name'])}"
+            f" v{_esc(p['version'])}</code></td>"
+            f"<td>{_esc(p.get('category', '通用'))}</td>"
+            f"<td>{_esc(p.get('rating', 0))}</td>"
+            f"<td>{_esc(p['description'])}</td>"
+            f"<td>{_esc(' / '.join(t['tool_id'] for t in p['tools']))}</td>"
+            f"<td>{_esc(deps)}</td>"
+            f"<td>{_esc(usage.get('calls', 0))}</td>"
+            f"<td>{'✅ 已启用' if p.get('enabled') else '⛔ 已禁用'}</td></tr>")
+    rows = "".join(_row(p) for p in rows_data)
     return (head + intro + '<div class="tablewrap"><table><tr><th>插件</th>'
-            "<th>描述</th><th>能力</th><th>工具</th><th>状态</th></tr>"
+            "<th>分类</th><th>评分</th><th>描述</th><th>工具</th>"
+            "<th>依赖</th><th>今日调用</th><th>状态</th></tr>"
             + rows + "</table></div></section>")
 
 

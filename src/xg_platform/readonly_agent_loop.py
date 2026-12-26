@@ -25,7 +25,7 @@ from .agent_runtime import AgentRuntime
 from .isolated_worker import HandlerRef, WorkerError, WorkerResult, WorkerTimeoutError
 from .offline_model_gateway import GatewayTestFixture, OfflineModelGateway
 from .plugins import (
-    ALLOWED_PLUGIN_CAPABILITIES, BUILTIN_PLUGIN_HANDLERS,
+    ALLOWED_PLUGIN_CAPABILITIES, BUILTIN_PLUGIN_HANDLERS, PluginError,
     RESERVED_TOOL_PREFIXES,
 )
 from .registry import Agent
@@ -437,7 +437,8 @@ class ReadOnlyAgentLoop:
                  enable_write_approval: bool = False,
                  enable_web_fetch: bool = False,
                  enable_code_sandbox: bool = False,
-                 plugin_tools=()):
+                 plugin_tools=(), plugin_usage_store=None,
+                 plugin_tool_owners=None):
         self.agent_runtime = agent_runtime
         self.tool_gateway = tool_gateway
         self.model_gateway = model_gateway
@@ -449,6 +450,17 @@ class ReadOnlyAgentLoop:
             tool_id: spec.capability
             for tool_id, (spec, _ref) in
             self._plugin_registrations.items()}
+        # 插件沙箱资源配额：用量存储 + 工具→插件归属；归属必须是
+        # 已注册插件工具子集，伪造归属拒绝构造。未注入则不计量
+        # （对话入口默认注入，见 agent_chat）。
+        self._plugin_usage_store = plugin_usage_store
+        owners = dict(plugin_tool_owners or {})
+        if not set(owners) <= set(self._plugin_registrations) or any(
+                not isinstance(name, str) or not name
+                for name in owners.values()):
+            raise ValueError("plugin tool owners must map registered "
+                             "plugin tools to plugin names")
+        self._plugin_tool_owners = owners
         # OKX capability is opt-in at both layers: gateway registration
         # and this loop flag; the connector transport stays disabled
         # until a further explicit decision.
@@ -567,6 +579,20 @@ class ReadOnlyAgentLoop:
             arguments = {key: arguments.get(key, defaults[kind])
                          for key, kind in spec.input_schema.items()}
 
+        # 3.5) 插件配额预检：超限/用量文件损坏 fail-closed，
+        # 在发票据前拦截，不执行工具。
+        plugin_owner = self._plugin_tool_owners.get(tool_id)
+        if plugin_owner and self._plugin_usage_store is not None:
+            try:
+                allowed, reason = self._plugin_usage_store.check(
+                    plugin_owner)
+            except PluginError:
+                return blocked(
+                    "blocked_plugin_quota",
+                    "插件用量统计不可用（fail-closed），已拒绝执行。")
+            if not allowed:
+                return blocked("blocked_plugin_quota", reason + "，已拒绝执行。")
+
         # 4) One-use approval ticket + audited isolated execution.
         try:
             ticket = self.tool_gateway.issue_approval(
@@ -581,9 +607,18 @@ class ReadOnlyAgentLoop:
                 model_text=model_text, simulated_charge_usd=charge,
                 execution_started=False)
         status = "completed" if result.status == "success" else "failed"
+        summary = plan.summary
+        if plugin_owner and self._plugin_usage_store is not None:
+            try:
+                self._plugin_usage_store.record(
+                    plugin_owner, tool_id,
+                    output_chars=len(result.output or ""),
+                    success=result.status == "success")
+            except PluginError:
+                summary += "（插件用量记录失败，下次调用将 fail-closed）"
         return ReadOnlyLoopResult(
             task_id=task_id, agent_id=agent_id, status=status,
-            summary=plan.summary, tool_id=tool_id, tool_status=result.status,
+            summary=summary, tool_id=tool_id, tool_status=result.status,
             output=result.output, audit_id=result.audit_id,
             model_text=model_text, simulated_charge_usd=charge,
             execution_started=True)

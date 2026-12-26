@@ -1,0 +1,38 @@
+{
+  "name": "math_tools",
+  "title": "数学计算",
+  "version": "1.0.0",
+  "description": "表达式安全求值（AST 白名单，绝不 eval）与数值统计，纯计算只读。默认禁用，显式启用。",
+  "category": "数学计算",
+  "rating": 4.7,
+  "dependencies": [],
+  "capabilities": [
+    "text.process"
+  ],
+  "tools": [
+    {
+      "tool_id": "math.evaluate",
+      "description": "数学表达式安全求值（四则/幂/常用函数/常量，插件 math_tools）",
+      "capability": "text.process",
+      "risk": "read_only",
+      "handler": "math.evaluate",
+      "input_schema": {
+        "expression": "string"
+      },
+      "max_output_chars": 2000,
+      "timeout_seconds": 5
+    },
+    {
+      "tool_id": "math.statistics",
+      "description": "数值统计：计数/求和/均值/中位数/标准差/极值（插件 math_tools）",
+      "capability": "text.process",
+      "risk": "read_only",
+      "handler": "math.statistics",
+      "input_schema": {
+        "text": "string"
+      },
+      "max_output_chars": 2000,
+      "timeout_seconds": 5
+    }
+  ]
+}

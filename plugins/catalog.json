@@ -1,0 +1,62 @@
+{
+  "catalog_version": 1,
+  "plugins": [
+    {
+      "name": "format_tools",
+      "title": "数据格式转换",
+      "category": "数据格式",
+      "version": "1.0.0",
+      "rating": 4.5,
+      "description": "JSON/YAML/CSV 互转，纯计算只读，不访问文件与网络。默认禁用，用 py tools/plugins.py enable format_tools 显式启用。",
+      "tools": [
+        "format.convert"
+      ],
+      "dependencies": [],
+      "builtin": true
+    },
+    {
+      "name": "math_tools",
+      "title": "数学计算",
+      "category": "数学计算",
+      "version": "1.0.0",
+      "rating": 4.7,
+      "description": "表达式安全求值（AST 白名单，绝不 eval）与数值统计，纯计算只读。默认禁用，显式启用。",
+      "tools": [
+        "math.evaluate",
+        "math.statistics"
+      ],
+      "dependencies": [],
+      "builtin": true
+    },
+    {
+      "name": "text_analysis",
+      "title": "文本分析增强",
+      "category": "文本分析",
+      "version": "1.0.0",
+      "rating": 4.4,
+      "description": "情感分析（本地词典+否定翻转）与抽取式摘要，纯计算只读。依赖 text_tools，默认禁用，显式启用。",
+      "tools": [
+        "text.sentiment",
+        "text.summarize"
+      ],
+      "dependencies": [
+        "text_tools"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "text_tools",
+      "title": "文本处理",
+      "category": "文本处理",
+      "version": "1.0.0",
+      "rating": 4.6,
+      "description": "示例插件：字数统计与关键词提取，纯计算只读，不访问文件与网络。默认禁用，用 py tools/plugins.py enable text_tools 显式启用。",
+      "tools": [
+        "text.word_count",
+        "text.keywords"
+      ],
+      "dependencies": [],
+      "builtin": true
+    }
+  ]
+}

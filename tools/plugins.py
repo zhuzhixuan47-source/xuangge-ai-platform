@@ -1,7 +1,10 @@
-"""插件管理 CLI：list / show / enable / disable（本地、零成本）。
+"""插件管理 CLI：list/catalog/search/usage/show/enable/disable。
 
 用法：
   py tools/plugins.py list
+  py tools/plugins.py catalog
+  py tools/plugins.py search 数学
+  py tools/plugins.py usage
   py tools/plugins.py show text_tools
   py tools/plugins.py enable text_tools
   py tools/plugins.py disable text_tools
@@ -21,7 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from xg_platform.plugins import (  # noqa: E402
-    PluginError, load_enabled, load_plugins, set_plugin_enabled)
+    PluginError, PluginUsageStore, load_enabled, load_plugins,
+    search_catalog, set_plugin_enabled)
 
 
 def _utf8_stdio():
@@ -39,6 +43,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
+    sub.add_parser("catalog")
+    sub.add_parser("usage")
+    search = sub.add_parser("search")
+    search.add_argument("query")
     for command in ("show", "enable", "disable"):
         child = sub.add_parser(command)
         child.add_argument("name")
@@ -58,8 +66,50 @@ def main(argv: list[str] | None = None) -> int:
         for plugin in sorted(plugins.values(), key=lambda p: p.name):
             state = "已启用" if plugin.name in enabled else "已禁用"
             tools = "/".join(tool.tool_id for tool in plugin.tools)
+            deps = "/".join(dep.name for dep in plugin.dependencies) \
+                or "无"
             print(f"{plugin.name}\tv{plugin.version}\t{plugin.title}"
-                  f"\t[{state}]\t工具：{tools}")
+                  f"\t[{plugin.category} 评分{plugin.rating:.1f} "
+                  f"{state}]\t工具：{tools}\t依赖：{deps}")
+        return 0
+    if args.command in ("catalog", "search"):
+        try:
+            rows = search_catalog(
+                "" if args.command == "catalog" else args.query,
+                plugins_dir, data_dir=data_dir)
+        except PluginError as exc:
+            print(f"插件目录校验失败：{exc}")
+            return 2
+        if not rows:
+            print("插件目录无匹配条目。")
+            return 0
+        print(f"插件目录 {len(rows)} 个（本地目录，默认禁用）：")
+        for row in rows:
+            state = "已启用" if row["enabled"] else "已禁用"
+            deps = "/".join(row["dependencies"]) or "无"
+            print(f"{row['name']}\t{row['title']}\t[{row['category']}]"
+                  f"\tv{row['version']}\t评分 {row['rating']:.1f}"
+                  f"\t{state}\t工具：{'/'.join(row['tools'])}"
+                  f"\t依赖：{deps}")
+        return 0
+    if args.command == "usage":
+        store = PluginUsageStore(data_dir)
+        try:
+            usage = store.today_usage()
+        except PluginError as exc:
+            print(f"插件用量统计不可用：{exc}")
+            return 2
+        quota = store.quota
+        print(f"插件今日用量（配额：每插件 {quota.max_calls_per_day} "
+              f"次 / {quota.max_output_chars_per_day} 输出字符）：")
+        if not usage:
+            print("今日尚无插件调用。")
+            return 0
+        for name in sorted(usage):
+            row = usage[name]
+            print(f"{name}\t调用 {row['calls']} 次\t输出 "
+                  f"{row['output_chars']} 字符\t失败 {row['failures']}"
+                  f"\t工具：{row['tools']}")
         return 0
     plugin = plugins.get(args.name)
     if plugin is None:

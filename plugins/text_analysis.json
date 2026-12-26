@@ -1,0 +1,44 @@
+{
+  "name": "text_analysis",
+  "title": "文本分析增强",
+  "version": "1.0.0",
+  "description": "情感分析（本地词典+否定翻转）与抽取式摘要，纯计算只读。依赖 text_tools，默认禁用，显式启用。",
+  "category": "文本分析",
+  "rating": 4.4,
+  "dependencies": [
+    {
+      "name": "text_tools",
+      "min_version": "1.0.0"
+    }
+  ],
+  "capabilities": [
+    "text.process"
+  ],
+  "tools": [
+    {
+      "tool_id": "text.sentiment",
+      "description": "情感分析：本地中英词典+否定翻转，分数 -1..1（插件 text_analysis）",
+      "capability": "text.process",
+      "risk": "read_only",
+      "handler": "text.sentiment",
+      "input_schema": {
+        "text": "string"
+      },
+      "max_output_chars": 4000,
+      "timeout_seconds": 5
+    },
+    {
+      "tool_id": "text.summarize",
+      "description": "抽取式摘要：词频打分选句（插件 text_analysis）",
+      "capability": "text.process",
+      "risk": "read_only",
+      "handler": "text.summarize",
+      "input_schema": {
+        "text": "string",
+        "max_sentences": "integer"
+      },
+      "max_output_chars": 8000,
+      "timeout_seconds": 5
+    }
+  ]
+}

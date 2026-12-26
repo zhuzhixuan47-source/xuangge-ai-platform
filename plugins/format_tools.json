@@ -1,0 +1,28 @@
+{
+  "name": "format_tools",
+  "title": "数据格式转换",
+  "version": "1.0.0",
+  "description": "JSON/YAML/CSV 互转，纯计算只读，不访问文件与网络。默认禁用，用 py tools/plugins.py enable format_tools 显式启用。",
+  "category": "数据格式",
+  "rating": 4.5,
+  "dependencies": [],
+  "capabilities": [
+    "text.process"
+  ],
+  "tools": [
+    {
+      "tool_id": "format.convert",
+      "description": "JSON/YAML/CSV 互转（YAML 为标准库子集，插件 format_tools）",
+      "capability": "text.process",
+      "risk": "read_only",
+      "handler": "format.convert",
+      "input_schema": {
+        "text": "string",
+        "from_format": "string",
+        "to_format": "string"
+      },
+      "max_output_chars": 16000,
+      "timeout_seconds": 5
+    }
+  ]
+}

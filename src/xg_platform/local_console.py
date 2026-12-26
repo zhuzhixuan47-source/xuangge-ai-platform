@@ -1162,12 +1162,15 @@ return '<tr><td>'+esc(s.title||s.name)+'</td><td>'+esc(s.category||'通用')+
 '</td><td>v'+esc(s.version||'1.0.0')+'</td><td>'+esc(s.rating)+'</td><td>'+
 (s.enabled?'<span class="ok">已启用</span>':'未启用')+'</td><td>'+
 esc((Array.isArray(s.triggers)?s.triggers:[]).join('、'))+'</td></tr>';}));
-document.getElementById('plugins').innerHTML=table(['插件','版本','状态','工具'],
+document.getElementById('plugins').innerHTML=table(['插件','分类','评分','版本','状态','工具','依赖','今日调用'],
 (((d.plugins||{}).plugins)||[]).map(function(p){
-return '<tr><td>'+esc(p.title||p.name)+'</td><td>'+esc(p.version)+
+return '<tr><td>'+esc(p.title||p.name)+'</td><td>'+esc(p.category||'通用')+
+'</td><td>'+esc(p.rating)+'</td><td>'+esc(p.version)+
 '</td><td>'+(p.enabled?'<span class="ok">已启用</span>':'默认禁用')+
 '</td><td>'+esc((p.tools||[]).map(function(t){
-return t.tool_id||t;}).join('、'))+'</td></tr>';}));
+return t.tool_id||t;}).join('、'))+'</td><td>'+esc(((p.dependencies||[]).map(
+function(dep){return dep.name||dep;}).join('、'))||'无')+'</td><td>'+
+esc(((p.usage_today||{}).calls)||0)+'</td></tr>';}));
 }
 function refresh(){return api('/api/overview').then(render).catch(function(e){
 document.getElementById('generated').textContent='加载失败：'+e.message;});}

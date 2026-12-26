@@ -1,1 +1,39 @@
-{"capabilities":["text.process"],"description":"示例插件：字数统计与关键词提取，纯计算只读，不访问文件与网络。默认禁用，用 py tools/plugins.py enable text_tools 显式启用。","name":"text_tools","title":"文本处理","tools":[{"capability":"text.process","description":"统计文本字符数/汉字数/英文词数/行数/句数（插件 text_tools）","handler":"text.word_count","input_schema":{"text":"string"},"max_output_chars":4000,"risk":"read_only","timeout_seconds":5,"tool_id":"text.word_count"},{"capability":"text.process","description":"提取文本关键词（英文词频+中文 bigram，插件 text_tools）","handler":"text.keywords","input_schema":{"limit":"integer","text":"string"},"max_output_chars":8000,"risk":"read_only","timeout_seconds":5,"tool_id":"text.keywords"}],"version":"1.0.0"}
+{
+  "capabilities": [
+    "text.process"
+  ],
+  "description": "示例插件：字数统计与关键词提取，纯计算只读，不访问文件与网络。默认禁用，用 py tools/plugins.py enable text_tools 显式启用。",
+  "name": "text_tools",
+  "title": "文本处理",
+  "tools": [
+    {
+      "capability": "text.process",
+      "description": "统计文本字符数/汉字数/英文词数/行数/句数（插件 text_tools）",
+      "handler": "text.word_count",
+      "input_schema": {
+        "text": "string"
+      },
+      "max_output_chars": 4000,
+      "risk": "read_only",
+      "timeout_seconds": 5,
+      "tool_id": "text.word_count"
+    },
+    {
+      "capability": "text.process",
+      "description": "提取文本关键词（英文词频+中文 bigram，插件 text_tools）",
+      "handler": "text.keywords",
+      "input_schema": {
+        "limit": "integer",
+        "text": "string"
+      },
+      "max_output_chars": 8000,
+      "risk": "read_only",
+      "timeout_seconds": 5,
+      "tool_id": "text.keywords"
+    }
+  ],
+  "version": "1.0.0",
+  "category": "文本处理",
+  "rating": 4.6,
+  "dependencies": []
+}

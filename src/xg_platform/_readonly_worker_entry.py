@@ -46,6 +46,11 @@ _ALLOWED = {
     # Plugin manifests may only reference these trusted handlers.
     "xg_platform.plugin_text_tools:word_count",
     "xg_platform.plugin_text_tools:keywords",
+    "xg_platform.plugin_format_tools:convert_format",
+    "xg_platform.plugin_text_analysis:sentiment",
+    "xg_platform.plugin_text_analysis:summarize",
+    "xg_platform.plugin_math_tools:evaluate",
+    "xg_platform.plugin_math_tools:statistics_tool",
 }
 
 
