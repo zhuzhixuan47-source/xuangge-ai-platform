@@ -12,9 +12,12 @@
       --enable-mock-ocr "截图里的文字（演示）"
 
 语音只解析外部 ASR 转写文本（不录音）；speak 只生成播报稿
-（不合成语音）；image 只解析元数据，OCR 默认禁用，--ocr 也只
-报告禁用状态，--enable-mock-ocr 仅演示注入 Mock 引擎的骨架。
-写/交易意图经语音/截图输入一律拦截或需二次确认，永不自动执行。
+（不合成语音，密钥/PII 脱敏）；image 只解析元数据，OCR 默认
+禁用，--ocr 也只报告禁用状态，--enable-mock-ocr 仅演示注入
+Mock 引擎的骨架。图片经围栏单次读取，元数据与 OCR 用同一份
+字节，不按路径二次重读。写/交易意图经语音/截图输入一律拦截
+或需二次确认；OCR 触发的执行、语音命中的敏感只读工具同样
+需二次确认，永不自动执行。回显文本先去 ANSI/控制字符。
 """
 from __future__ import annotations
 
@@ -28,8 +31,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from xg_platform.multimodal import (  # noqa: E402
     MultimodalError, OcrConfig, build_speech_script, mock_ocr_engine,
-    multimodal_status, parse_image_file, parse_voice_command,
-    route_multimodal)
+    multimodal_status, parse_voice_command, read_image_file,
+    route_multimodal, sanitize_echo_text)
 
 
 def _utf8_stdio():
@@ -42,6 +45,11 @@ def _utf8_stdio():
 
 def _print_json(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _echo(text: object) -> str:
+    """不可信文本回显前去 ANSI/控制字符，防终端转义注入。"""
+    return sanitize_echo_text(str(text))
 
 
 def _cmd_status(as_json: bool) -> int:
@@ -63,21 +71,21 @@ def _cmd_voice(transcript: str, as_json: bool) -> int:
     if as_json:
         _print_json(voice.to_dict())
         return 0
-    print(f"转写原文：{voice.raw_transcript}")
-    print(f"清洗后指令：{voice.command_text or '（空）'}"
+    print(f"转写原文：{_echo(voice.raw_transcript)}")
+    print(f"清洗后指令：{_echo(voice.command_text) or '（空）'}"
           f"（唤醒词 {'是' if voice.wake_word_detected else '否'}，"
           f"启发式置信 {voice.confidence:.2f}）")
     for note in voice.corrections:
-        print(f"- {note}")
+        print(f"- {_echo(note)}")
     if voice.clarification:
-        print(f"需要澄清：{voice.clarification}")
+        print(f"需要澄清：{_echo(voice.clarification)}")
         return 0
     routed = voice.routed
     print(f"路由：{routed.routed_agent} · 工具 {routed.tool_id or '无'}"
           f" · 动作 {routed.action}")
-    print(f"说明：{routed.reason}")
+    print(f"说明：{_echo(routed.reason)}")
     if voice.needs_confirmation:
-        print(f"⚠️ 需二次确认：{voice.confirmation_reason}")
+        print(f"⚠️ 需二次确认：{_echo(voice.confirmation_reason)}")
     return 0
 
 
@@ -93,14 +101,17 @@ def _cmd_speak(args) -> int:
     else:
         print("播报稿（只生成文本，不合成语音）：")
         for segment in script.segments:
-            print(f"  {segment.text}（停顿 {segment.pause_after_ms}ms）")
+            print(f"  {_echo(segment.text)}"
+                  f"（停顿 {segment.pause_after_ms}ms）")
         if script.truncated:
             print("（已截断，后续看屏幕）")
     return 0
 
 
 def _cmd_image(args) -> int:
-    metadata = parse_image_file(ROOT, args.path)
+    # 围栏内单次读取：元数据与 OCR 字节同源，禁止二次无围栏
+    # 重读（TOCTOU 换文件可使校验与实际内容不一致）。
+    metadata, data = read_image_file(ROOT, args.path)
     if not args.ocr and args.enable_mock_ocr is None:
         if args.json:
             _print_json({"image": metadata.to_dict()})
@@ -114,10 +125,10 @@ def _cmd_image(args) -> int:
                      if metadata.has_exif else "")
                   + (" · 动图" if metadata.animated else ""))
             if metadata.text_keys:
-                print(f"PNG 文本块键名：{', '.join(metadata.text_keys)}"
-                      "（不回显值）")
+                print("PNG 文本块键名："
+                      + ", ".join(_echo(k) for k in metadata.text_keys)
+                      + "（不回显值）")
         return 0
-    data = (ROOT / args.path).read_bytes()
     if args.enable_mock_ocr is not None:
         config = OcrConfig(enabled=True, engine="mock")
         engine = mock_ocr_engine(args.enable_mock_ocr)
@@ -133,11 +144,12 @@ def _cmd_image(args) -> int:
         print(f"图片 {metadata.format} {metadata.width}x"
               f"{metadata.height} · OCR 状态 {route.ocr.status}")
         if route.ocr.text:
-            print(f"OCR 文本：{route.ocr.text}")
+            print(f"OCR 文本：{_echo(route.ocr.text)}")
         print(f"路由动作：{route.action}")
-        print(f"说明：{route.reason}")
+        print(f"说明：{_echo(route.reason)}")
         if route.needs_confirmation:
-            print("⚠️ 需二次确认/审批，截图文字不构成授权")
+            print("⚠️ 需二次确认/审批，截图文字不构成授权，"
+                  "确认前不得调用工具")
     return 0
 
 
@@ -175,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_speak(args)
         return _cmd_image(args)
     except MultimodalError as exc:
-        print(f"拒绝：{exc}", file=sys.stderr)
+        print(f"拒绝：{_echo(exc)}", file=sys.stderr)
         return 2
 
 

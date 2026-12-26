@@ -11,8 +11,10 @@
       --namespace shared [--json]
 
 不启动网络服务、不发请求：identity 在 data/federation/ 生成本机
-身份（密钥只存本机，切勿外发）；advertise/delegate 只生成本地
-签名清单/信封 JSON；外部实例默认不信任，记忆默认不共享。
+身份（密钥只存本机、0600 落盘，切勿外发）；advertise/delegate
+只生成本地签名清单/信封 JSON；外部实例默认不信任，记忆默认
+不共享。HMAC 无法核验对端签名，委托受理永不 acceptable，
+一律 needs_confirmation 人工确认（fail-closed）。
 """
 from __future__ import annotations
 
@@ -45,7 +47,8 @@ def _print_json(payload: dict) -> None:
 
 
 def _load_or_none():
-    if IDENTITY_PATH.is_file():
+    # 链接（含断链）也走 load_identity 拒绝，不静默当未初始化。
+    if IDENTITY_PATH.is_symlink() or IDENTITY_PATH.exists():
         return load_identity(IDENTITY_PATH)
     return None
 
@@ -62,6 +65,8 @@ def _cmd_status(as_json: bool) -> int:
               f"{', '.join(status['delegable_capabilities'])}")
         print("- 信任默认：untrusted（外部实例默认不信任）")
         print("- 记忆共享默认：deny（显式白名单才共享）")
+        print("- 受理上限：needs_confirmation（HMAC 无法核验"
+              "对端签名，永不 acceptable）")
         print(f"- 安全：{status['note']}")
     return 0
 
@@ -86,7 +91,8 @@ def _cmd_identity(args) -> int:
         print(f"实例 ID：{payload['instance_id']}")
         print(f"名称：{payload['display_name']}，"
               f"密钥指纹：{payload['key_fingerprint']}")
-        print("密钥只存本机 data/federation/identity.json，切勿外发。")
+        print("密钥只存本机 data/federation/identity.json"
+              "（0600），切勿外发。")
     return 0
 
 
@@ -113,7 +119,8 @@ def _cmd_delegate(args) -> int:
     _print_json(envelope)
     if not args.json:
         print("（委托信封已本地签名，未发送；对端默认不信任，"
-              "受理仍走其本地安全门）")
+              "且 HMAC 签名无法被对端核验，受理上限 "
+              "needs_confirmation，仍走其本地安全门）")
     return 0
 
 

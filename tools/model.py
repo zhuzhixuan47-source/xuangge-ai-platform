@@ -13,7 +13,10 @@ transport 在配置层硬禁用：本 CLI 不发外部真实请求，route-test 
 Mock caller 验证故障切换；estimate 做调用前 token 估算与预算检查，
 超限/价格未知退出码 2。API key 只报环境变量存在性，绝不打印值。
 Ollama 本地模型默认禁用（连回环也不连、规划降级 Mock）；只有显式
---enable-local 才连接本机 127.0.0.1:11434，零 API 费用。
+--enable-local 才连接本机 127.0.0.1:11434，零 API 费用。回环无
+身份验证，启用时恒提示身份未验证（本机进程可冒充 Ollama）。
+ollama-status/ollama-plan 降级 Mock 时退出码 3（--allow-degraded
+可改回 0），参数/goal 非法退出码 2。
 """
 from __future__ import annotations
 
@@ -32,7 +35,8 @@ from xg_platform.model_routing import (  # noqa: E402
     ModelConfigError, ModelRouter, NoRouteError, check_budget,
     estimate_cost, estimate_tokens, load_model_config)
 from xg_platform.ollama_local import (  # noqa: E402
-    build_local_planner, ollama_status_report)
+    IDENTITY_WARNING, MAX_GOAL_CHARS, build_local_planner,
+    ollama_status_report, sanitize_untrusted_text, validate_goal)
 from xg_platform.openai_compatible_provider import (  # noqa: E402
     ProviderCallError)
 
@@ -185,51 +189,90 @@ def _cmd_route_test(router: ModelRouter, args) -> int:
     return 0
 
 
+EXIT_DEGRADED = 3  # ollama 降级 Mock：自动化可据此区分真模型/降级
+
+
 def _cmd_ollama_status(args) -> int:
-    report = ollama_status_report(
-        transport_enabled=args.enable_local, model=args.model)
+    try:
+        report = ollama_status_report(
+            transport_enabled=args.enable_local, model=args.model)
+    except ValueError as exc:
+        print(f"ollama 参数非法：{exc}", file=sys.stderr)
+        return 2
+    degraded = bool(report["probe"]["degraded_to_mock"])
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
-    probe = report["probe"]
-    print(f"Ollama 本地模型：{report['model']} @ {report['endpoint']}"
-          f"（本地运行，零 API 费用）")
-    print(f"传输启用={report['transport_enabled']}"
-          f"（默认禁用，连回环也不连）")
-    if probe["reachable"] is None:
-        print("探测：未连接（未显式 --enable-local）")
     else:
-        print(f"探测：可达={probe['reachable']} "
-              f"模型可用={probe['model_available']} "
-              f"本地模型={','.join(probe['models']) or '无'}")
-    print(f"降级 Mock={probe['degraded_to_mock']}"
-          + (f"；{probe['reason']}" if probe["reason"] else ""))
+        probe = report["probe"]
+        print(f"Ollama 本地模型：{report['model']} @ {report['endpoint']}"
+              f"（本地运行，零 API 费用）")
+        print(f"传输启用={report['transport_enabled']}"
+              f"（默认禁用，连回环也不连）")
+        if args.enable_local:
+            print(f"⚠ {IDENTITY_WARNING}")
+        if probe["reachable"] is None:
+            print("探测：未连接（未显式 --enable-local）")
+        else:
+            models = ",".join(
+                sanitize_untrusted_text(name)
+                for name in probe["models"]) or "无"
+            print(f"探测：可达={probe['reachable']} "
+                  f"模型可用={probe['model_available']} "
+                  f"本地模型={models}"
+                  + ("（列表已截断）" if probe["models_truncated"]
+                     else ""))
+        print(f"降级 Mock={probe['degraded_to_mock']}"
+              + (f"；{sanitize_untrusted_text(probe['reason'])}"
+                 if probe["reason"] else ""))
+    if degraded and not args.allow_degraded:
+        return EXIT_DEGRADED
     return 0
 
 
 def _cmd_ollama_plan(args) -> int:
-    planner = build_local_planner(
-        transport_enabled=args.enable_local, model=args.model)
-    nodes = planner.decompose(
-        goal=args.goal, tool_id="project.list_directory", arguments={})
+    try:
+        goal = validate_goal(args.goal)
+        planner = build_local_planner(
+            transport_enabled=args.enable_local, model=args.model)
+        nodes = planner.decompose(
+            goal=goal, tool_id="project.list_directory", arguments={})
+    except ValueError as exc:
+        print(f"ollama-plan 参数非法（goal 上限 {MAX_GOAL_CHARS} 字）："
+              f"{exc}", file=sys.stderr)
+        return 2
+    degraded = planner.last_source != "ollama_local"
     payload = {
-        "goal": args.goal,
+        "goal": goal,
         "planner_source": planner.last_source,
         "reason": planner.last_reason,
+        "degraded_to_mock": degraded,
+        "identity_verified": False,
+        "identity_warning": IDENTITY_WARNING if args.enable_local else "",
+        "output_truncated": planner.last_truncated,
         "plan": planner.last_plan,
-        "nodes": [{"id": n.node_id, "title": n.title,
+        "nodes": [{"id": n.node_id,
+                   "title": sanitize_untrusted_text(n.title),
                    "agent": n.agent_id, "capability": n.capability,
                    "tool": n.tool_id,
-                   "acceptance": list(n.acceptance)} for n in nodes],
+                   "acceptance": [sanitize_untrusted_text(a)
+                                  for a in n.acceptance]}
+                  for n in nodes],
         "note": "模型输出仅为建议，永不构成授权；执行工具由平台固定",
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-    print(f"规划来源：{payload['planner_source']}（{payload['reason']}）")
-    for node in payload["nodes"]:
-        print(f"- {node['id']}: {node['title']}")
-    print(payload["note"])
+    else:
+        if args.enable_local:
+            print(f"⚠ {IDENTITY_WARNING}")
+        print(f"规划来源：{payload['planner_source']}"
+              f"（{sanitize_untrusted_text(payload['reason'])}）")
+        for node in payload["nodes"]:
+            print(f"- {node['id']}: {node['title']}")
+        if payload["output_truncated"]:
+            print("⚠ 模型输出/步骤标题已被截断")
+        print(payload["note"])
+    if degraded and not args.allow_degraded:
+        return EXIT_DEGRADED
     return 0
 
 
@@ -270,6 +313,9 @@ def main(argv: list[str] | None = None) -> int:
         "--enable-local", action="store_true",
         help="显式启用：仅连接本机 127.0.0.1:11434 探测")
     ollama_status_parser.add_argument("--model", default="llama3.1")
+    ollama_status_parser.add_argument(
+        "--allow-degraded", action="store_true",
+        help="降级 Mock 时仍退出 0（默认退出码 3）")
     ollama_status_parser.add_argument("--json", action="store_true")
     ollama_plan_parser = sub.add_parser(
         "ollama-plan",
@@ -279,6 +325,9 @@ def main(argv: list[str] | None = None) -> int:
         "--enable-local", action="store_true",
         help="显式启用：仅连接本机 127.0.0.1:11434")
     ollama_plan_parser.add_argument("--model", default="llama3.1")
+    ollama_plan_parser.add_argument(
+        "--allow-degraded", action="store_true",
+        help="降级 Mock 时仍退出 0（默认退出码 3）")
     ollama_plan_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:

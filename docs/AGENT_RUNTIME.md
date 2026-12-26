@@ -296,3 +296,11 @@
 - 任务委托协议：委托信封 `build_delegation_envelope`（任务/验收标准必填/能力白名单/预算上限 5 USD/过期/nonce/本地签名）与验收回执 `build_acceptance_receipt/verify_receipt`（绑定委托 ID+信封摘要+结果摘要哈希，completed 必须带审计 PASS）；信任分级 `TrustRegistry` 默认 untrusted——外部委托一律拒绝，known 仅 task.summarize/task.review 且需本地人工确认，trusted 也只限只读白名单，acceptable 仅表示可进入本地安全门、委托永不构成授权；冒充本实例/收件人不符/过期/摘要篡改一律拒绝或报错。
 - 跨实例记忆共享 `MemorySharePolicy`：默认不共享（整包拒绝零条目），显式白名单（实例+命名空间+可选分类+过期）精确命中才导出，角色私有命名空间未白名单不共享，含疑似密钥（api_key/secret/token/私钥等）条目剔除，导出包带摘要+本地签名与剔除计数。
 - CLI `py tools\federation.py status|identity [--init]|advertise|delegate|share-check`（UTF-8，拒绝退出码 2）；手册/quickstart/验收工具清单已同步。真实互联（非对称签名/传输认证/对端核验）须 Cameron 单独批准；不启动 Listener/SCM、不发真实请求。
+
+## v0.3 安全审计 R3（2026-12-26）
+- 三路独立只读审计 ollama_local/multimodal/federation + R2 残留复核，报告 `docs/SECURITY_AUDIT_R3.md`。
+- federation 高危 fail-closed：委托受理永不 acceptable（HMAC 无法核验对端，known/trusted 只到人工确认并标注 signature_verified=False），无自验签名 verify_* ok=False，记忆密钥过滤扩围+category 扫描+整包复扫，严格 schema/五门全验/重放登记/身份安全落盘/弱密钥拒绝。
+- multimodal：OCR/语音不可信文本触发 execute 需确认，播报稿脱敏扩围，像素炸弹上限，单次围栏读防 TOCTOU，PNG 键名白名单，输入输出有界，polyglot 严格拒绝。
+- ollama：总截止时限防慢滴漏，模型文本净化防二阶注入，回包白名单防终端注入，回环身份未验证恒标注，CLI 降级退出码 3。
+- ollama deadline guard Windows 修复：Winsock shutdown(SD_RECEIVE) 不保证唤醒另一线程阻塞 recv，守卫改为同步+周期把 socket 超时压到真实剩余时间（下限 1ms），到期 shutdown 仅兜底，总截止在 Windows 同样有界。
+- 残留：非对称签名（接网前必做）、federation 审计链、备份签名/加密等 Cameron 决策项同 R2。

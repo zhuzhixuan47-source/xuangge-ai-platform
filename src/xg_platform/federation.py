@@ -1,31 +1,35 @@
 """协作网络准备（v0.3 多实例/联邦骨架，离线、零成本、默认不信任）。
 
-三件事，全部只做协议与策略骨架，不启动任何网络服务：
-1. 实例身份与能力广告：本地生成实例 ID 与签名清单（HMAC-SHA256，
-   密钥只存本机 data/、永不进清单/永不外发），广告只声明可委托
-   的只读能力与安全门状态；清单可离线校验完整性与签名。
-2. 任务委托协议骨架：委托信封（任务/验收标准/能力/预算/过期/
-   nonce/签名）与验收回执（状态/结果摘要哈希/审计 verdict）；
-   信任分级默认 untrusted——外部实例默认不信任，委托一律拒绝，
-   known 仅只读摘要且需本地确认，trusted 也只限只读能力白名单，
-   写/交易/代码执行能力永不委托。
-3. 跨实例记忆共享策略：默认不共享，显式白名单（实例+命名空间+
-   分类+过期）才允许导出；角色私有命名空间默认不共享，含疑似
-   密钥内容条目一律剔除，导出包带清单哈希可校验。
+安全姿态（R3 审计修复后，fail-closed 降级）：
+- 纯标准库、无非对称签名库：HMAC-SHA256 只能由持有同一密钥的
+  签名者本人自验，无法核验对端身份。因此委托受理 evaluate
+  永不返回 acceptable——签名未核验一律 needs_confirmation 并
+  标注 signature_verified=False，known/trusted 同样如此；冒充
+  trusted 实例 ID 也最多走到人工确认，绝不自动放行。
+- verify_*（广告/回执/共享包）没有有效自验签名一律 ok=False；
+  摘要（digest）是无密钥哈希，任何人可重算，不构成可信证据。
+- 外部输入严格 schema：未知字段拒绝、安全门五项全验、issued/
+  expires/TTL/nonce/ID 格式与时间窗全验，可选已见登记防重放。
+- 记忆共享默认 deny，显式白名单才导出；疑似密钥内容（中英文
+  标签、AKIA/ghp_/JWT/Bearer/64hex 等格式、category 字段、
+  整包复扫）一律剔除或整包拒绝；共享包带过期与 verify 函数。
 
-本模块不联网、不监听端口、不发请求；委托/回执/共享包都只是
-本地 dict/JSON 结构，真实传输与对端身份核验留待 Cameron 批准
-后再接（届时须换非对称签名与传输层认证，HMAC 仅作本地骨架）。
-外部输入（对端清单/信封/回执/共享请求）一律按不可信数据校验，
-永不构成授权，执行仍走本地安全门与审批。
+本模块不联网、不监听端口、不发请求；真实传输与对端身份核验
+留待 Cameron 批准后再接（届时须换非对称签名与传输层认证）。
+外部输入永不构成授权，执行仍走本地安全门与审批。
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import math
+import os
 import re
 import secrets
+import stat
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +44,9 @@ MAX_CAPABILITIES = 32
 MAX_DELEGATION_TTL_SECONDS = 7 * 24 * 3600
 MAX_BUDGET_USD = 5.0
 MAX_SHARE_ITEMS = 500
+MAX_IDENTITY_FILE_BYTES = 16 * 1024
+CLOCK_SKEW_SECONDS = 300
+MIN_TTL_SECONDS = 60
 
 # 可委托能力白名单：只读/摘要类。写/交易/代码/电脑控制永不委托。
 DELEGABLE_CAPABILITIES = frozenset({
@@ -62,11 +69,76 @@ _TRUST_CAPABILITIES: dict[str, frozenset[str]] = {
     "trusted": DELEGABLE_CAPABILITIES,
     "self": DELEGABLE_CAPABILITIES,
 }
+# 外部实例可登记的信任级别（self 永不可登记给外部实例）。
+_EXTERNAL_TRUST_LEVELS = frozenset({"known", "trusted"})
+
+# 广告安全门五项全验，值必须与此完全一致（类型亦然）。
+_EXPECTED_SAFETY_GATES = {
+    "write_requires_local_approval": True,
+    "trading_delegable": False,
+    "code_execution_delegable": False,
+    "memory_sharing_default": "deny",
+    "accepts_delegation_from_untrusted": False,
+}
+
+_RECEIPT_STATUSES = frozenset(
+    {"accepted", "rejected", "completed", "failed"})
+_AUDIT_VERDICTS = frozenset({"", "PASS", "FAIL"})
 
 _INSTANCE_ID_RE = re.compile(r"^xg-[0-9a-f]{16}$")
-_SECRET_LIKE_RE = re.compile(
-    r"(?i)(api[_-]?key|secret|password|passwd|token|credential|"
-    r"private[_-]?key|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9]{16,})")
+_DELEGATION_ID_RE = re.compile(r"^dlg-[0-9a-f]{32}$")
+_RECEIPT_ID_RE = re.compile(r"^rcpt-[0-9a-f]{32}$")
+_SHARE_ID_RE = re.compile(r"^pkg-[0-9a-f]{32}$")
+_NONCE_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
+
+# 疑似密钥格式（F04 扩围）：云厂商/GitHub/JWT/Bearer/64hex/
+# 私钥头/URL 内嵌口令/中文密码等。扫描前做 NFKC + 去零宽字符，
+# 标签另做去分隔符 + leetspeak 归一化，防 api key / a.p.i-k.e.y /
+# p@ssw0rd / 全角字符等绕过。
+_SECRET_PATTERNS = tuple(re.compile(p) for p in (
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+    r"(?i)\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b",
+    r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b",
+    r"\b(?:glpat-|npm_|whsec_|xai-)[A-Za-z0-9_-]{16,}\b",
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+    r"\bAIza[0-9A-Za-z_-]{20,}\b",
+    r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b",
+    r"\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b",
+    r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=_-]{4,}",
+    r"\b[0-9a-fA-F]{64}\b",
+    r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@",
+    r"(?:密码|口令|密钥|秘钥|令牌|凭证|私钥|访问密钥|认证码)"
+    r"\s*(?:是|为|[:：=])\s*\S+",
+    r"(?:密码|口令|密钥|秘钥|令牌|私钥)"
+    r"\s*[A-Za-z0-9!@#$%^&*._-]{6,}",
+))
+_SECRET_LABELS = (
+    "apikey", "secretkey", "secret", "password", "passwd",
+    "passphrase", "privatekey", "credential", "accesstoken",
+    "authtoken", "accesskey", "authkey", "token", "pwd",
+    # 中文标签同样归一化扫描，防「密 码 是 …」空格拆分绕过。
+    "密码", "口令", "密钥", "秘钥", "令牌", "私钥", "凭证",
+)
+# 西里尔/希腊同形字映射，防 аpi_key 一类视觉绕过。
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "α": "a", "ο": "o", "ρ": "p", "τ": "t", "χ": "x", "ι": "i",
+})
+_LEET = str.maketrans({"@": "a", "4": "a", "0": "o", "1": "i",
+                       "3": "e", "5": "s", "7": "t", "$": "s"})
+# 未被显式白名单的敏感 category 默认剔除（F04 category 过滤）。
+_SENSITIVE_CATEGORIES = (
+    "private", "sensitive", "confidential", "personal",
+    "私有", "私密", "敏感", "机密", "个人", "密码", "密钥",
+)
 
 
 class FederationError(ValueError):
@@ -77,13 +149,25 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _moment(value: datetime | None) -> datetime:
+    if value is None:
+        return _now()
+    if not isinstance(value, datetime):
+        raise FederationError("时间必须是 datetime")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _iso(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return _moment(moment).isoformat(timespec="seconds")
 
 
 def _parse_iso(value: Any, field_name: str) -> datetime:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 64:
         raise FederationError(f"{field_name} 必须是 ISO8601 时间字符串")
+    _reject_controls(value, field_name)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
@@ -95,7 +179,8 @@ def _parse_iso(value: Any, field_name: str) -> datetime:
 
 def _canonical(payload: dict) -> bytes:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                      separators=(",", ":")).encode("utf-8")
+                      separators=(",", ":"), allow_nan=False
+                      ).encode("utf-8")
 
 
 def _digest(payload: dict) -> str:
@@ -107,114 +192,463 @@ def _sign(payload: dict, secret: bytes) -> str:
                     hashlib.sha256).hexdigest()
 
 
-def _check_text(value: Any, field_name: str, *, required: bool = True) -> str:
+def _reject_controls(value: str, field_name: str, *,
+                     allow_newline: bool = False) -> None:
+    """F12：拒绝控制/格式字符（NUL、ESC、C1、双向覆盖、零宽等）。"""
+    for ch in value:
+        if allow_newline and ch in ("\n", "\t"):
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs") \
+                or ch in ("\u2028", "\u2029", "\ufeff"):
+            raise FederationError(f"{field_name} 含控制字符，拒绝")
+
+
+def _check_text(value: Any, field_name: str, *, required: bool = True,
+                max_chars: int = MAX_TEXT_CHARS,
+                allow_newline: bool = False) -> str:
     if not isinstance(value, str):
         raise FederationError(f"{field_name} 必须是字符串")
+    if len(value) > max_chars:
+        raise FederationError(f"{field_name} 超过 {max_chars} 字上限")
+    _reject_controls(value, field_name, allow_newline=allow_newline)
     text = value.strip()
     if required and not text:
         raise FederationError(f"{field_name} 不能为空")
-    if len(text) > MAX_TEXT_CHARS:
-        raise FederationError(f"{field_name} 超过 {MAX_TEXT_CHARS} 字上限")
     return text
 
 
 def _check_instance_id(value: Any, field_name: str = "instance_id") -> str:
     if not isinstance(value, str) or not _INSTANCE_ID_RE.match(value):
-        raise FederationError(f"{field_name} 格式不合法（应为 xg-<16位十六进制>）")
+        raise FederationError(
+            f"{field_name} 格式不合法（应为 xg-<16位十六进制>）")
     return value
 
 
+def _exact_keys(obj: Any, expected: frozenset[str], label: str) -> dict:
+    if not isinstance(obj, dict):
+        raise FederationError(f"{label} 必须是对象")
+    keys = set(obj.keys())
+    if keys != set(expected):
+        unknown = sorted(str(k) for k in keys - set(expected))
+        missing = sorted(set(expected) - keys)
+        raise FederationError(
+            f"{label} 字段不合法（未知字段 {unknown}，"
+            f"缺失字段 {missing}）")
+    return obj
+
+
+def _check_schema_kind(obj: dict, kind: str, label: str) -> None:
+    if obj.get("kind") != kind:
+        raise FederationError(f"{label} kind 不合法")
+    version = obj.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        raise FederationError(f"{label} schema_version 不支持")
+
+
+def _check_digest_field(obj: dict, body: dict, label: str) -> None:
+    digest = obj.get("digest")
+    signature = obj.get("signature")
+    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+        raise FederationError(f"{label} digest 格式不合法")
+    if not isinstance(signature, str) \
+            or not _DIGEST_RE.match(signature):
+        raise FederationError(f"{label} signature 格式不合法")
+    if not hmac.compare_digest(digest, _digest(body)):
+        raise FederationError(f"{label} 摘要不匹配（被篡改）")
+
+
+def _body_of(obj: dict) -> dict:
+    return {k: v for k, v in obj.items()
+            if k not in ("digest", "signature")}
+
+
+def _validate_ttl(ttl_seconds: Any, label: str) -> int:
+    if type(ttl_seconds) is not int \
+            or not MIN_TTL_SECONDS <= ttl_seconds \
+            <= MAX_DELEGATION_TTL_SECONDS:
+        raise FederationError(f"{label}有效期须在 60 秒到 7 天之间")
+    return ttl_seconds
+
+
+def _validate_window(issued_raw: Any, expires_raw: Any, *,
+                     now: datetime, label: str,
+                     check_expiry: bool = True
+                     ) -> tuple[datetime, datetime]:
+    """F05：issued 必查（不得来自未来）、TTL 有界、过期拒绝。"""
+    issued = _parse_iso(issued_raw, "issued_at")
+    expires = _parse_iso(expires_raw, "expires_at")
+    ttl = (expires - issued).total_seconds()
+    if ttl < MIN_TTL_SECONDS or ttl > MAX_DELEGATION_TTL_SECONDS:
+        raise FederationError(
+            f"{label}有效期不合法（issued/expires 间隔须在 "
+            "60 秒到 7 天之间）")
+    if issued > now + timedelta(seconds=CLOCK_SKEW_SECONDS):
+        raise FederationError(f"{label} issued_at 来自未来，拒绝")
+    if check_expiry and expires <= now:
+        raise FederationError(f"{label}已过期")
+    return issued, expires
+
+
+def _contains_secret(text: str) -> bool:
+    """疑似密钥扫描（F04）：格式正则 + 归一化标签 + 64hex。"""
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = cleaned.translate(_CONFUSABLES)
+    cleaned = "".join(
+        ch for ch in cleaned
+        if unicodedata.category(ch) != "Cf")
+    for pattern in _SECRET_PATTERNS:
+        if pattern.search(cleaned):
+            return True
+    compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "",
+                     cleaned.lower().translate(_LEET))
+    if any(label in compact for label in _SECRET_LABELS):
+        return True
+    if re.search(r"[0-9a-f]{64}", compact):
+        return True
+    return False
+
+
+def _reject_secret_text(text: str, field_name: str) -> None:
+    if _contains_secret(text):
+        raise FederationError(f"{field_name} 含疑似密钥内容，拒绝")
+
+
+def _validate_secret(secret: Any) -> bytes:
+    """F09：密钥至少 32 字节且拒低熵（全同/重复/口令式/顺序）。"""
+    if not isinstance(secret, (bytes, bytearray)):
+        raise FederationError("实例密钥必须是 bytes")
+    key = bytes(secret)
+    if len(key) < 32:
+        raise FederationError("实例密钥至少 32 字节")
+    if len(key) > 1024:
+        raise FederationError("实例密钥过长")
+    if all(32 <= b <= 126 for b in key):
+        raise FederationError(
+            "实例密钥疑似口令/文本编码（低熵），拒绝；"
+            "请使用随机字节")
+    counts = Counter(key)
+    entropy = -sum((n / len(key)) * math.log2(n / len(key))
+                   for n in counts.values())
+    if len(counts) < 18 or entropy < 4.0 \
+            or max(counts.values()) > max(4, len(key) // 8):
+        raise FederationError("实例密钥熵过低，拒绝")
+    for period in range(1, len(key) // 2 + 1):
+        if all(key[i] == key[i % period] for i in range(len(key))):
+            raise FederationError("实例密钥为重复模式（低熵），拒绝")
+    diffs = {(key[i + 1] - key[i]) % 256 for i in range(len(key) - 1)}
+    if len(diffs) == 1:
+        raise FederationError("实例密钥为顺序模式（低熵），拒绝")
+    return key
+
+
+def _signature_verdict(body: dict, signature: Any,
+                       identity: InstanceIdentity | None,
+                       signer_id: str) -> tuple[bool, str]:
+    """HMAC 只能签名者自验；无有效自验签名一律未核验（F02/F03）。"""
+    if identity is None:
+        return False, ("未提供签名者本机身份，HMAC 签名无法核验"
+                       "（骨架阶段无非对称签名，fail-closed）")
+    if not isinstance(identity, InstanceIdentity):
+        raise FederationError("identity 必须是 InstanceIdentity")
+    if identity.instance_id != signer_id:
+        return False, ("核验身份与签名者不一致：HMAC 需对端密钥"
+                       "才能验签，本机无法核验对端签名")
+    if not identity.verify(body, signature):
+        return False, "签名不匹配"
+    return True, ""
+
+
+def _check_seen_registry(seen: Any, label: str) -> set | None:
+    if seen is None:
+        return None
+    if not isinstance(seen, set) \
+            or not all(isinstance(k, str) for k in seen):
+        raise FederationError(f"{label} 必须是字符串集合或 None")
+    return seen
+
+
 # ------------------------------------------------------------ 实例身份
-@dataclass
+@dataclass(frozen=True)
 class InstanceIdentity:
-    """本机实例身份。secret 只存本机，永不进广告清单。"""
+    """本机实例身份。secret 只存本机，永不进广告清单。
+
+    直构造同样校验（__post_init__）：ID 必须由密钥派生、密钥
+    强度达标，杜绝伪造身份对象。
+    """
 
     instance_id: str
     display_name: str
     created_at: str
     _secret: bytes = field(repr=False)
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_secret",
+                           _validate_secret(self._secret))
+        _check_instance_id(self.instance_id)
+        derived = "xg-" + hashlib.sha256(self._secret).hexdigest()[:16]
+        if self.instance_id != derived:
+            raise FederationError("实例 ID 与密钥不匹配")
+        object.__setattr__(self, "display_name", _check_text(
+            self.display_name, "display_name", max_chars=80))
+        _reject_secret_text(self.display_name, "display_name")
+        created = _parse_iso(self.created_at, "created_at")
+        if _iso(created) != self.created_at:
+            raise FederationError("created_at 必须是规范 ISO8601 时间")
+
     @property
     def key_fingerprint(self) -> str:
         return hashlib.sha256(self._secret).hexdigest()[:16]
 
     def sign(self, payload: dict) -> str:
-        return _sign(payload, self._secret)
+        if not isinstance(payload, dict):
+            raise FederationError("签名载荷必须是对象")
+        try:
+            return _sign(payload, self._secret)
+        except (TypeError, ValueError) as exc:
+            raise FederationError("签名载荷不可序列化") from exc
 
     def verify(self, payload: dict, signature: Any) -> bool:
-        if not isinstance(signature, str):
+        if not isinstance(payload, dict) \
+                or not isinstance(signature, str) \
+                or not _DIGEST_RE.match(signature):
             return False
-        return hmac.compare_digest(self.sign(payload), signature)
+        try:
+            expected = self.sign(payload)
+        except FederationError:
+            return False
+        return hmac.compare_digest(expected, signature)
 
 
 def create_identity(display_name: str = "轩哥AI智能体平台",
                     *, secret: bytes | None = None,
                     now: datetime | None = None) -> InstanceIdentity:
-    name = _check_text(display_name, "display_name")
-    if len(name) > 80:
-        raise FederationError("display_name 超过 80 字上限")
-    key = secret if secret is not None else secrets.token_bytes(32)
-    if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
-        raise FederationError("实例密钥至少 16 字节")
-    instance_id = "xg-" + hashlib.sha256(bytes(key)).hexdigest()[:16]
+    name = _check_text(display_name, "display_name", max_chars=80)
+    key = _validate_secret(
+        secret if secret is not None else secrets.token_bytes(32))
+    instance_id = "xg-" + hashlib.sha256(key).hexdigest()[:16]
     return InstanceIdentity(instance_id=instance_id, display_name=name,
-                            created_at=_iso(now or _now()),
-                            _secret=bytes(key))
+                            created_at=_iso(_moment(now)),
+                            _secret=key)
 
 
-def save_identity(identity: InstanceIdentity, path: Path) -> Path:
-    """落盘本机身份（含密钥，文件应只在本机 data/，切勿外发/备份）。"""
+_IDENTITY_WARNING = "本机联邦签名密钥，切勿外发或进备份/仓库"
+_IDENTITY_KEYS = frozenset({
+    "instance_id", "display_name", "created_at", "secret_hex",
+    "warning"})
+
+
+def _fsync_dir(parent: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def save_identity(identity: InstanceIdentity, path: Path, *,
+                  overwrite: bool = False) -> Path:
+    """安全落盘本机身份（F08）。
+
+    不可预测临时名 + O_EXCL/O_NOFOLLOW + 0600 + fsync；目标或
+    父目录为链接一律拒绝；默认不覆盖已有身份文件。
+    """
+    if not isinstance(identity, InstanceIdentity):
+        raise FederationError("identity 必须是 InstanceIdentity")
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise FederationError("身份文件路径是链接，拒绝落盘")
+    if path.exists() and not overwrite:
+        raise FederationError("身份文件已存在，拒绝覆盖")
+    parent = path.parent
+    try:
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise FederationError("身份目录不可创建") from exc
+    if parent.is_symlink():
+        raise FederationError("身份目录是链接，拒绝落盘")
     payload = {
         "instance_id": identity.instance_id,
         "display_name": identity.display_name,
         "created_at": identity.created_at,
         "secret_hex": identity._secret.hex(),
-        "warning": "本机联邦签名密钥，切勿外发或进备份/仓库",
+        "warning": _IDENTITY_WARNING,
     }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                   encoding="utf-8")
-    tmp.replace(path)
+    data = json.dumps(payload, ensure_ascii=False,
+                      indent=2).encode("utf-8")
+    tmp = parent / f".{path.name}.{secrets.token_hex(16)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL \
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except OSError as exc:
+        raise FederationError("身份临时文件不可创建") from exc
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        if path.is_symlink():
+            raise FederationError("身份文件路径是链接，拒绝落盘")
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            # link 不覆盖已有目标，杜绝检查-替换竞态。
+            os.link(tmp, path)
+            tmp.unlink()
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+        _fsync_dir(parent)
+    except FederationError:
+        raise
+    except OSError as exc:
+        raise FederationError("身份文件落盘失败") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            if tmp.exists() and not tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
     return path
 
 
 def load_identity(path: Path) -> InstanceIdentity:
+    """加载本机身份：拒链接、限大小、严 schema、查权限（F08）。"""
     path = Path(path)
+    if path.is_symlink():
+        raise FederationError("身份文件是链接，拒绝加载")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fd = os.open(path, flags)
+    except OSError as exc:
         raise FederationError("实例身份文件不可读或损坏") from exc
-    if not isinstance(payload, dict):
-        raise FederationError("实例身份文件格式不合法")
     try:
-        secret = bytes.fromhex(str(payload.get("secret_hex", "")))
-    except ValueError as exc:
-        raise FederationError("实例密钥编码损坏") from exc
-    identity = create_identity(str(payload.get("display_name", "")),
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise FederationError("实例身份文件不是普通文件")
+        if info.st_size > MAX_IDENTITY_FILE_BYTES:
+            raise FederationError("实例身份文件过大，拒绝加载")
+        if os.name == "posix" and info.st_mode & 0o077:
+            raise FederationError(
+                "实例身份文件权限过宽（应为 0600），拒绝加载")
+        chunks = []
+        remaining = MAX_IDENTITY_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except FederationError:
+        raise
+    except OSError as exc:
+        raise FederationError("实例身份文件不可读或损坏") from exc
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_IDENTITY_FILE_BYTES:
+        raise FederationError("实例身份文件过大，拒绝加载")
+
+    def _no_dupes(pairs: list) -> dict:
+        obj: dict = {}
+        for key, value in pairs:
+            if key in obj:
+                raise FederationError("实例身份文件含重复字段")
+            obj[key] = value
+        return obj
+
+    try:
+        payload = json.loads(raw.decode("utf-8"),
+                             object_pairs_hook=_no_dupes)
+    except FederationError:
+        raise
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise FederationError("实例身份文件不可读或损坏") from exc
+    _exact_keys(payload, _IDENTITY_KEYS, "实例身份文件")
+    if payload.get("warning") != _IDENTITY_WARNING:
+        raise FederationError("实例身份文件格式不合法")
+    secret_hex = payload.get("secret_hex")
+    if not isinstance(secret_hex, str) \
+            or not re.fullmatch(r"[0-9a-f]{64,2048}", secret_hex) \
+            or len(secret_hex) % 2:
+        raise FederationError("实例密钥编码损坏")
+    secret = bytes.fromhex(secret_hex)
+    identity = create_identity(payload.get("display_name"),
                                secret=secret)
     if identity.instance_id != payload.get("instance_id"):
         raise FederationError("实例 ID 与密钥不匹配（文件被篡改？）")
-    identity.created_at = _check_text(payload.get("created_at"),
-                                      "created_at")
+    created_at = payload.get("created_at")
+    if not isinstance(created_at, str) \
+            or _iso(_parse_iso(created_at, "created_at")) != created_at:
+        raise FederationError("created_at 格式不合法")
+    object.__setattr__(identity, "created_at", created_at)
     return identity
 
 
 # ------------------------------------------------------------ 能力广告
+_ADVERTISEMENT_KEYS = frozenset({
+    "schema_version", "kind", "instance_id", "display_name",
+    "platform_version", "key_fingerprint", "capabilities",
+    "safety_gates", "issued_at", "expires_at", "digest",
+    "signature"})
+
+
+def _validate_capabilities(caps: Any, *, strict_list: bool = False
+                           ) -> list[str]:
+    if strict_list:
+        if type(caps) is not list:
+            raise FederationError("capabilities 必须是列表")
+    elif not isinstance(caps, (list, tuple)):
+        raise FederationError("capabilities 必须是非空列表")
+    if not caps:
+        raise FederationError("capabilities 必须是非空列表")
+    if len(caps) > MAX_CAPABILITIES:
+        raise FederationError("capabilities 数量超限")
+    out: list[str] = []
+    for cap in caps:
+        if not isinstance(cap, str) or not cap.strip():
+            raise FederationError("capability 必须是非空字符串")
+        if strict_list and cap != cap.strip():
+            raise FederationError("capability 含多余空白")
+        _reject_controls(cap, "capability")
+        cap = cap.strip()
+        if cap in NEVER_DELEGABLE:
+            raise FederationError(f"能力 {cap} 永不委托，不得广告")
+        if cap not in DELEGABLE_CAPABILITIES:
+            raise FederationError(f"未知/不可委托能力 {cap}")
+        out.append(cap)
+    if strict_list and len(set(out)) != len(out):
+        raise FederationError("capabilities 含重复项")
+    return out
+
+
 def build_capability_advertisement(
         identity: InstanceIdentity,
         capabilities: Any = None,
         *, now: datetime | None = None,
         ttl_seconds: int = 24 * 3600) -> dict:
     """生成本地签名能力广告清单（不联网，离线可校验）。"""
+    if not isinstance(identity, InstanceIdentity):
+        raise FederationError("identity 必须是 InstanceIdentity")
     caps = list(capabilities) if capabilities is not None else sorted(
         DELEGABLE_CAPABILITIES)
     _validate_capabilities(caps)
-    if not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) \
-            or not 60 <= ttl_seconds <= MAX_DELEGATION_TTL_SECONDS:
-        raise FederationError("广告有效期须在 60 秒到 7 天之间")
-    moment = now or _now()
+    _validate_ttl(ttl_seconds, "广告")
+    moment = _moment(now)
     body = {
         "schema_version": SCHEMA_VERSION,
         "kind": "capability_advertisement",
@@ -223,13 +657,7 @@ def build_capability_advertisement(
         "platform_version": __version__,
         "key_fingerprint": identity.key_fingerprint,
         "capabilities": sorted(set(caps)),
-        "safety_gates": {
-            "write_requires_local_approval": True,
-            "trading_delegable": False,
-            "code_execution_delegable": False,
-            "memory_sharing_default": "deny",
-            "accepts_delegation_from_untrusted": False,
-        },
+        "safety_gates": dict(_EXPECTED_SAFETY_GATES),
         "issued_at": _iso(moment),
         "expires_at": _iso(moment + timedelta(seconds=ttl_seconds)),
     }
@@ -237,78 +665,91 @@ def build_capability_advertisement(
             "signature": identity.sign(body)}
 
 
-def _validate_capabilities(caps: Any) -> list[str]:
-    if not isinstance(caps, (list, tuple)) or not caps:
-        raise FederationError("capabilities 必须是非空列表")
-    if len(caps) > MAX_CAPABILITIES:
-        raise FederationError("capabilities 数量超限")
-    out: list[str] = []
-    for cap in caps:
-        if not isinstance(cap, str) or not cap.strip():
-            raise FederationError("capability 必须是非空字符串")
-        cap = cap.strip()
-        if cap in NEVER_DELEGABLE:
-            raise FederationError(f"能力 {cap} 永不委托，不得广告")
-        if cap not in DELEGABLE_CAPABILITIES:
-            raise FederationError(f"未知/不可委托能力 {cap}")
-        out.append(cap)
-    return out
-
-
 def verify_advertisement(manifest: Any, *,
                          identity: InstanceIdentity | None = None,
                          now: datetime | None = None) -> dict:
-    """校验（对端）广告清单：结构/能力/过期/摘要，签名可选核验。
+    """校验广告清单：严 schema/五门全验/时间窗/摘要/自验签名。
 
-    无本机密钥时只能验完整性摘要，签名核验需对端公钥体系
-    （骨架阶段如实标注 signature_verified=False，不假装可信）。
+    无有效自验签名（未提供签名者身份、身份不一致或签名不匹配）
+    一律 ok=False（F03）；清单完整不等于可信，trust 恒 untrusted。
     """
-    if not isinstance(manifest, dict):
-        raise FederationError("广告清单必须是对象")
-    if manifest.get("kind") != "capability_advertisement":
-        raise FederationError("广告清单 kind 不合法")
-    if manifest.get("schema_version") != SCHEMA_VERSION:
-        raise FederationError("广告清单 schema_version 不支持")
+    _exact_keys(manifest, _ADVERTISEMENT_KEYS, "广告清单")
+    _check_schema_kind(manifest, "capability_advertisement", "广告清单")
     _check_instance_id(manifest.get("instance_id"))
-    _check_text(manifest.get("display_name"), "display_name")
-    caps = _validate_capabilities(manifest.get("capabilities"))
+    _check_text(manifest.get("display_name"), "display_name",
+                max_chars=80)
+    _reject_secret_text(manifest["display_name"], "display_name")
+    _check_text(manifest.get("platform_version"), "platform_version",
+                max_chars=32)
+    fingerprint = manifest.get("key_fingerprint")
+    if not isinstance(fingerprint, str) \
+            or not _FINGERPRINT_RE.match(fingerprint):
+        raise FederationError("key_fingerprint 格式不合法")
+    caps = _validate_capabilities(manifest.get("capabilities"),
+                                  strict_list=True)
     gates = manifest.get("safety_gates")
     if not isinstance(gates, dict) \
-            or gates.get("trading_delegable") is not False \
-            or gates.get("code_execution_delegable") is not False:
-        raise FederationError("广告安全门声明不合法（交易/代码不得委托）")
-    expires = _parse_iso(manifest.get("expires_at"), "expires_at")
-    moment = now or _now()
-    if expires <= moment:
-        raise FederationError("广告清单已过期")
-    body = {k: v for k, v in manifest.items()
-            if k not in ("digest", "signature")}
-    if manifest.get("digest") != _digest(body):
-        raise FederationError("广告清单摘要不匹配（被篡改）")
-    signature_verified = False
-    if identity is not None:
-        if identity.instance_id != manifest["instance_id"]:
-            raise FederationError("签名核验身份与清单实例不一致")
-        if not identity.verify(body, manifest.get("signature")):
-            raise FederationError("广告清单签名不匹配")
-        signature_verified = True
-    return {"ok": True, "instance_id": manifest["instance_id"],
-            "capabilities": sorted(set(caps)),
-            "signature_verified": signature_verified,
-            "trust": "untrusted",
-            "note": "清单完整性通过不等于可信；信任须本地显式分级"}
+            or set(gates.keys()) != set(_EXPECTED_SAFETY_GATES) \
+            or any(gates[k] is not v if isinstance(v, bool)
+                   else gates[k] != v
+                   for k, v in _EXPECTED_SAFETY_GATES.items()):
+        raise FederationError(
+            "广告安全门声明不合法（五项须全部为安全值）")
+    _validate_window(manifest.get("issued_at"),
+                     manifest.get("expires_at"),
+                     now=_moment(now), label="广告清单")
+    body = _body_of(manifest)
+    _check_digest_field(manifest, body, "广告清单")
+    verified, reason = _signature_verdict(
+        body, manifest.get("signature"), identity,
+        manifest["instance_id"])
+    if verified and identity is not None \
+            and identity.key_fingerprint != fingerprint:
+        verified, reason = False, "key_fingerprint 与签名者不一致"
+    result = {"ok": verified,
+              "instance_id": manifest["instance_id"],
+              "capabilities": sorted(set(caps)),
+              "signature_verified": verified,
+              "trust": "untrusted",
+              "note": "清单完整性通过不等于可信；信任须本地显式分级"}
+    if not verified:
+        result["reason"] = reason
+    return result
 
 
 # ------------------------------------------------------------ 信任分级
 @dataclass
 class TrustRegistry:
-    """本地信任分级表：默认 untrusted，显式登记才升级。"""
+    """本地信任分级表：默认 untrusted，显式登记才升级。
+
+    直构造与事后篡改都校验（F07）：self/未知级别/坏 ID 一律
+    拒绝，level_of 对被篡改的条目 fail-closed 报错。
+    """
 
     levels: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.levels, dict):
+            raise FederationError("levels 必须是对象")
+        cleaned: dict[str, str] = {}
+        for instance_id, level in self.levels.items():
+            _check_instance_id(instance_id)
+            if level == "untrusted":
+                continue
+            if level not in _EXTERNAL_TRUST_LEVELS:
+                raise FederationError(
+                    "外部实例信任只能设 untrusted/known/trusted")
+            cleaned[instance_id] = level
+        self.levels = cleaned
+
     def level_of(self, instance_id: str) -> str:
         _check_instance_id(instance_id)
-        return self.levels.get(instance_id, "untrusted")
+        level = self.levels.get(instance_id, "untrusted")
+        if level != "untrusted" \
+                and level not in _EXTERNAL_TRUST_LEVELS:
+            raise FederationError(
+                "信任表条目不合法（疑似被篡改），fail-closed")
+        return level
 
     def set_level(self, instance_id: str, level: str) -> None:
         _check_instance_id(instance_id)
@@ -324,39 +765,83 @@ class TrustRegistry:
         return _TRUST_CAPABILITIES[self.level_of(instance_id)]
 
     def to_dict(self) -> dict:
-        return {"default": "untrusted", "levels": dict(self.levels)}
+        levels = {instance_id: self.level_of(instance_id)
+                  for instance_id in list(self.levels.keys())}
+        return {"default": "untrusted",
+                "levels": {k: v for k, v in levels.items()
+                           if v != "untrusted"}}
 
 
 # ------------------------------------------------------------ 委托协议
+_ENVELOPE_KEYS = frozenset({
+    "schema_version", "kind", "delegation_id", "from_instance",
+    "to_instance", "task", "acceptance_criteria", "capability",
+    "budget_usd", "nonce", "issued_at", "expires_at", "digest",
+    "signature"})
+
+
+def _validate_criteria(criteria: Any, *,
+                       strict_list: bool = False) -> list[str]:
+    if strict_list:
+        if type(criteria) is not list:
+            raise FederationError("委托必须带验收标准（非空列表）")
+    elif not isinstance(criteria, (list, tuple)):
+        raise FederationError("委托必须带验收标准（非空列表）")
+    if not criteria:
+        raise FederationError("委托必须带验收标准（非空列表）")
+    if len(criteria) > MAX_CRITERIA:
+        raise FederationError("验收标准数量超限")
+    out = [_check_text(item, "acceptance_criteria")
+           for item in criteria]
+    for item in out:
+        _reject_secret_text(item, "acceptance_criteria")
+    if len(set(out)) != len(out):
+        raise FederationError("验收标准含重复项")
+    return out
+
+
+def _validate_budget(budget: Any) -> float:
+    if not isinstance(budget, (int, float)) \
+            or isinstance(budget, bool) \
+            or not math.isfinite(float(budget)) \
+            or not 0 <= float(budget) <= MAX_BUDGET_USD:
+        raise FederationError(
+            f"委托预算须在 0..{MAX_BUDGET_USD} USD")
+    return float(budget)
+
+
 def build_delegation_envelope(
         identity: InstanceIdentity, *, to_instance: str, task: str,
         acceptance_criteria: Any, capability: str,
         budget_usd: float = 0.0, ttl_seconds: int = 3600,
         now: datetime | None = None, nonce: str | None = None) -> dict:
     """构造委托信封（本地签名，不发送）。"""
+    if not isinstance(identity, InstanceIdentity):
+        raise FederationError("identity 必须是 InstanceIdentity")
     _check_instance_id(to_instance, "to_instance")
-    task_text = _check_text(task, "task")
+    if to_instance == identity.instance_id:
+        raise FederationError("委托收件人不能是本实例")
+    task_text = _check_text(task, "task", allow_newline=True)
+    _reject_secret_text(task_text, "task")
     criteria = _validate_criteria(acceptance_criteria)
     _validate_capabilities([capability])
-    if not isinstance(budget_usd, (int, float)) \
-            or isinstance(budget_usd, bool) \
-            or not 0 <= float(budget_usd) <= MAX_BUDGET_USD:
-        raise FederationError(f"委托预算须在 0..{MAX_BUDGET_USD} USD")
-    if not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) \
-            or not 60 <= ttl_seconds <= MAX_DELEGATION_TTL_SECONDS:
-        raise FederationError("委托有效期须在 60 秒到 7 天之间")
-    moment = now or _now()
+    budget = _validate_budget(budget_usd)
+    _validate_ttl(ttl_seconds, "委托")
+    if nonce is not None and (not isinstance(nonce, str)
+                              or not _NONCE_RE.match(nonce)):
+        raise FederationError("nonce 必须是 16-64 位十六进制")
+    moment = _moment(now)
     body = {
         "schema_version": SCHEMA_VERSION,
         "kind": "delegation_envelope",
-        "delegation_id": "dlg-" + secrets.token_hex(8),
+        "delegation_id": "dlg-" + secrets.token_hex(16),
         "from_instance": identity.instance_id,
         "to_instance": to_instance,
         "task": task_text,
         "acceptance_criteria": criteria,
         "capability": capability,
-        "budget_usd": float(budget_usd),
-        "nonce": nonce or secrets.token_hex(8),
+        "budget_usd": budget,
+        "nonce": nonce or secrets.token_hex(16),
         "issued_at": _iso(moment),
         "expires_at": _iso(moment + timedelta(seconds=ttl_seconds)),
     }
@@ -364,170 +849,328 @@ def build_delegation_envelope(
             "signature": identity.sign(body)}
 
 
-def _validate_criteria(criteria: Any) -> list[str]:
-    if not isinstance(criteria, (list, tuple)) or not criteria:
-        raise FederationError("委托必须带验收标准（非空列表）")
-    if len(criteria) > MAX_CRITERIA:
-        raise FederationError("验收标准数量超限")
-    return [_check_text(item, "acceptance_criteria")
-            for item in criteria]
-
-
-def evaluate_delegation(envelope: Any, *, local_instance_id: str,
-                        trust: TrustRegistry,
-                        now: datetime | None = None) -> dict:
-    """受理判定：结构/过期/收件人/信任/能力，默认拒绝外部委托。
-
-    返回 decision: rejected / needs_confirmation / acceptable。
-    acceptable 也只是「可进入本地安全门」，不构成执行授权。
-    """
-    _check_instance_id(local_instance_id, "local_instance_id")
-    if not isinstance(envelope, dict) \
-            or envelope.get("kind") != "delegation_envelope":
-        raise FederationError("委托信封格式不合法")
-    if envelope.get("schema_version") != SCHEMA_VERSION:
-        raise FederationError("委托信封 schema_version 不支持")
+def _validate_envelope(envelope: Any) -> dict:
+    """信封结构全验（严 schema/ID/nonce/预算/摘要），不查过期。"""
+    _exact_keys(envelope, _ENVELOPE_KEYS, "委托信封")
+    _check_schema_kind(envelope, "delegation_envelope", "委托信封")
+    delegation_id = envelope.get("delegation_id")
+    if not isinstance(delegation_id, str) \
+            or not _DELEGATION_ID_RE.match(delegation_id):
+        raise FederationError("delegation_id 格式不合法")
     from_instance = _check_instance_id(envelope.get("from_instance"),
                                        "from_instance")
     to_instance = _check_instance_id(envelope.get("to_instance"),
                                      "to_instance")
-    _check_text(envelope.get("task"), "task")
-    _validate_criteria(envelope.get("acceptance_criteria"))
-    capability = envelope.get("capability")
-    _validate_capabilities([capability])
-    budget = envelope.get("budget_usd")
-    if not isinstance(budget, (int, float)) \
-            or isinstance(budget, bool) \
-            or not 0 <= float(budget) <= MAX_BUDGET_USD:
-        raise FederationError("委托预算不合法")
-    body = {k: v for k, v in envelope.items()
-            if k not in ("digest", "signature")}
-    if envelope.get("digest") != _digest(body):
-        raise FederationError("委托信封摘要不匹配（被篡改）")
-    moment = now or _now()
-    level = trust.level_of(from_instance)
-    base = {"delegation_id": envelope.get("delegation_id"),
-            "from_instance": from_instance, "capability": capability,
-            "trust_level": level}
-    if to_instance != local_instance_id:
-        return {**base, "decision": "rejected",
-                "reason": "委托收件人不是本实例"}
-    if from_instance == local_instance_id:
-        return {**base, "decision": "rejected",
-                "reason": "外部信封冒充本实例身份"}
-    if _parse_iso(envelope.get("expires_at"), "expires_at") <= moment:
-        return {**base, "decision": "rejected", "reason": "委托已过期"}
+    if from_instance == to_instance:
+        raise FederationError("委托发件人与收件人不能相同")
+    task = _check_text(envelope.get("task"), "task",
+                       allow_newline=True)
+    _reject_secret_text(task, "task")
+    _validate_criteria(envelope.get("acceptance_criteria"),
+                       strict_list=True)
+    _validate_capabilities([envelope.get("capability")],
+                           strict_list=False)
+    if envelope.get("capability") not in DELEGABLE_CAPABILITIES:
+        raise FederationError("capability 不可委托")
+    _validate_budget(envelope.get("budget_usd"))
+    nonce = envelope.get("nonce")
+    if not isinstance(nonce, str) or not _NONCE_RE.match(nonce):
+        raise FederationError("nonce 格式不合法")
+    issued = _parse_iso(envelope.get("issued_at"), "issued_at")
+    expires = _parse_iso(envelope.get("expires_at"), "expires_at")
+    ttl = (expires - issued).total_seconds()
+    if ttl < MIN_TTL_SECONDS or ttl > MAX_DELEGATION_TTL_SECONDS:
+        raise FederationError("委托有效期不合法（TTL 须在 60 秒到 7 天）")
+    _check_digest_field(envelope, _body_of(envelope), "委托信封")
+    return {"delegation_id": delegation_id,
+            "from_instance": from_instance,
+            "to_instance": to_instance,
+            "capability": envelope["capability"],
+            "nonce": nonce, "issued": issued, "expires": expires}
+
+
+def evaluate_delegation(envelope: Any, *, local_instance_id: str,
+                        trust: TrustRegistry,
+                        now: datetime | None = None,
+                        seen_delegations: set | None = None) -> dict:
+    """受理判定：永不 acceptable（F01，fail-closed 降级）。
+
+    HMAC 签名无法核验对端身份，签名未核验一律标注
+    signature_verified=False；known/trusted 且能力在限内也只
+    能 needs_confirmation（人工确认后仍走本地安全门）。
+    seen_delegations 为可选已见登记集合，防 delegation_id/
+    nonce 重放（仅登记通过其余检查的信封）。
+    """
+    _check_instance_id(local_instance_id, "local_instance_id")
+    if not isinstance(trust, TrustRegistry):
+        raise FederationError("trust 必须是 TrustRegistry")
+    seen = _check_seen_registry(seen_delegations, "seen_delegations")
+    info = _validate_envelope(envelope)
+    moment = _moment(now)
+    level = trust.level_of(info["from_instance"])
+    base = {"delegation_id": info["delegation_id"],
+            "from_instance": info["from_instance"],
+            "capability": info["capability"],
+            "trust_level": level,
+            "signature_verified": False}
+
+    def _rejected(reason: str) -> dict:
+        return {**base, "decision": "rejected", "reason": reason}
+
+    if info["to_instance"] != local_instance_id:
+        return _rejected("委托收件人不是本实例")
+    if info["from_instance"] == local_instance_id:
+        return _rejected("外部信封冒充本实例身份")
+    if info["issued"] > moment + timedelta(
+            seconds=CLOCK_SKEW_SECONDS):
+        return _rejected("委托 issued_at 来自未来，拒绝")
+    if info["expires"] <= moment:
+        return _rejected("委托已过期")
     if level == "untrusted":
-        return {**base, "decision": "rejected",
-                "reason": "外部实例默认不信任，委托拒绝"
-                          "（须本地显式升级信任分级）"}
-    if capability not in trust.allowed_capabilities(from_instance):
-        return {**base, "decision": "rejected",
-                "reason": f"信任级别 {level} 不允许能力 {capability}"}
-    if level == "known":
-        return {**base, "decision": "needs_confirmation",
-                "reason": "known 实例委托须本地人工确认后才进入安全门"}
-    return {**base, "decision": "acceptable",
-            "reason": "可进入本地安全门（仍须票据/审计/审批，"
-                      "委托本身不构成授权）"}
+        return _rejected("外部实例默认不信任，委托拒绝"
+                         "（须本地显式升级信任分级）")
+    if info["capability"] not in trust.allowed_capabilities(
+            info["from_instance"]):
+        return _rejected(
+            f"信任级别 {level} 不允许能力 {info['capability']}")
+    if seen is not None:
+        keys = {f"{info['from_instance']}:{info['delegation_id']}",
+                f"{info['from_instance']}:nonce:{info['nonce']}"}
+        if keys & seen:
+            return _rejected("委托重放（delegation_id/nonce 已见）")
+        seen.update(keys)
+    return {**base, "decision": "needs_confirmation",
+            "reason": "签名未核验（HMAC 无法核验对端身份，"
+                      "骨架阶段无非对称签名）：known/trusted "
+                      "委托也须本地人工确认，永不自动 acceptable；"
+                      "确认后仍走票据/审计/审批安全门"}
+
+
+_RECEIPT_KEYS = frozenset({
+    "schema_version", "kind", "receipt_id", "delegation_id",
+    "envelope_digest", "from_instance", "to_instance", "status",
+    "result_summary", "result_sha256", "audit_verdict",
+    "issued_at", "expires_at", "digest", "signature"})
+
+
+def _validate_status_audit(status: Any, audit_verdict: Any) -> None:
+    if status not in _RECEIPT_STATUSES:
+        raise FederationError("回执 status 不合法")
+    if audit_verdict not in _AUDIT_VERDICTS:
+        raise FederationError("回执 audit_verdict 不合法")
+    if status == "completed" and audit_verdict != "PASS":
+        raise FederationError("completed 回执必须带审计 PASS")
 
 
 def build_acceptance_receipt(
         identity: InstanceIdentity, envelope: dict, *, status: str,
         result_summary: str = "", audit_verdict: str = "",
-        now: datetime | None = None) -> dict:
-    """验收回执：绑定委托 ID 与结果摘要哈希，本地签名。"""
-    if status not in ("accepted", "rejected", "completed", "failed"):
-        raise FederationError("回执 status 不合法")
-    if not isinstance(envelope, dict) \
-            or envelope.get("kind") != "delegation_envelope":
-        raise FederationError("回执必须绑定委托信封")
-    delegation_id = envelope.get("delegation_id")
-    if not isinstance(delegation_id, str) or not delegation_id:
-        raise FederationError("委托信封缺 delegation_id")
-    if status == "completed" and audit_verdict != "PASS":
-        raise FederationError("completed 回执必须带审计 PASS")
+        now: datetime | None = None,
+        ttl_seconds: int = MAX_DELEGATION_TTL_SECONDS) -> dict:
+    """验收回执：绑定委托 ID/信封摘要/收发双方，本地签名，带过期。"""
+    if not isinstance(identity, InstanceIdentity):
+        raise FederationError("identity 必须是 InstanceIdentity")
+    _validate_status_audit(status, audit_verdict)
+    info = _validate_envelope(envelope)
+    if identity.instance_id != info["to_instance"]:
+        raise FederationError("回执签名者必须是委托收件人")
     summary = _check_text(result_summary, "result_summary",
-                          required=False)
-    moment = now or _now()
+                          required=False, allow_newline=True)
+    _reject_secret_text(summary, "result_summary")
+    _validate_ttl(ttl_seconds, "回执")
+    moment = _moment(now)
+    if moment < info["issued"] - timedelta(
+            seconds=CLOCK_SKEW_SECONDS):
+        raise FederationError("回执 issued_at 早于委托，拒绝")
+    if moment > info["expires"] + timedelta(
+            seconds=MAX_DELEGATION_TTL_SECONDS):
+        raise FederationError("回执距委托过期过久，拒绝")
     body = {
         "schema_version": SCHEMA_VERSION,
         "kind": "acceptance_receipt",
-        "delegation_id": delegation_id,
-        "envelope_digest": envelope.get("digest"),
+        "receipt_id": "rcpt-" + secrets.token_hex(16),
+        "delegation_id": info["delegation_id"],
+        "envelope_digest": envelope["digest"],
         "from_instance": identity.instance_id,
-        "to_instance": envelope.get("from_instance"),
+        "to_instance": info["from_instance"],
         "status": status,
         "result_summary": summary,
         "result_sha256": hashlib.sha256(
             summary.encode("utf-8")).hexdigest(),
         "audit_verdict": audit_verdict,
         "issued_at": _iso(moment),
+        "expires_at": _iso(moment + timedelta(seconds=ttl_seconds)),
     }
     return {**body, "digest": _digest(body),
             "signature": identity.sign(body)}
 
 
 def verify_receipt(receipt: Any, envelope: dict, *,
-                   identity: InstanceIdentity | None = None) -> dict:
-    if not isinstance(receipt, dict) \
-            or receipt.get("kind") != "acceptance_receipt":
-        raise FederationError("验收回执格式不合法")
-    if receipt.get("delegation_id") != envelope.get("delegation_id"):
+                   identity: InstanceIdentity | None = None,
+                   now: datetime | None = None,
+                   seen_receipts: set | None = None) -> dict:
+    """回执全验：绑定/status/audit/from-to/schema/时间窗/自验签名。
+
+    无有效自验签名 ok=False（F03）；seen_receipts 可选防重放
+    （仅登记签名核验通过的回执）。
+    """
+    seen = _check_seen_registry(seen_receipts, "seen_receipts")
+    info = _validate_envelope(envelope)
+    _exact_keys(receipt, _RECEIPT_KEYS, "验收回执")
+    _check_schema_kind(receipt, "acceptance_receipt", "验收回执")
+    receipt_id = receipt.get("receipt_id")
+    if not isinstance(receipt_id, str) \
+            or not _RECEIPT_ID_RE.match(receipt_id):
+        raise FederationError("receipt_id 格式不合法")
+    if receipt.get("delegation_id") != info["delegation_id"]:
         raise FederationError("回执与委托 ID 不匹配")
     if receipt.get("envelope_digest") != envelope.get("digest"):
         raise FederationError("回执绑定的信封摘要不匹配")
-    summary = receipt.get("result_summary", "")
-    if not isinstance(summary, str) or receipt.get("result_sha256") != \
-            hashlib.sha256(summary.encode("utf-8")).hexdigest():
+    from_instance = _check_instance_id(receipt.get("from_instance"),
+                                       "from_instance")
+    to_instance = _check_instance_id(receipt.get("to_instance"),
+                                     "to_instance")
+    if from_instance != info["to_instance"] \
+            or to_instance != info["from_instance"]:
+        raise FederationError("回执收发双方与委托不匹配")
+    _validate_status_audit(receipt.get("status"),
+                           receipt.get("audit_verdict"))
+    summary = _check_text(receipt.get("result_summary"),
+                          "result_summary", required=False,
+                          allow_newline=True)
+    if summary != receipt.get("result_summary"):
+        raise FederationError("result_summary 含多余空白")
+    _reject_secret_text(summary, "result_summary")
+    result_hash = receipt.get("result_sha256")
+    if not isinstance(result_hash, str) \
+            or not _DIGEST_RE.match(result_hash) \
+            or not hmac.compare_digest(
+                result_hash,
+                hashlib.sha256(summary.encode("utf-8")).hexdigest()):
         raise FederationError("回执结果摘要哈希不匹配")
-    body = {k: v for k, v in receipt.items()
-            if k not in ("digest", "signature")}
-    if receipt.get("digest") != _digest(body):
-        raise FederationError("回执摘要不匹配（被篡改）")
-    signature_verified = False
-    if identity is not None:
-        if not identity.verify(body, receipt.get("signature")):
-            raise FederationError("回执签名不匹配")
-        signature_verified = True
-    return {"ok": True, "status": receipt.get("status"),
-            "signature_verified": signature_verified}
+    issued, _expires = _validate_window(
+        receipt.get("issued_at"), receipt.get("expires_at"),
+        now=_moment(now), label="验收回执")
+    if issued < info["issued"] - timedelta(
+            seconds=CLOCK_SKEW_SECONDS):
+        raise FederationError("回执 issued_at 早于委托，拒绝")
+    if issued > info["expires"] + timedelta(
+            seconds=MAX_DELEGATION_TTL_SECONDS):
+        raise FederationError("回执距委托过期过久，拒绝")
+    body = _body_of(receipt)
+    _check_digest_field(receipt, body, "验收回执")
+    verified, reason = _signature_verdict(
+        body, receipt.get("signature"), identity, from_instance)
+    if verified and seen is not None:
+        keys = {f"{from_instance}:{receipt_id}",
+                f"{from_instance}:delegation:{info['delegation_id']}"}
+        if keys & seen:
+            return {"ok": False, "status": receipt["status"],
+                    "signature_verified": True,
+                    "reason": "回执重放（receipt_id/委托已见）"}
+        seen.update(keys)
+    result = {"ok": verified, "status": receipt["status"],
+              "signature_verified": verified}
+    if not verified:
+        result["reason"] = reason
+    return result
 
 
 # ------------------------------------------------------------ 记忆共享
+_SHARE_PACKAGE_KEYS = frozenset({
+    "schema_version", "kind", "allowed", "share_id",
+    "from_instance", "to_instance", "namespace", "items",
+    "dropped", "issued_at", "expires_at", "digest", "signature"})
+_SHARE_ITEM_KEYS = frozenset({"text", "category", "namespace"})
+_WHITELIST_ENTRY_KEYS = frozenset({
+    "instance_id", "namespace", "categories", "expires_at"})
+
+
+def _validate_namespace(namespace: Any) -> str:
+    ns = _check_text(namespace, "namespace", max_chars=64)
+    if ns != namespace:
+        raise FederationError("namespace 含多余空白")
+    if "*" in ns or "?" in ns:
+        raise FederationError("namespace 不得含通配符（须精确匹配）")
+    _reject_secret_text(ns, "namespace")
+    return ns
+
+
+def _validate_category(category: Any) -> str:
+    cat = _check_text(category, "category", max_chars=64)
+    if cat != category:
+        raise FederationError("category 含多余空白")
+    if "*" in cat or "?" in cat:
+        raise FederationError("category 不得含通配符（须精确匹配）")
+    return cat
+
+
+def _validate_whitelist_entry(entry: Any) -> dict:
+    """白名单条目全验并返回规范化副本（F07 直构造/篡改防线）。"""
+    _exact_keys(entry, _WHITELIST_ENTRY_KEYS, "记忆共享白名单条目")
+    instance_id = _check_instance_id(entry.get("instance_id"))
+    namespace = _validate_namespace(entry.get("namespace"))
+    categories = entry.get("categories")
+    if categories is not None:
+        if not isinstance(categories, (list, tuple)) \
+                or isinstance(categories, str) or not categories:
+            raise FederationError("categories 必须是非空列表")
+        if len(categories) > 32:
+            raise FederationError("categories 数量超限")
+        cats = [_validate_category(c) for c in categories]
+        for cat in cats:
+            _reject_secret_text(cat, "categories")
+        if len(set(cats)) != len(cats):
+            raise FederationError("categories 含重复项")
+        categories = cats
+    expires_at = entry.get("expires_at")
+    if expires_at is not None:
+        _parse_iso(expires_at, "expires_at")
+    return {"instance_id": instance_id, "namespace": namespace,
+            "categories": categories, "expires_at": expires_at}
+
+
 @dataclass
 class MemorySharePolicy:
     """跨实例记忆共享策略：默认不共享，显式白名单才放行。
 
     whitelist 条目：{instance_id, namespace, categories(可选),
-    expires_at(可选)}。角色私有命名空间（非 shared）须条目精确
-    命中才共享；含疑似密钥的条目永远剔除。
+    expires_at(可选)}，直构造与事后篡改都校验（F07），实例/
+    命名空间/category 一律精确匹配（子串不算命中）。
     """
 
     whitelist: list[dict] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        self.whitelist = self._validated_entries(self.whitelist)
+
+    @staticmethod
+    def _validated_entries(whitelist: Any) -> list[dict]:
+        if not isinstance(whitelist, (list, tuple)):
+            raise FederationError("whitelist 必须是列表")
+        if len(whitelist) > 256:
+            raise FederationError("whitelist 条目数量超限")
+        entries = [_validate_whitelist_entry(e) for e in whitelist]
+        unique: list[dict] = []
+        for entry in entries:
+            if entry not in unique:
+                unique.append(entry)
+        return unique
+
     def allow(self, instance_id: str, namespace: str,
               categories: Any = None,
               expires_at: str | None = None) -> None:
-        _check_instance_id(instance_id)
-        ns = _check_text(namespace, "namespace")
-        if len(ns) > 64:
-            raise FederationError("namespace 超过 64 字上限")
-        cats = None
-        if categories is not None:
-            if not isinstance(categories, (list, tuple)) or not categories:
-                raise FederationError("categories 必须是非空列表")
-            cats = [_check_text(c, "categories") for c in categories]
-        if expires_at is not None:
-            _parse_iso(expires_at, "expires_at")
-        entry = {"instance_id": instance_id, "namespace": ns,
-                 "categories": cats, "expires_at": expires_at}
-        if entry not in self.whitelist:
-            self.whitelist.append(entry)
+        entry = _validate_whitelist_entry({
+            "instance_id": instance_id, "namespace": namespace,
+            "categories": categories, "expires_at": expires_at})
+        current = self._validated_entries(self.whitelist)
+        if entry not in current:
+            current.append(entry)
+        self.whitelist = current
 
     def _match(self, instance_id: str, namespace: str,
                moment: datetime) -> dict | None:
-        for entry in self.whitelist:
+        for entry in self._validated_entries(self.whitelist):
             if entry["instance_id"] != instance_id:
                 continue
             if entry["namespace"] != namespace:
@@ -541,24 +1184,44 @@ class MemorySharePolicy:
     def evaluate(self, instance_id: str, namespace: str,
                  *, now: datetime | None = None) -> dict:
         _check_instance_id(instance_id)
-        entry = self._match(instance_id, namespace, now or _now())
+        ns = _validate_namespace(namespace)
+        entry = self._match(instance_id, ns, _moment(now))
         if entry is None:
             return {"allowed": False,
                     "reason": "默认不共享：白名单无此实例+命名空间"}
+        cats = entry.get("categories")
         return {"allowed": True, "reason": "命中显式白名单",
-                "categories": entry.get("categories")}
+                "categories": list(cats) if cats is not None else None}
 
     def export_package(self, identity: InstanceIdentity, *,
                        to_instance: str, namespace: str,
                        items: Any,
-                       now: datetime | None = None) -> dict:
-        """按策略导出记忆包；未命中白名单整包拒绝（零条目）。"""
-        moment = now or _now()
-        verdict = self.evaluate(to_instance, namespace, now=moment)
+                       now: datetime | None = None,
+                       ttl_seconds: int = 24 * 3600) -> dict:
+        """按策略导出记忆包；未命中白名单整包拒绝（零条目）。
+
+        疑似密钥条目剔除（text/category/namespace 全扫），敏感
+        category 未显式白名单剔除，整包复扫命中则整包拒绝。
+        包带 share_id 与 expires_at，可用 verify_share_package 验。
+        """
+        if not isinstance(identity, InstanceIdentity):
+            raise FederationError("identity 必须是 InstanceIdentity")
+        _check_instance_id(to_instance, "to_instance")
+        if to_instance == identity.instance_id:
+            raise FederationError("共享收件人不能是本实例")
+        ns = _validate_namespace(namespace)
+        _validate_ttl(ttl_seconds, "共享包")
+        moment = _moment(now)
+        verdict = self.evaluate(to_instance, ns, now=moment)
         if not verdict["allowed"]:
-            return {"kind": "memory_share_package", "allowed": False,
+            return {"schema_version": SCHEMA_VERSION,
+                    "kind": "memory_share_package", "allowed": False,
                     "reason": verdict["reason"], "items": [],
-                    "to_instance": to_instance, "namespace": namespace}
+                    "from_instance": identity.instance_id,
+                    "to_instance": to_instance, "namespace": ns,
+                    "issued_at": _iso(moment),
+                    "expires_at": _iso(
+                        moment + timedelta(seconds=ttl_seconds))}
         if not isinstance(items, (list, tuple)):
             raise FederationError("items 必须是列表")
         if len(items) > MAX_SHARE_ITEMS:
@@ -566,37 +1229,162 @@ class MemorySharePolicy:
         allowed_cats = verdict.get("categories")
         kept, dropped = [], 0
         for item in items:
-            if not isinstance(item, dict):
-                raise FederationError("共享条目必须是对象")
-            text = _check_text(item.get("text", ""), "text",
-                               required=False)
-            category = item.get("category", "")
-            if allowed_cats is not None and category not in allowed_cats:
+            if not isinstance(item, dict) \
+                    or not set(item.keys()) <= _SHARE_ITEM_KEYS \
+                    or not {"text", "category"} <= set(item.keys()):
+                raise FederationError(
+                    "共享条目字段不合法（仅 text/category/namespace）")
+            text = _check_text(item.get("text"), "text",
+                               required=False, allow_newline=True)
+            category = _validate_category(item.get("category"))
+            if "namespace" in item and item["namespace"] != ns:
                 dropped += 1
                 continue
-            if _SECRET_LIKE_RE.search(text):
+            if not text:
+                dropped += 1
+                continue
+            if allowed_cats is not None \
+                    and category not in allowed_cats:
+                dropped += 1
+                continue
+            if allowed_cats is None and any(
+                    marker in category.lower()
+                    for marker in _SENSITIVE_CATEGORIES):
+                dropped += 1
+                continue
+            if _contains_secret(text) or _contains_secret(category):
                 dropped += 1
                 continue
             kept.append({"text": text, "category": category,
-                         "namespace": namespace})
+                         "namespace": ns})
         body = {
             "schema_version": SCHEMA_VERSION,
             "kind": "memory_share_package",
             "allowed": True,
+            "share_id": "pkg-" + secrets.token_hex(16),
             "from_instance": identity.instance_id,
             "to_instance": to_instance,
-            "namespace": namespace,
+            "namespace": ns,
             "items": kept,
             "dropped": dropped,
             "issued_at": _iso(moment),
+            "expires_at": _iso(moment + timedelta(seconds=ttl_seconds)),
         }
+        _rescan_share_body(body)
         return {**body, "digest": _digest(body),
                 "signature": identity.sign(body)}
+
+
+def _rescan_share_body(body: dict) -> None:
+    """整包复扫（F04）：防密钥拆分到多条目/多字段拼接绕过。"""
+    items = body.get("items", [])
+    candidates = [
+        _canonical(body).decode("utf-8"),
+        "".join(item.get("text", "") for item in items),
+        "".join(item.get("category", "") for item in items),
+        "".join(item.get("text", "") + item.get("category", "")
+                for item in items),
+    ]
+    if any(_contains_secret(candidate) for candidate in candidates):
+        raise FederationError("共享包整包复扫发现疑似密钥，整包拒绝")
+
+
+def verify_share_package(package: Any, *,
+                         identity: InstanceIdentity | None = None,
+                         local_instance_id: str | None = None,
+                         expected_namespace: str | None = None,
+                         now: datetime | None = None,
+                         seen_packages: set | None = None) -> dict:
+    """共享包全验（F10）：严 schema/过期/条目复扫/自验签名。
+
+    无有效自验签名 ok=False；seen_packages 可选防重放（仅登记
+    签名核验通过的包）。allowed=True 只是导出方策略结论，
+    不等于可信，导入仍须本地确认。
+    """
+    seen = _check_seen_registry(seen_packages, "seen_packages")
+    _exact_keys(package, _SHARE_PACKAGE_KEYS, "记忆共享包")
+    _check_schema_kind(package, "memory_share_package", "记忆共享包")
+    if package.get("allowed") is not True:
+        raise FederationError("共享包 allowed 不是 True，拒绝导入")
+    share_id = package.get("share_id")
+    if not isinstance(share_id, str) or not _SHARE_ID_RE.match(share_id):
+        raise FederationError("share_id 格式不合法")
+    from_instance = _check_instance_id(package.get("from_instance"),
+                                       "from_instance")
+    to_instance = _check_instance_id(package.get("to_instance"),
+                                     "to_instance")
+    if from_instance == to_instance:
+        raise FederationError("共享包收发双方不能相同")
+    if local_instance_id is not None:
+        _check_instance_id(local_instance_id, "local_instance_id")
+        if to_instance != local_instance_id:
+            raise FederationError("共享包收件人不是本实例")
+    namespace = _validate_namespace(package.get("namespace"))
+    if expected_namespace is not None \
+            and namespace != _validate_namespace(expected_namespace):
+        raise FederationError("共享包命名空间与预期不匹配")
+    items = package.get("items")
+    if type(items) is not list or len(items) > MAX_SHARE_ITEMS:
+        raise FederationError("共享包 items 不合法")
+    for item in items:
+        _exact_keys(item, _SHARE_ITEM_KEYS, "共享条目")
+        text = _check_text(item.get("text"), "text",
+                           allow_newline=True)
+        if text != item.get("text"):
+            raise FederationError("共享条目 text 含多余空白")
+        category = _validate_category(item.get("category"))
+        if item.get("namespace") != namespace:
+            raise FederationError("共享条目命名空间与包不一致")
+        if _contains_secret(text) or _contains_secret(category):
+            raise FederationError("共享包含疑似密钥条目，整包拒绝")
+    dropped = package.get("dropped")
+    if type(dropped) is not int or not 0 <= dropped <= MAX_SHARE_ITEMS:
+        raise FederationError("共享包 dropped 不合法")
+    _validate_window(package.get("issued_at"),
+                     package.get("expires_at"),
+                     now=_moment(now), label="记忆共享包")
+    body = _body_of(package)
+    _check_digest_field(package, body, "记忆共享包")
+    _rescan_share_body(body)
+    verified, reason = _signature_verdict(
+        body, package.get("signature"), identity, from_instance)
+    if verified and seen is not None:
+        key = f"{from_instance}:{share_id}"
+        if key in seen:
+            return {"ok": False, "signature_verified": True,
+                    "from_instance": from_instance,
+                    "to_instance": to_instance,
+                    "namespace": namespace,
+                    "item_count": len(items),
+                    "reason": "共享包重放（share_id 已见）"}
+        seen.add(key)
+    result = {"ok": verified, "signature_verified": verified,
+              "from_instance": from_instance,
+              "to_instance": to_instance, "namespace": namespace,
+              "item_count": len(items), "trust": "untrusted",
+              "note": "包完整不等于可信；导入须本地确认"}
+    if not verified:
+        result["reason"] = reason
+    return result
+
+
+# 语义别名：与 verify_advertisement/verify_receipt 命名对齐。
+verify_memory_share_package = verify_share_package
 
 
 def federation_status(identity: InstanceIdentity | None = None,
                       trust: TrustRegistry | None = None,
                       policy: MemorySharePolicy | None = None) -> dict:
+    if identity is not None \
+            and not isinstance(identity, InstanceIdentity):
+        raise FederationError("identity 必须是 InstanceIdentity")
+    if trust is not None and not isinstance(trust, TrustRegistry):
+        raise FederationError("trust 必须是 TrustRegistry")
+    if policy is not None \
+            and not isinstance(policy, MemorySharePolicy):
+        raise FederationError("policy 必须是 MemorySharePolicy")
+    registry = trust or TrustRegistry()
+    share_policy = policy or MemorySharePolicy()
     return {
         "enabled": False,
         "network_service": "not_started",
@@ -605,10 +1393,15 @@ def federation_status(identity: InstanceIdentity | None = None,
         "delegable_capabilities": sorted(DELEGABLE_CAPABILITIES),
         "never_delegable": sorted(NEVER_DELEGABLE),
         "trust_default": "untrusted",
-        "trust_levels": (trust or TrustRegistry()).to_dict()["levels"],
+        "trust_levels": registry.to_dict()["levels"],
         "memory_sharing_default": "deny",
         "memory_whitelist_entries": len(
-            (policy or MemorySharePolicy()).whitelist),
+            share_policy._validated_entries(share_policy.whitelist)),
+        "signature_scheme": "hmac-sha256-local-only",
+        "asymmetric_signature_verified": False,
+        "delegation_decision_ceiling": "needs_confirmation",
+        "evaluate_never_acceptable": True,
         "note": "离线骨架：不联网、不监听；外部实例默认不信任，"
-                "记忆默认不共享，委托永不构成授权",
+                "记忆默认不共享，委托永不构成授权；HMAC 无法核验"
+                "对端签名，受理永不 acceptable，一律人工确认",
     }

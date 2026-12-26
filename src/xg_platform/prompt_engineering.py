@@ -279,7 +279,10 @@ def _validate(value: Any, schema: Mapping, path: str,
         if schema.get("additionalProperties") is False:
             for key in value:
                 if key not in properties:
-                    errors.append(f"{path}.{key}: unexpected property")
+                    # 绝不回显模型控制的键名：错误清单会被修复重试
+                    # 回喂提示词，键名可携带控制字符/注入指令
+                    # （二阶注入）。只报位置与事实，不报键名本身。
+                    errors.append(f"{path}: unexpected property")
         for key, subschema in properties.items():
             if key in value:
                 _validate(value[key], subschema, f"{path}.{key}", errors)
@@ -323,6 +326,22 @@ def _repair_candidates(text: str) -> list[str]:
     return seen[:6]
 
 
+_UNSAFE_ERROR_CHARS = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f"
+    "\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def _sanitize_errors(errors: list[str]) -> list[str]:
+    """错误清单净化：它会被回喂提示词/日志，不得携带模型控制的
+    控制/bidi/零宽字符，也不得无界膨胀。"""
+    cleaned: list[str] = []
+    for error in errors[:20]:
+        text = _UNSAFE_ERROR_CHARS.sub("", str(error))[:200]
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned or ["unparseable output"]
+
+
 def parse_structured_output(text: str, schema: Mapping) -> dict:
     """解析并校验模型结构化输出；修复失败抛 OutputValidationError。"""
     if not isinstance(text, str) or not text.strip():
@@ -341,8 +360,7 @@ def parse_structured_output(text: str, schema: Mapping) -> dict:
         if not errors:
             return value
         parse_errors.extend(errors)
-    raise OutputValidationError(
-        list(dict.fromkeys(parse_errors)) or ["unparseable output"])
+    raise OutputValidationError(_sanitize_errors(parse_errors))
 
 
 @dataclass
@@ -374,10 +392,12 @@ def call_with_repair(caller: Callable[[str], str], prompt: str,
             return StructuredResult(
                 value=value, attempts=attempt, errors=errors)
         except OutputValidationError as exc:
-            errors = exc.errors
+            # 回喂前再净化一次：错误文本进提示词，不得成为
+            # 模型上一轮输出的二阶注入通道。
+            errors = _sanitize_errors(exc.errors)
             current = (
                 prompt + instruction
                 + "\n\n上一次输出不合格，错误："
                 + "；".join(errors)
                 + "\n请修正后只输出 JSON 对象。")
-    raise OutputValidationError(errors)
+    raise OutputValidationError(_sanitize_errors(errors))
