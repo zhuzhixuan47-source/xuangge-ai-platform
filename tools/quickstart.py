@@ -50,6 +50,8 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\data_pipeline.py quality data\\imports\\input.csv",
          "数据管道质量评分（清洗/质量门）"),
         ("py tools\\documents.py parse README.md", "解析文档结构"),
+        ("py tools\\multimodal.py status",
+         "语音/多模态状态（转写解析/播报稿/OCR 默认禁用）"),
         ("py tools\\evaluate.py", "智能体能力评估与复盘"),
     )),
     ("安全与运维", (

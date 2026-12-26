@@ -31,6 +31,7 @@ REQUIRED_TOOLS = (
     "knowledge.py", "documents.py", "evaluate.py", "platform_status.py",
     "model.py", "benchmark.py", "doctor.py", "export_package.py",
     "quant_research.py", "data_pipeline.py", "acceptance.py",
+    "multimodal.py",
 )
 
 
