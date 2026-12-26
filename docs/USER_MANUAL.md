@@ -131,12 +131,23 @@ py tools\goals.py create --title 项目巡检 --description "查看项目结构�
 py tools\goals.py list
 py tools\goals.py run <goal_id>
 py tools\goals.py status <goal_id>
+py tools\goals.py plan <goal_id>
+py tools\goals.py templates
 ```
 
 - 有步数和模拟成本双预算硬上限，超了自动停并报告，不会无限跑。
 - 验收标记没在产出里出现 = 验收失败，不算完成、不沉淀记忆。
 - 进程被杀遗留的 running 目标：`py tools\goals.py recover` 回收标记，
   结果未知绝不自动重放。
+- 自主性深化（run 默认开启，`--no-autonomy` 关闭）：复杂目标自动拆
+  子目标树（顺序组串行、枚举组并行，叶子带依赖），步数/成本预算按
+  复杂度分配到叶子，验收标准分派到相关叶子；`plan` 可先预览不执行。
+- 每步产出自检打分（完整性+一致性）：低分自动换策略重试
+  （细化表述→换方式，有界且照常扣预算），仍不达标则失败上报；
+  被安全门拦截的步骤不自检重试、绝不洗白。
+- 经验复用：目标完成且审计 PASS 后成功路径沉淀为模板
+  （`templates` 查看）；相似新目标自动复用历史成功路径
+  （预算/验收按新目标重算，含写/交易意图的模板拒绝复用）。
 
 ## 7. 任务队列（queue）
 
@@ -335,7 +346,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 仪表盘 | `py tools\dashboard.py` → 打开 `data\dashboard.html` |
 | 技能 | `py tools\skills.py list\|show\|run\|catalog\|search\|install-local\|enable\|disable` |
 | 多智能体协作 | `py tools\collaboration.py roles\|route\|pipeline\|memory` |
-| 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover` |
+| 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover\|plan\|templates` |
 | 任务队列 | `py tools\queue.py submit\|list\|status\|cancel\|tick` |
 | 自动化规则 | `py tools\rules.py list\|add\|enable\|disable\|remove\|tick` |
 | 插件 | `py tools\plugins.py list\|show\|enable\|disable` |

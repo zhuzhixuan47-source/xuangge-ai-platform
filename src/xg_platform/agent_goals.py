@@ -26,6 +26,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 
+from .agent_autonomy import (
+    DEFAULT_SIMILARITY_THRESHOLD, ExperienceTemplateStore,
+    GoalPlan, HierarchicalGoalPlanner, StepSelfChecker,
+    apply_strategy)
 from .observability import AlertStore
 
 GOAL_PENDING = "pending"
@@ -108,6 +112,10 @@ class GoalRunResult:
     summary: str
     stored_memory_id: str | None = None
     review_id: str | None = None
+    plan_source: str = "decomposed"
+    reused_from: str | None = None
+    template_id: str | None = None
+    self_check_scores: tuple[float, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -118,6 +126,10 @@ class GoalRunResult:
             "summary": self.summary,
             "stored_memory_id": self.stored_memory_id,
             "review_id": self.review_id,
+            "plan_source": self.plan_source,
+            "reused_from": self.reused_from,
+            "template_id": self.template_id,
+            "self_check_scores": list(self.self_check_scores),
         }
 
 
@@ -462,9 +474,19 @@ class GoalRunner:
                  reviewer: Reviewer | None = None,
                  memory: Any = None,
                  max_adjust_retries: int = 1,
-                 improvement: Any = None):
+                 improvement: Any = None,
+                 autonomy: bool = False,
+                 self_checker: StepSelfChecker | None = None,
+                 experience_store: ExperienceTemplateStore | None = None,
+                 max_self_check_retries: int = 2,
+                 similarity_threshold: float =
+                 DEFAULT_SIMILARITY_THRESHOLD):
         if not 0 <= max_adjust_retries <= 3:
             raise GoalError("max_adjust_retries must be within [0, 3]")
+        if type(max_self_check_retries) is not int \
+                or not 0 <= max_self_check_retries <= 3:
+            raise GoalError(
+                "max_self_check_retries must be within [0, 3]")
         self.store = store
         self.executor = executor
         self.planner = planner or MockGoalPlanner()
@@ -472,6 +494,31 @@ class GoalRunner:
         self.memory = memory
         self.max_adjust_retries = max_adjust_retries
         self.improvement = improvement
+        # 自主性深化（自规划树/自检/经验复用）：显式开启，
+        # CLI 默认开启；开启不改变预算/验收/安全门。
+        self.autonomy = bool(autonomy)
+        self.self_checker = self_checker or (
+            StepSelfChecker() if self.autonomy else None)
+        self.experience_store = experience_store or (
+            ExperienceTemplateStore(store.db_path)
+            if self.autonomy else None)
+        self.max_self_check_retries = max_self_check_retries
+        self.similarity_threshold = similarity_threshold
+        self.last_plan: GoalPlan | None = None
+
+    def build_plan(self, goal: Goal) -> GoalPlan:
+        """自规划：先检索相似成功路径复用，否则自分解子目标树。"""
+        if self.experience_store is not None:
+            try:
+                self.experience_store.seed_from_completed_goals(
+                    self.store)
+                reused = self.experience_store.plan_for_goal(
+                    goal, threshold=self.similarity_threshold)
+            except Exception:
+                reused = None  # 经验层故障回退自分解，不拖垮目标
+            if reused is not None:
+                return reused
+        return HierarchicalGoalPlanner().plan(goal)
 
     def run(self, goal_id: str) -> GoalRunResult:
         goal = self.store.get(goal_id)
@@ -480,12 +527,22 @@ class GoalRunner:
         if goal.status not in GOAL_RERUNNABLE:
             raise GoalError(
                 f"goal {goal_id} status {goal.status} cannot run")
-        tasks = self.planner.decompose(goal)
+        plan: GoalPlan | None = None
+        leaf_acceptance: list[tuple[str, ...]] = []
+        if self.autonomy:
+            plan = self.build_plan(goal)
+            self.last_plan = plan
+            ordered = plan.execution_order()
+            tasks = tuple(leaf.task for leaf in ordered)
+            leaf_acceptance = [leaf.acceptance for leaf in ordered]
+        else:
+            tasks = self.planner.decompose(goal)
         max_cost = Decimal(goal.max_cost_usd)
         steps_used = 0
         cost_used = Decimal("0")
         decisions: list[str] = []
         outputs: list[str] = []
+        self_check_scores: list[float] = []
         if not self.store.claim_run(goal_id):
             raise GoalError(
                 f"goal {goal_id} already running or not rerunnable; "
@@ -494,6 +551,19 @@ class GoalRunner:
             goal_id, "goal_run_started",
             f"tasks={len(tasks)} max_steps={goal.max_steps} "
             f"max_cost_usd={max_cost}")
+        if plan is not None:
+            self.store.audit(
+                goal_id, "goal_plan",
+                f"source={plan.source} reused_from={plan.reused_from} "
+                f"similarity={plan.similarity} "
+                f"leaves={len(tasks)} "
+                f"budget_feasible={plan.budget_feasible} "
+                + "; ".join(
+                    f"{leaf.subgoal_id}:{leaf.task[:40]}"
+                    f"[steps={leaf.budget_steps},"
+                    f"cost={leaf.budget_cost_usd},"
+                    f"deps={','.join(leaf.depends_on) or '-'}]"
+                    for leaf in plan.execution_order()))
 
         def finish(status: str, verdict: str | None,
                    summary: str) -> GoalRunResult:
@@ -506,6 +576,22 @@ class GoalRunner:
                     tags=["goal", "experience"], importance=0.8,
                     source=f"goal:{goal_id}")
                 stored_id = stored.memory_id
+            template_id = None
+            if status == GOAL_COMPLETED and plan is not None \
+                    and self.experience_store is not None:
+                try:
+                    template = self.experience_store.record(
+                        title=goal.title,
+                        description=goal.description, plan=plan,
+                        source_goal_id=goal_id,
+                        steps_used=steps_used)
+                    template_id = template.template_id
+                    self.store.audit(
+                        goal_id, "goal_template_recorded",
+                        f"template={template_id} "
+                        f"leaves={len(template.leaf_tasks)}")
+                except Exception:
+                    pass  # 模板沉淀失败不拖垮完成判定，审计仍在
             self.store.update(
                 goal_id, status=status, steps_used=steps_used,
                 cost_used_usd=str(cost_used), verdict=verdict,
@@ -536,10 +622,16 @@ class GoalRunner:
                 goal_id=goal_id, status=status, verdict=verdict,
                 steps_used=steps_used, cost_used_usd=str(cost_used),
                 decisions=tuple(decisions), summary=summary,
-                stored_memory_id=stored_id, review_id=review_id)
+                stored_memory_id=stored_id, review_id=review_id,
+                plan_source=plan.source if plan else "decomposed",
+                reused_from=plan.reused_from if plan else None,
+                template_id=template_id,
+                self_check_scores=tuple(self_check_scores))
 
         for index, task in enumerate(tasks):
             attempt = 0
+            adjust_used = 0
+            self_check_used = 0
             current_task = task
             while True:
                 # 预算硬上限：执行前检查，超限自动停并上报。
@@ -577,11 +669,41 @@ class GoalRunner:
                     step_cost = STEP_COST_FLOOR
                 cost_used += step_cost
                 succeeded = result.status == "completed"
+                self_check = None
+                if succeeded and self.self_checker is not None:
+                    self_check = self.self_checker.evaluate(
+                        task=task, status=result.status,
+                        output=result.output or "",
+                        summary=result.summary,
+                        audit_id=result.audit_id,
+                        acceptance=(leaf_acceptance[index]
+                                    if index < len(leaf_acceptance)
+                                    else ()),
+                        previous_outputs=outputs,
+                        attempt=self_check_used + 1)
+                    self_check_scores.append(self_check.score)
+                    self.store.audit(
+                        goal_id, "goal_self_check",
+                        f"step={index} attempt={attempt} "
+                        f"score={self_check.score:.3f} "
+                        f"completeness={self_check.completeness:.3f} "
+                        f"consistency={self_check.consistency:.3f} "
+                        f"passed={self_check.passed} "
+                        f"issues={'/'.join(self_check.issues)[:300]}")
+                    if not self_check.passed:
+                        succeeded = False
                 if succeeded:
                     decision = "continue" if index < len(tasks) - 1 \
                         else "evaluate"
                     outputs.append(result.output or "")
-                elif attempt <= self.max_adjust_retries:
+                elif self_check is not None and not self_check.passed \
+                        and self_check.strategy is not None \
+                        and self_check_used \
+                        < self.max_self_check_retries:
+                    decision = f"self_check_retry:{self_check.strategy}"
+                elif self_check is not None and not self_check.passed:
+                    decision = "fail:self_check"
+                elif adjust_used < self.max_adjust_retries:
                     decision = "adjust"
                 else:
                     decision = "fail:step_failed"
@@ -601,14 +723,24 @@ class GoalRunner:
                                   cost_used_usd=str(cost_used))
                 if succeeded:
                     break
+                if decision.startswith("self_check_retry:"):
+                    # 自检低分：换策略重试（有界，预算照常扣）。
+                    self_check_used += 1
+                    current_task = apply_strategy(
+                        task, decision.split(":", 1)[1])
+                    continue
                 if decision == "adjust":
                     # 调整：换更具体的表述重试同一步（Mock 策略）。
+                    adjust_used += 1
                     current_task = f"查看项目结构并完成：{task}"
                     continue
+                reason = ("自检低分换策略重试后仍不达标"
+                          if decision == "fail:self_check"
+                          else "调整重试后仍失败")
                 return finish(
                     GOAL_FAILED, None,
                     f"子任务 {index + 1}/{len(tasks)}「{task[:80]}」"
-                    f"调整重试后仍失败（{result.summary[:200]}），"
+                    f"{reason}（{result.summary[:200]}），"
                     f"已停止并上报。")
             if cost_used > max_cost:
                 decisions.append("fail:budget_cost")

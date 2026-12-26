@@ -245,3 +245,9 @@
 - 多品种组合回测 `run_portfolio_backtest`：等权 / 逆波动率风险平价权重，权重只用尾随窗口计算（无未来数据泄漏），定期调仓收手续费+滑点；波动率目标仓位 `volatility_target_weight` 缩放总敞口（余量留现金、永不加杠杆）、凯利上限 `kelly_fraction`（分数凯利封顶、负期望归零）限制单品种权重；组合回撤熔断 `drawdown_breaker_pct` 触发后清仓到现金并永久停机留痕（模拟）。
 - 策略报告增强：月度收益表 `monthly_returns`、滚动夏普 `rolling_sharpe`、对数收益相关性矩阵 `correlation_matrix`，组合结果含各品种买入持有参考行；全部标注「模拟结果，非实盘、非投资建议」。
 - CLI `py tools\quant_research.py resample|portfolio|sizing`（UTF-8）：`--sample` 合成 BTC+ETH 或 `--files` 本地已下载公开 K 线 JSON；手册/quickstart 命令目录已同步。安全边界不变：不连 OKX、不发真实请求、模拟未经实盘验证，实盘仍需 Cameron 单独批准+风险限额+熔断+永不提币。
+
+## 智能体自主性深化：自规划+自检+经验复用（2026-12-26，零成本、智能体主线）
+- 新增 `agent_autonomy` 模块（全离线规则/Mock）：`HierarchicalGoalPlanner` 把复杂目标拆子目标树——顶层顺序连接词分组串行依赖、组内枚举连接词拆并行叶子（省略动词自动继承，如「查看A和B」→查看B），叶子带依赖/复杂度权重，步数与成本预算按权重分配（总和不超目标预算，叶子多于步数预算明确标记不可行不截断），验收标准分派到相关叶子；计划校验查重复 id/深度/依赖环/预算超分配。
+- 执行自检 `StepSelfChecker`：每步产出完整性（产出信息量/摘要/审计 id/验收标记）+ 一致性（与成功状态矛盾措辞、与上一步雷同）打分，低分按策略阶梯换策略重试（refine 细化表述 → alternate 换方式，默认最多 2 次、硬顶 3，照常扣步数/成本预算），仍不达标失败上报；失败/被安全门拦截步骤自检直接不通过且不给策略，永不洗白状态。
+- 经验复用 `ExperienceTemplateStore`（`goal_plan_templates` 表，与目标同库）：目标完成且审计 PASS 后成功叶子路径沉淀为模板，历史已完成目标可幂等导入；新目标用本地 TF-IDF 语义检索相似成功路径（阈值 0.30），命中复用叶子序列、预算与验收按新目标重算；含写/交易意图叶子的模板拒绝复用回退自分解，经验永不构成授权。
+- 接入：`GoalRunner(autonomy=True)` 开启（计划/自检/模板审计事件 `goal_plan`/`goal_self_check`/`goal_template_recorded`，结果带 plan_source/reused_from/template_id/self_check_scores）；CLI `py tools\goals.py run` 默认开启（`--no-autonomy` 关闭）、新增 `plan <goal_id>` 预览子目标树与 `templates` 模板列表。安全边界不变：不启动 Listener/SCM、不发真实请求、预算硬上限与审计验收不变、执行仍走写意图拦截/ticket/审批门。

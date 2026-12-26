@@ -7,6 +7,11 @@
   py tools/goals.py status <goal_id>
   py tools/goals.py recover [--stale-seconds 3600]
       回收进程中断遗留的 running 目标（结果未知，不自动重放）
+  py tools/goals.py plan <goal_id>   预览子目标树/依赖/预算分配
+      （含相似成功路径复用判定，不执行）
+  py tools/goals.py templates        成功路径模板库列表
+run 默认开启自主性深化：子目标树自规划、每步产出自检低分
+换策略重试（有界）、相似成功路径复用；--no-autonomy 关闭。
 run 走 AgentChatService（分解/只读执行/审计/记忆），步数与成本
 预算硬上限，超限自动停并上报；不启动 Listener/SCM，不发真实请求。
 """
@@ -20,6 +25,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from xg_platform.agent_autonomy import (  # noqa: E402
+    AutonomyError, ExperienceTemplateStore)
 from xg_platform.agent_goals import (  # noqa: E402
     GoalError, GoalRunner, GoalStore, StepResult)
 
@@ -66,6 +73,13 @@ def main(argv: list[str] | None = None) -> int:
                      help="重跑时调整步数预算")
     run.add_argument("--max-cost", default=None,
                      help="重跑时调整成本预算")
+    run.add_argument("--no-autonomy", action="store_true",
+                     help="关闭自规划树/自检/经验复用（旧口径）")
+    plan_parser = sub.add_parser("plan")
+    plan_parser.add_argument("goal_id")
+    plan_parser.add_argument("--json", action="store_true")
+    templates_parser = sub.add_parser("templates")
+    templates_parser.add_argument("--json", action="store_true")
     status = sub.add_parser("status")
     status.add_argument("goal_id")
     status.add_argument("--json", action="store_true")
@@ -136,6 +150,34 @@ def main(argv: list[str] | None = None) -> int:
                           " → failed（结果未知，未自动重放，"
                           "确认后可 run 重跑）")
             return 0
+        if args.command == "plan":
+            goal = store.get(args.goal_id)
+            if goal is None:
+                print(f"未知目标 {args.goal_id!r}，用 list 查看。")
+                return 2
+            runner = GoalRunner(
+                store, lambda *_a: StepResult(status="failed"),
+                autonomy=True)
+            plan = runner.build_plan(goal)
+            if args.json:
+                print(json.dumps(plan.to_dict(), ensure_ascii=False))
+            else:
+                print(plan.render_tree())
+            return 0
+        if args.command == "templates":
+            templates = ExperienceTemplateStore(
+                data_dir / "agent_state.sqlite3").list()
+            if args.json:
+                print(json.dumps([t.to_dict() for t in templates],
+                                 ensure_ascii=False))
+            elif not templates:
+                print("暂无成功路径模板（目标完成审计 PASS 后沉淀）。")
+            else:
+                for template in templates:
+                    print(f"{template.template_id}\t{template.title}"
+                          f"\t{len(template.leaf_tasks)} 步"
+                          f"\t源目标 {template.source_goal_id}")
+            return 0
         # run
         goal = store.get(args.goal_id)
         if goal is None:
@@ -161,7 +203,8 @@ def main(argv: list[str] | None = None) -> int:
                 audit_id=reply.audit_id)
 
         runner = GoalRunner(store, executor, memory=service.memory,
-                            improvement=service.improvement)
+                            improvement=service.improvement,
+                            autonomy=not args.no_autonomy)
         result = runner.run(args.goal_id)
         if args.json:
             print(json.dumps(result.to_dict(), ensure_ascii=False))
@@ -172,9 +215,15 @@ def main(argv: list[str] | None = None) -> int:
                   + f" · {result.steps_used} 步 · 模拟成本 "
                     f"{result.cost_used_usd} USD")
             print(f"决策链：{' → '.join(result.decisions)}")
+            if runner.last_plan is not None:
+                print(runner.last_plan.render_tree())
+            if result.self_check_scores:
+                print("自检分：" + ", ".join(
+                    f"{score:.2f}"
+                    for score in result.self_check_scores))
             print(result.summary)
         return 0 if result.status == "completed" else 1
-    except GoalError as exc:
+    except (GoalError, AutonomyError) as exc:
         print(f"目标错误：{exc}")
         return 2
 
