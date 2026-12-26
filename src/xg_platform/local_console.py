@@ -420,6 +420,45 @@ animation:pulse 1.8s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
 .view-title{font-size:20px;font-weight:800;margin:8px 2px 4px}
 footer{color:var(--dim);font-size:12px;text-align:center;margin-top:16px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+.chip{border:1px solid rgba(0,183,255,.5);background:rgba(0,183,255,.12);
+color:var(--ink);border-radius:999px;padding:8px 16px;font-size:14px;cursor:pointer}
+.chip:active{transform:scale(.97)}
+.chat-card{border:1px solid var(--line);border-radius:14px;padding:12px 14px;
+margin-top:12px;background:rgba(3,10,28,.55)}
+.chat-card .q{font-weight:700;margin-bottom:6px}
+.chat-card .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.chat-card pre{margin:8px 0 0;max-height:320px}
+.typing-caret{display:inline-block;width:8px;height:15px;background:var(--cyan);
+vertical-align:-2px;animation:pulse .8s steps(1) infinite}
+.wb-tools{display:flex;gap:8px;margin:10px 0;flex-wrap:wrap}
+.wb-tools input{flex:1;min-width:160px;background:rgba(3,10,28,.85);
+color:var(--ink);border:1px solid rgba(0,183,255,.45);border-radius:999px;
+padding:10px 16px;font-size:14px}
+.card h2 .fold{margin-left:auto;background:none;border:0;color:var(--dim);
+font-size:15px;cursor:pointer;padding:2px 6px}
+.card.folded>*:not(h2){display:none}
+.card.hidden-by-search{display:none}
+.alert-flow{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:999px;overflow:hidden}
+.seg button{background:none;border:0;color:var(--dim);padding:8px 16px;
+font-size:14px;cursor:pointer}
+.seg button.active{background:rgba(0,183,255,.25);color:var(--ink);font-weight:700}
+.set-row{display:flex;align-items:center;gap:10px;padding:10px 0;
+border-top:1px solid rgba(143,168,200,.16);font-size:14.5px}
+.set-row:first-of-type{border-top:0}
+.set-row .grow{flex:1}
+html[data-theme="light"]{color-scheme:light;--ink:#0a2547;--dim:#4d6a8f;
+--card:rgba(255,255,255,.88);--line:rgba(10,110,200,.3)}
+html[data-theme="light"] body{background:radial-gradient(700px 420px at 50% -8%,rgba(0,150,255,.22),transparent),linear-gradient(180deg,#eaf5ff,#dbeeff 60%,#cfe6ff)}
+html[data-theme="light"] textarea,html[data-theme="light"] pre,
+html[data-theme="light"] .wb-tools input{background:rgba(255,255,255,.92)}
+html[data-theme="light"] .bottom-nav{background:rgba(240,249,255,.95)}
+html[data-theme="light"] .chat-card{background:rgba(255,255,255,.75)}
+html[data-theme="light"] svg.chart{background:rgba(255,255,255,.65)}
+html[data-font="large"] body{font-size:17px}
+html[data-font="large"] .card h2{font-size:18px}
+html[data-font="large"] table{font-size:14.5px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 </style></head><body><main>
 
@@ -523,6 +562,11 @@ data-anchor="sec-tasks">查看全部 ›</button></h2>
 <p class="dim">本地控制台 · 仅 127.0.0.1 · token 鉴权 · 手动运行
 （非生产 Listener/SCM）· <span id="generated">加载中…</span>
 <button class="act" id="refresh" type="button">刷新</button></p>
+<div class="wb-tools"><input id="wb-search" type="search"
+placeholder="🔍 搜索工作台区块（标题/内容）" aria-label="搜索工作台区块">
+<button class="act" id="wb-expand" type="button">全部展开</button>
+<button class="act" id="wb-collapse" type="button">全部折叠</button></div>
+<p class="dim" id="wb-search-note" hidden></p>
 <section class="kpis" id="kpis"></section>
 <section class="card"><h2><span class="dot"></span> 指标趋势 TRENDS</h2>
 <div id="trends"></div></section>
@@ -549,17 +593,27 @@ data-anchor="sec-tasks">查看全部 ›</button></h2>
 <section class="view" id="view-publish">
 <div class="view-title">智能对话</div>
 <section class="card"><h2>对话 COMMAND</h2>
+<div class="chips" aria-label="快捷指令">
+<button class="chip" type="button" data-quick="项目巡检">🔍 巡检</button>
+<button class="chip" type="button" data-quick="/health">💚 健康</button>
+<button class="chip" type="button" data-quick="生成周报">📋 周报</button>
+<button class="chip" type="button" data-quick="/status">📊 状态</button>
+</div>
 <textarea id="chat-text" placeholder="例如：查看项目结构 / 生成报告 / 查看系统信息（写操作仍走审批门）"></textarea>
 <div class="row"><button class="start-btn" style="width:auto;padding:11px 30px"
 id="chat-send" type="button">发送</button>
 <span class="dim" id="chat-state"></span></div>
-<pre id="chat-out" hidden></pre></section>
+<div id="chat-cards" aria-live="polite"></div></section>
 </section>
 
 <!-- 消息 -->
 <section class="view" id="view-messages">
 <div class="view-title">消息</div>
-<section class="card"><h2>告警 ALERTS</h2><div id="alerts"></div></section>
+<section class="card"><h2>告警 ALERTS</h2>
+<div class="alert-flow"><span class="dim" id="alert-summary">加载中…</span>
+<button class="act" id="ack-all" type="button">全部确认</button>
+<button class="act" id="ack-critical" type="button">仅确认 critical</button></div>
+<div id="alerts"></div></section>
 <section class="card"><h2>待审批 APPROVALS</h2><div id="approvals"></div></section>
 </section>
 
@@ -567,6 +621,17 @@ id="chat-send" type="button">发送</button>
 <section class="view" id="view-mine">
 <div class="view-title">我的</div>
 <section class="card"><h2>平台状态</h2><div id="mine-status"></div></section>
+<section class="card"><h2>外观设置</h2>
+<div class="set-row"><span class="grow">主题</span>
+<span class="seg" id="theme-seg">
+<button type="button" data-theme="dark">🌙 深色</button>
+<button type="button" data-theme="light">☀️ 浅色</button></span></div>
+<div class="set-row"><span class="grow">字体大小</span>
+<span class="seg" id="font-seg">
+<button type="button" data-font="normal">标准</button>
+<button type="button" data-font="large">大字</button></span></div>
+<p class="dim">偏好只存本机浏览器（localStorage），不上传、不影响安全门。</p>
+</section>
 <section class="card"><h2>安全边界</h2>
 <p class="dim">默认零成本离线运行：不发真实模型请求、不启动生产
 Listener/SCM、不接真实交易。控制台仅绑定 127.0.0.1 并须 token 鉴权；
@@ -598,6 +663,31 @@ var params=new URLSearchParams(location.search);
 var token=params.get('token')||sessionStorage.getItem('xg-console-token')||'';
 if(params.get('token')){sessionStorage.setItem('xg-console-token',token);
 history.replaceState(null,'',location.pathname);}
+try{var savedTheme=localStorage.getItem('xg-console-theme');
+if(savedTheme==='light'||savedTheme==='dark')
+document.documentElement.setAttribute('data-theme',savedTheme);
+var savedFont=localStorage.getItem('xg-console-font');
+if(savedFont==='large'||savedFont==='normal')
+document.documentElement.setAttribute('data-font',savedFont);}catch(e){}
+function markSeg(id,attr,value){
+document.querySelectorAll('#'+id+' button').forEach(function(b){
+b.classList.toggle('active',b.getAttribute(attr)===value);});}
+function syncAppearance(){
+markSeg('theme-seg','data-theme',
+document.documentElement.getAttribute('data-theme')||'dark');
+markSeg('font-seg','data-font',
+document.documentElement.getAttribute('data-font')||'normal');}
+document.body.addEventListener('click',function(ev){
+var tb=ev.target.closest('#theme-seg button');
+var fb=ev.target.closest('#font-seg button');
+try{
+if(tb){var t=tb.getAttribute('data-theme');
+document.documentElement.setAttribute('data-theme',t);
+localStorage.setItem('xg-console-theme',t);syncAppearance();}
+if(fb){var f=fb.getAttribute('data-font');
+document.documentElement.setAttribute('data-font',f);
+localStorage.setItem('xg-console-font',f);syncAppearance();}
+}catch(e){}});
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){
 return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function api(path,options){
@@ -884,6 +974,34 @@ var today=new Date(),pad=function(n){return (n<10?'0':'')+n;};
 var todayStr=today.getFullYear()+'-'+pad(today.getMonth()+1)+'-'+
 pad(today.getDate());
 return (s.slice(0,10)===todayStr?'今天 ':'')+s.slice(5,16).replace('T',' ');}
+function initFolding(){
+document.querySelectorAll('#view-workbench .card h2').forEach(function(h){
+if(h.querySelector('.fold'))return;
+var btn=document.createElement('button');
+btn.type='button';btn.className='fold';btn.textContent='▾';
+btn.setAttribute('aria-label','折叠/展开区块');
+btn.addEventListener('click',function(){
+var card=h.closest('.card');card.classList.toggle('folded');
+btn.textContent=card.classList.contains('folded')?'▸':'▾';});
+h.appendChild(btn);});}
+function setAllFolded(folded){
+document.querySelectorAll('#view-workbench .card').forEach(function(c){
+c.classList.toggle('folded',folded);
+var b=c.querySelector('.fold');if(b)b.textContent=folded?'▸':'▾';});}
+document.getElementById('wb-expand').addEventListener('click',
+function(){setAllFolded(false);});
+document.getElementById('wb-collapse').addEventListener('click',
+function(){setAllFolded(true);});
+document.getElementById('wb-search').addEventListener('input',function(ev){
+var q=ev.target.value.trim().toLowerCase(),shown=0;
+document.querySelectorAll('#view-workbench .card').forEach(function(c){
+var hit=!q||c.textContent.toLowerCase().indexOf(q)>=0;
+c.classList.toggle('hidden-by-search',!hit);
+if(hit){shown++;if(q){c.classList.remove('folded');
+var b=c.querySelector('.fold');if(b)b.textContent='▾';}}});
+var note=document.getElementById('wb-search-note');
+note.hidden=!q;
+note.textContent=q?('匹配 '+shown+' 个区块（清空搜索恢复全部）'):'';});
 function renderHome(d){
 var home=d.home||{};
 document.getElementById('greeting').textContent=
@@ -985,6 +1103,17 @@ return '<tr><td>'+esc(r.name)+'</td><td>'+esc(r.event_type)+
 '</td><td>'+esc(r.action_type)+'</td><td>'+
 (r.enabled?'<span class="ok">已启用</span>':'已禁用')+
 '</td><td>'+esc(r.trigger_count||0)+'</td></tr>';}));
+var unackList=(alerts.alerts||[]).filter(function(a){
+return !a.acknowledged;});
+var critCount=unackList.filter(function(a){
+return a.severity==='critical';}).length;
+document.getElementById('alert-summary').textContent=unackList.length?
+('未确认 '+unackList.length+' 条（critical '+critCount+'）'):
+'✅ 告警全部已确认';
+document.getElementById('ack-all').disabled=!unackList.length;
+document.getElementById('ack-critical').disabled=!critCount;
+window.__xgUnack=unackList.map(function(a){
+return {id:a.alert_id,severity:a.severity};});
 document.getElementById('alerts').innerHTML=table(
 ['级别','来源','消息','次数','操作'],
 (alerts.alerts||[]).map(function(a){
@@ -1056,19 +1185,78 @@ if(!confirm(ok?'确认批准该写请求？批准后由智能体工具一次性�
 api('/api/approvals/decide',{method:'POST',
 body:{request_id:id,approve:ok,confirm:true,expected_content_sha256:hash}})
 .then(refresh).catch(function(e){alert(e.message);});}});
-document.getElementById('chat-send').addEventListener('click',function(){
-var text=document.getElementById('chat-text').value.trim();
-if(!text)return;
-var state=document.getElementById('chat-state'),out=
-document.getElementById('chat-out');
+function ackMany(ids){
+if(!ids.length)return;
+var chain=Promise.resolve(),done=0;
+ids.forEach(function(id){chain=chain.then(function(){
+return api('/api/alerts/ack',{method:'POST',body:{alert_id:id}})
+.then(function(){done++;}).catch(function(){});});});
+chain.then(function(){refresh();});}
+document.getElementById('ack-all').addEventListener('click',function(){
+var ids=(window.__xgUnack||[]).map(function(a){return a.id;});
+if(ids.length&&confirm('确认全部 '+ids.length+' 条未确认告警？'))
+ackMany(ids);});
+document.getElementById('ack-critical').addEventListener('click',function(){
+var ids=(window.__xgUnack||[]).filter(function(a){
+return a.severity==='critical';}).map(function(a){return a.id;});
+if(ids.length&&confirm('确认 '+ids.length+' 条 critical 告警？'))
+ackMany(ids);});
+var chatBusy=false;
+function typeInto(el,text){
+var reduced=false;
+try{reduced=window.matchMedia(
+'(prefers-reduced-motion: reduce)').matches;}catch(e){}
+var full=String(text||'');
+if(reduced||full.length>4000){el.textContent=full;return;}
+var i=0,step=Math.max(2,Math.ceil(full.length/90));
+el.textContent='';
+var caret=document.createElement('span');caret.className='typing-caret';
+el.appendChild(caret);
+var timer=setInterval(function(){
+i=Math.min(full.length,i+step);
+el.textContent=full.slice(0,i);el.appendChild(caret);
+if(i>=full.length){clearInterval(timer);caret.remove();}},18);}
+function sendChat(text){
+if(chatBusy||!text)return;
+chatBusy=true;
+var state=document.getElementById('chat-state');
+var cards=document.getElementById('chat-cards');
+var card=document.createElement('div');card.className='chat-card';
+card.innerHTML='<div class="q">🧑 '+esc(text)+'</div>'+
+'<div class="meta"><span class="tag run">执行中…</span></div>';
+cards.insertBefore(card,cards.firstChild);
+while(cards.children.length>10)cards.removeChild(cards.lastChild);
 state.textContent='执行中…';
 api('/api/chat',{method:'POST',body:{text:text}}).then(function(r){
-state.textContent='状态 '+r.status+(r.verdict?' · 审计 '+r.verdict:'');
-out.hidden=false;
-out.textContent=r.summary+(r.output?'\\n--- 产出 ---\\n'+r.output:'')+
+var tag=r.status==='completed'?'<span class="tag done">已完成</span>':
+(r.status==='failed'?'<span class="tag fail">失败</span>':
+'<span class="tag wait">'+esc(r.status)+'</span>');
+card.innerHTML='<div class="q">🧑 '+esc(text)+'</div>'+
+'<div class="meta">'+tag+
+(r.verdict?'<span class="dim">审计 '+esc(r.verdict)+'</span>':'')+
+(r.audit_id?'<span class="dim">审计ID '+esc(r.audit_id)+'</span>':'')+
+'</div><pre></pre>'+
 ((r.suggestions&&r.suggestions.length)?
-'\\n下一步建议：\\n- '+r.suggestions.join('\\n- '):'');
-refresh();}).catch(function(e){state.textContent='失败：'+e.message;});});
+'<div class="dim" style="margin-top:8px">下一步建议：'+
+r.suggestions.map(function(x){return esc(x);}).join('；')+'</div>':'');
+typeInto(card.querySelector('pre'),
+r.summary+(r.output?'\\n--- 产出 ---\\n'+r.output:''));
+state.textContent='状态 '+r.status+(r.verdict?' · 审计 '+r.verdict:'');
+refresh();}).catch(function(e){
+card.innerHTML='<div class="q">🧑 '+esc(text)+'</div>'+
+'<div class="meta"><span class="tag fail">失败</span></div>'+
+'<pre></pre>';
+card.querySelector('pre').textContent=e.message;
+state.textContent='失败：'+e.message;})
+.then(function(){chatBusy=false;});}
+document.getElementById('chat-send').addEventListener('click',function(){
+sendChat(document.getElementById('chat-text').value.trim());});
+document.body.addEventListener('click',function(ev){
+var chip=ev.target.closest('[data-quick]');
+if(chip){document.getElementById('chat-text').value=
+chip.getAttribute('data-quick');
+sendChat(chip.getAttribute('data-quick'));}});
+initFolding();syncAppearance();
 refresh();setInterval(refresh,30000);
 })();
 </script></body></html>

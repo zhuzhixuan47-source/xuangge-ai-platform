@@ -251,3 +251,10 @@
 - 执行自检 `StepSelfChecker`：每步产出完整性（产出信息量/摘要/审计 id/验收标记）+ 一致性（与成功状态矛盾措辞、与上一步雷同）打分，低分按策略阶梯换策略重试（refine 细化表述 → alternate 换方式，默认最多 2 次、硬顶 3，照常扣步数/成本预算），仍不达标失败上报；失败/被安全门拦截步骤自检直接不通过且不给策略，永不洗白状态。
 - 经验复用 `ExperienceTemplateStore`（`goal_plan_templates` 表，与目标同库）：目标完成且审计 PASS 后成功叶子路径沉淀为模板，历史已完成目标可幂等导入；新目标用本地 TF-IDF 语义检索相似成功路径（阈值 0.30），命中复用叶子序列、预算与验收按新目标重算；含写/交易意图叶子的模板拒绝复用回退自分解，经验永不构成授权。
 - 接入：`GoalRunner(autonomy=True)` 开启（计划/自检/模板审计事件 `goal_plan`/`goal_self_check`/`goal_template_recorded`，结果带 plan_source/reused_from/template_id/self_check_scores）；CLI `py tools\goals.py run` 默认开启（`--no-autonomy` 关闭）、新增 `plan <goal_id>` 预览子目标树与 `templates` 模板列表。安全边界不变：不启动 Listener/SCM、不发真实请求、预算硬上限与审计验收不变、执行仍走写意图拦截/ticket/审批门。
+
+## 控制台交互深化（2026-12-26，零成本、手机端）
+- 对话视图：快捷指令按钮（巡检/健康/周报/状态，一点即发，走同一 `/api/chat` 安全门）；任务卡片化结果（问题/状态标签/审计 verdict 与审计 ID/下一步建议，保留最近 10 张，动态内容全转义）；产出打字机流式感（`typeInto` 分段呈现+光标，超长产出与 `prefers-reduced-motion` 时直接全文，防卡顿）；发送防重复（执行中忽略新发送）。
+- 工作台：各区块标题折叠/展开（▾/▸）、全部展开/折叠、搜索过滤（标题+内容匹配，命中区块自动展开并报匹配数，清空恢复）；纯前端显隐，不改数据接口。
+- 消息告警一键处理流：未确认/critical 计数摘要、「全部确认」「仅确认 critical」二次确认后逐条走既有 `/api/alerts/ack`（token+CSRF+审计不变），无可确认时按钮禁用。
+- 外观：深色/浅色主题切换与标准/大字字体（「我的」页设置），偏好只存浏览器 localStorage（`xg-console-theme`/`xg-console-font`），不上传；浅色为 CSS 变量覆盖，零外部资源。
+- 安全口径不变：仅 127.0.0.1、token 鉴权（401 不泄数据）、CSRF 自定义头+同源 Origin、审批二次确认+哈希、审计哈希链、CSP/no-store、动态内容全 `esc()` 转义、零外部资源。不启动 Listener/SCM、不发真实请求。

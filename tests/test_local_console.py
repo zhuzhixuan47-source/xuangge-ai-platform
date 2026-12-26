@@ -307,6 +307,56 @@ class LocalConsoleTests(unittest.TestCase):
         self.assertIn("rules", payload["rules"])
         self.assertIn("enabled_count", payload["rules"])
 
+    # ---------------------------------------------- 交互深化
+    def test_interaction_elements_and_no_external_resources(self):
+        status, page = self._request(
+            "GET", f"/?token={TOKEN}", token=None)
+        self.assertEqual(status, 200)
+        for marker in ("快捷指令", "data-quick", "巡检", "健康",
+                       "周报", "状态", "chat-cards", "typeInto",
+                       "typing-caret", "prefers-reduced-motion",
+                       "wb-search", "全部展开", "全部折叠",
+                       "hidden-by-search", "initFolding",
+                       "alert-summary", "ack-all", "ack-critical",
+                       "全部确认", "仅确认 critical",
+                       "外观设置", "theme-seg", "font-seg",
+                       'data-theme="light"', 'data-font="large"',
+                       "xg-console-theme", "xg-console-font",
+                       "localStorage"):
+            self.assertIn(marker, page)
+        for forbidden in ("http://", "https://", "<link",
+                          "@import", "url(http", "url(//"):
+            self.assertNotIn(forbidden, page)
+        # 鉴权不变：无 token 仍 401 且不泄页面
+        status, page = self._request("GET", "/", token=None)
+        self.assertEqual(status, 401)
+        self.assertNotIn("快捷指令", page)
+
+    def test_alert_one_click_ack_flow(self):
+        store = AlertStore(self.data / "agent_state.sqlite3")
+        store.raise_alert(source="test", severity="critical",
+                          category="demo", message="危急告警")
+        store.raise_alert(source="test", severity="warning",
+                          category="demo", message="普通告警")
+        status, payload = self._request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["alerts"]["unacknowledged"], 2)
+        ids = [a["alert_id"] for a in payload["alerts"]["alerts"]
+               if not a["acknowledged"]]
+        self.assertEqual(len(ids), 2)
+        # 一键流即逐条走既有 ack 接口（token+CSRF 不变）
+        for alert_id in ids:
+            status, _ = self._request(
+                "POST", "/api/alerts/ack", body={"alert_id": alert_id})
+            self.assertEqual(status, 200)
+        status, payload = self._request("GET", "/api/overview")
+        self.assertEqual(payload["alerts"]["unacknowledged"], 0)
+        # 无 CSRF 头仍拒绝
+        status, _ = self._request(
+            "POST", "/api/alerts/ack", csrf=False,
+            body={"alert_id": ids[0]})
+        self.assertEqual(status, 403)
+
     # ----------------------------------------------------------- CLI
     def test_console_cli_help(self):
         result = subprocess.run(
