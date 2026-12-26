@@ -63,6 +63,8 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\doctor.py", "一键自检：环境/配置/数据/安全门（只读）"),
         ("py tools\\export_package.py", "导出可移植包（不含数据/密钥）"),
         ("py tools\\benchmark.py --quick", "性能基准（隔离数据）"),
+        ("py tools\\quant_research.py portfolio --sample",
+         "量化组合回测（模拟，非实盘）"),
     )),
 )
 

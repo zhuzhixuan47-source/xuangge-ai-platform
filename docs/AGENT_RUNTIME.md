@@ -239,3 +239,9 @@
 - 一键自检 `doctor`（`src/xg_platform/doctor.py` + `tools/doctor.py [--json|--strict]`）：环境（Python/版本一致/必需文件）、配置（JSON+注册表/技能目录/模型路由语义，transport 改 true 被拒如实 fail）、数据（磁盘/SQLite integrity 只读/审计哈希链/健康分不入告警）、安全门（写策略范围、web.fetch/沙箱禁用态、凭据环境变量只报存在、插件启用、Listener/SCM 未启动）四类全检，非 ok 项带修复建议；严格只读（不建目录文件、SQLite mode=ro、不联网），空目录如实 fail 且零写入。
 - 可移植包 `release_package`（`tools/export_package.py [verify <zip>]`）：白名单打包 src/tools/tests 的 .py、config/skills/plugins/pipelines 的 .json、docs 顶层 .md 与 README/CHANGELOG/pyproject/.gitignore 到 `data/releases/xuangge-ai-platform-0.2.0.zip`（输出目录强制在 data/ 内、原子写、旁置 .sha256）；data/ 运行数据、隐藏/符号链接、.env/私钥/证书/.local_token、含密钥值 JSON 一律排除并计数（密钥文件扩展名不在白名单也计数；credential_store.py/CREDENTIAL_STORE_DESIGN.md 等正常源码文档不误伤）；包内 `RELEASE_MANIFEST.json` 逐文件 sha256+大小+secrets/data_included=false，verify 独立校验哈希与排除口径、篡改/数据/密钥条目检出；不执行安装。
 - 手册/quickstart 命令目录同步 doctor/export_package。安全边界不变：不启动 Listener/SCM、不发真实请求、真实模型/交易仍硬禁用待 Cameron 单独批准。
+
+## 量化研究深化（2026-12-26，零成本、模拟 only）
+- 新增 `quant_research` 模块（纯本地计算，无网络/凭据/OKX 导入、无实盘路径）：多周期重采样 `resample_candles`（1H→4H/1D 等整数倍周期，epoch 对齐分桶，不完整桶默认丢弃防未收盘重绘）与 `multi_timeframe`；多品种时间对齐 `align_candles`（共同时间戳内连接，缺口两边同丢）。
+- 多品种组合回测 `run_portfolio_backtest`：等权 / 逆波动率风险平价权重，权重只用尾随窗口计算（无未来数据泄漏），定期调仓收手续费+滑点；波动率目标仓位 `volatility_target_weight` 缩放总敞口（余量留现金、永不加杠杆）、凯利上限 `kelly_fraction`（分数凯利封顶、负期望归零）限制单品种权重；组合回撤熔断 `drawdown_breaker_pct` 触发后清仓到现金并永久停机留痕（模拟）。
+- 策略报告增强：月度收益表 `monthly_returns`、滚动夏普 `rolling_sharpe`、对数收益相关性矩阵 `correlation_matrix`，组合结果含各品种买入持有参考行；全部标注「模拟结果，非实盘、非投资建议」。
+- CLI `py tools\quant_research.py resample|portfolio|sizing`（UTF-8）：`--sample` 合成 BTC+ETH 或 `--files` 本地已下载公开 K 线 JSON；手册/quickstart 命令目录已同步。安全边界不变：不连 OKX、不发真实请求、模拟未经实盘验证，实盘仍需 Cameron 单独批准+风险限额+熔断+永不提币。

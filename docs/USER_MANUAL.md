@@ -319,6 +319,11 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
   逐根回放并把持仓/权益曲线落表，仪表盘 STRATEGY LAB 区可看；
   `risk --sample` 看最大回撤归因、连亏分析与只降不升的模拟仓位建议。
   样本外最高参数仅供探索，不能据此选参；全部非投资建议。
+- 量化研究（模拟）：`py tools\quant_research.py portfolio --sample`
+  做 BTC+ETH 多品种组合回测（等权/风险平价、波动率目标仓位、
+  凯利上限、回撤熔断、月度收益/滚动夏普/相关性矩阵）；
+  `resample --sample` 多周期重采样（1H→4H/1D）；
+  `sizing` 算波动率目标与凯利仓位上限。全部本地模拟、非实盘。
 
 ## 16. 命令速查表
 
@@ -347,6 +352,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
 | 模型状态 | `py tools\model.py status\|estimate\|route-test` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
+| 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
 | 跑全部测试 | `set PYTHONPATH=src&& py -m unittest discover -s tests` |
 
