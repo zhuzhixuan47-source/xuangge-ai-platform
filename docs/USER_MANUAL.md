@@ -235,6 +235,7 @@ py tools\platform_status.py       # 平台状态自检
 py tools\doctor.py                # 一键自检：环境/配置/数据/安全门（只读）
 py tools\export_package.py        # 导出可移植包到 data\releases\
 py tools\benchmark.py --quick     # 性能基准（隔离数据）
+py tools\acceptance.py            # 全平台整合验收（隔离沙箱，逐项 PASS/FAIL）
 ```
 
 健康检查覆盖磁盘、配置、数据库完整性、审计哈希链、记忆/知识库、
@@ -249,6 +250,10 @@ py tools\benchmark.py --quick     # 性能基准（隔离数据）
 到 `data\releases\`（不含运行数据与任何密钥，包内附逐文件
 sha256 清单），`py tools\export_package.py verify <zip>` 校验；
 发布前逐项过 `docs/RELEASE_CHECKLIST.md`，版本记录看 `CHANGELOG.md`。
+整合验收 `py tools\acceptance.py` 模拟一天使用（巡检/对话/技能/目标/
+队列/规则/报告/备份/健康/控制台聚合/doctor/文档一致性），默认在隔离
+沙箱运行不污染真实 `data/`，逐项 PASS/FAIL；`--json` 机器可读，
+`--in-place` 才在真实根运行（留下正常运行痕迹）。
 智能体每次任务自动复盘，同类任务老失败会自动加验证步骤、允许重试。
 
 ## 11. 审批与写文件（approvals）
@@ -402,6 +407,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
 | 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
+| 整合验收 | `py tools\acceptance.py [--json\|--in-place]` |
 | 跑全部测试 | `set PYTHONPATH=src&& py -m unittest discover -s tests` |
 
 ## 17. 安全边界（铁律）

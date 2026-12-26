@@ -270,3 +270,9 @@
 - 数据质量评分：完整性 40% + 一致性 35%（类型错误权重 2，扣重复/参差行）+ 异常 25%（数值列 IQR 离群，计分放大 3 倍），0..100 与 A–E 等级；质量门默认 70（`min_quality` 可调），未过整批 `rejected_quality` 零写入。
 - 加载：通过后可选落知识库（报告 Markdown 含质量表/列统计/20 行预览，来源 `pipeline:<路径>`）与报告落盘（限 `data/reports/*.md`，走 WriteApprovalGate 含限定始终允许，范围外 pending）。
 - 定时模板 `data_pipeline_templates/install_data_pipeline_templates`：每日只读解析检查（schedule→enqueue_task→对话只读路由）+ 队列空闲提醒，显式安装、幂等不覆盖；自动 ETL 加载不走自动化，人工运行 CLI。CLI `py tools\data_pipeline.py quality|run|templates`（UTF-8，拒绝退出码 2）；手册/quickstart 已同步。不启动 Listener/SCM、不发真实请求。
+
+## 全平台整合验收 v0.2 收官（2026-12-26，零成本）
+- 新增 `acceptance` 模块 + `py tools\acceptance.py [--json|--in-place]`：模拟 Cameron 一天使用逐项 PASS/FAIL——文档一致性、晨间巡检（技能）、自然语言对话、安全门写意图拦截、技能目录、自主目标（自分解+自检）、任务队列、自动化规则、报告生成（审批门）、备份与恢复演练、健康与审计链、控制台聚合（不启动服务）、doctor 自检，共 13 项。默认隔离沙箱（拷贝真实 config/skills/plugins/pipelines 与版本文档、data 全新隔离）不污染真实 data/；`--in-place` 才在真实根运行并留下正常痕迹，验收规则用后即删。宿主磁盘余量单列报告不计入平台判定（沙箱临时目录环境差异），其余 fail 一律不过；单步失败如实记录并继续其余步骤，绝不洗成 PASS。退出码全 PASS=0、有 FAIL=1。
+- 文档一致性校验 `check_docs`：手册覆盖的 24 个工具命令必须真实存在、手册引用的所有 `tools\*.py` 无漂移、pyproject/README 版本与 `__version__` 一致、CHANGELOG 更新到整合验收基线。README/CHANGELOG 基线更新为整合验收前 Windows 1657/1657；手册/quickstart 命令目录同步 acceptance。过期 TODO/FIXME 盘点：src/tools/docs 无残留。
+- 清理残留：staging `data/` 生成物（tasks.json/memory.sqlite3/approvals.sqlite3 等测试痕迹）已清理，验收默认隔离不再产生此类残留。
+- 安全边界不变：不启动 Listener/SCM、不发真实请求、不读凭据值、写走审批门；生产服务/真实模型/实盘仍须 Cameron 单独批准。

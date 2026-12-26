@@ -1,7 +1,7 @@
 # 轩哥 AI 智能体平台
 
 > 当前版本：0.2.0（本地优先、零成本离线运行）
-> 测试基线：1577/1577（Windows 全量验证，2026-12-26；v0.2 发布前基线）
+> 测试基线：1657/1657（Windows 全量验证，2026-12-26；v0.2 整合验收前基线）
 > 变更记录：[CHANGELOG.md](CHANGELOG.md)；发布前检查：[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)
 > 新手入口：`py tools\quickstart.py` 一键体检+演示；完整说明见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 
@@ -25,6 +25,7 @@ py tools\dashboard.py             # 生成仪表盘 data\dashboard.html
 py tools\health.py                # 健康分与问题清单
 py tools\doctor.py                # 一键自检：环境/配置/数据/安全门（只读）
 py tools\export_package.py        # 导出可移植包到 data\releases\（不含数据/密钥）
+py tools\acceptance.py            # 全平台整合验收（隔离沙箱逐项 PASS/FAIL）
 ```
 
 跑全部测试：
