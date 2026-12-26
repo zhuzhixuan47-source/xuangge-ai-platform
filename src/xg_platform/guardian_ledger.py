@@ -100,70 +100,75 @@ class GuardianLedger:
             if not isinstance(name,str) or not name or not isinstance(key,bytes) or len(key)<32:
                 raise ValueError("trusted OS adapter IDs require keys of at least 32 bytes")
         with closing(self._connect()) as db:
-            requests_existed=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guardian_requests'").fetchone() is not None
-            db.execute("CREATE TABLE IF NOT EXISTS guardian_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
-            db.execute("""CREATE TABLE IF NOT EXISTS guardian_quarantine_fence_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                action TEXT NOT NULL CHECK(action IN ('LATCH','CLEAR_AFTER_AUDIT')),
-                reason TEXT NOT NULL,
-                audit_record_id TEXT,
-                created_at TEXT NOT NULL
-            )""")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_events_no_update BEFORE UPDATE ON guardian_quarantine_fence_events BEGIN SELECT RAISE(ABORT,'quarantine fence events are append-only'); END")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_events_no_delete BEFORE DELETE ON guardian_quarantine_fence_events BEGIN SELECT RAISE(ABORT,'quarantine fence events are append-only'); END")
-            db.execute("""CREATE TABLE IF NOT EXISTS guardian_quarantine_recovery_audits (
-                audit_record_id TEXT PRIMARY KEY,
-                evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256)=64),
-                created_at TEXT NOT NULL
-            )""")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_recovery_audits_no_update BEFORE UPDATE ON guardian_quarantine_recovery_audits BEGIN SELECT RAISE(ABORT,'quarantine recovery audits are append-only'); END")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_recovery_audits_no_delete BEFORE DELETE ON guardian_quarantine_recovery_audits BEGIN SELECT RAISE(ABORT,'quarantine recovery audits are append-only'); END")
-            audit_cols={row[1] for row in db.execute("PRAGMA table_info(guardian_quarantine_recovery_audits)").fetchall()}
-            if "latch_event_id" not in audit_cols:
-                # Existing audit records are deliberately left unbound (NULL);
-                # they cannot clear a later latch and require a fresh audit.
-                db.execute("ALTER TABLE guardian_quarantine_recovery_audits ADD COLUMN latch_event_id INTEGER")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_audit_must_bind_latch BEFORE INSERT ON guardian_quarantine_recovery_audits WHEN NEW.latch_event_id IS NULL OR NOT EXISTS(SELECT 1 FROM guardian_quarantine_fence_events WHERE event_id=NEW.latch_event_id AND action='LATCH') BEGIN SELECT RAISE(ABORT,'recovery audit must bind an existing LATCH event'); END")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_clear_event_requires_latest_latch BEFORE INSERT ON guardian_quarantine_fence_events WHEN NEW.action='CLEAR_AFTER_AUDIT' AND NOT EXISTS(SELECT 1 FROM guardian_quarantine_recovery_audits a WHERE a.audit_record_id=NEW.audit_record_id AND a.latch_event_id=(SELECT event_id FROM guardian_quarantine_fence_events WHERE action='LATCH' ORDER BY event_id DESC LIMIT 1)) BEGIN SELECT RAISE(ABORT,'clear event must reference an audit bound to the latest LATCH'); END")
-            db.execute("DROP TRIGGER IF EXISTS guardian_quarantine_fence_clear_requires_audit")
-            db.execute("CREATE TRIGGER guardian_quarantine_fence_clear_requires_audit BEFORE UPDATE OF value ON guardian_meta WHEN OLD.key='quarantine_fenced' AND OLD.value='1' AND NEW.value='0' AND NOT EXISTS(SELECT 1 FROM guardian_quarantine_fence_events c JOIN guardian_quarantine_recovery_audits a ON a.audit_record_id=c.audit_record_id WHERE c.event_id=(SELECT event_id FROM guardian_quarantine_fence_events WHERE action='CLEAR_AFTER_AUDIT' ORDER BY event_id DESC LIMIT 1) AND a.latch_event_id=(SELECT event_id FROM guardian_quarantine_fence_events WHERE action='LATCH' ORDER BY event_id DESC LIMIT 1)) BEGIN SELECT RAISE(ABORT,'quarantine fence clear requires an audit bound to the latest LATCH'); END")
-            fence_schema=db.execute("SELECT value FROM guardian_meta WHERE key='quarantine_fence_schema'").fetchone()
-            if fence_schema is None:
-                # One-time additive migration for ledgers created before this latch existed.
-                db.execute("INSERT OR IGNORE INTO guardian_meta(key,value) VALUES('quarantine_fenced','0')")
-                db.execute("INSERT INTO guardian_meta(key,value) VALUES('quarantine_fence_schema','1')")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_no_delete BEFORE DELETE ON guardian_meta WHEN OLD.key='quarantine_fenced' BEGIN SELECT RAISE(ABORT,'quarantine fence latch cannot be deleted'); END")
-            db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_clear_requires_audit BEFORE UPDATE OF value ON guardian_meta WHEN OLD.key='quarantine_fenced' AND OLD.value='1' AND NEW.value='0' AND NOT EXISTS(SELECT 1 FROM guardian_quarantine_recovery_audits WHERE audit_record_id=(SELECT audit_record_id FROM guardian_quarantine_fence_events WHERE action='CLEAR_AFTER_AUDIT' ORDER BY event_id DESC LIMIT 1)) BEGIN SELECT RAISE(ABORT,'quarantine fence clear requires durable audit event'); END")
-            db.execute("""CREATE TABLE IF NOT EXISTS guardian_requests (
-                request_id TEXT PRIMARY KEY, handler_id TEXT NOT NULL,
-                gateway_pid INTEGER NOT NULL CHECK(gateway_pid>0), gateway_sid TEXT NOT NULL,
-                arguments_sha256 TEXT NOT NULL, policy_fingerprint TEXT NOT NULL,
-                protocol_version INTEGER NOT NULL CHECK(protocol_version>0), state TEXT NOT NULL,
-                worker_pid INTEGER, worker_created_at TEXT, worker_identity_generation INTEGER,
-                recovery_generation INTEGER NOT NULL DEFAULT 0,
-                worker_terminated INTEGER NOT NULL DEFAULT 0 CHECK(worker_terminated IN (0,1)),
-                pipe_closed INTEGER NOT NULL DEFAULT 0 CHECK(pipe_closed IN (0,1)),
-                job_closed INTEGER NOT NULL DEFAULT 0 CHECK(job_closed IN (0,1)),
-                worker_handles_closed INTEGER NOT NULL DEFAULT 0 CHECK(worker_handles_closed IN (0,1)),
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, terminal_at TEXT, reason_code TEXT)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS guardian_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
-                from_state TEXT, to_state TEXT NOT NULL, occurred_at TEXT NOT NULL, reason_code TEXT,
-                FOREIGN KEY(request_id) REFERENCES guardian_requests(request_id))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS guardian_os_evidence (
-                evidence_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
-                recovery_generation INTEGER NOT NULL, kind TEXT NOT NULL, adapter_id TEXT NOT NULL, nonce TEXT NOT NULL,
-                evidence_sha256 TEXT NOT NULL, observed_at TEXT NOT NULL,
-                UNIQUE(adapter_id,nonce), FOREIGN KEY(request_id) REFERENCES guardian_requests(request_id))""")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_guardian_requests_state ON guardian_requests(state)")
-            cols={r[1] for r in db.execute("PRAGMA table_info(guardian_requests)").fetchall()}
-            prior_user_version=int(db.execute("PRAGMA user_version").fetchone()[0])
-            gate_existed=db.execute("SELECT 1 FROM guardian_meta WHERE key='migration_reconciliation_required'").fetchone() is not None
-            # Existing r2 databases also need the r3 gate: r2 may already have migrated r1 rows without invalidating their flags.
-            legacy_schema=requests_existed and (prior_user_version<3 or not gate_existed or "worker_identity_generation" not in cols or "recovery_generation" not in cols)
-            # Migration, legacy-flag invalidation, and the durable close gate are one transaction.
+            # Whole schema init/migration is ONE write transaction:
+            # concurrent openers serialize on BEGIN IMMEDIATE instead of
+            # racing DROP/CREATE TRIGGER and ALTER TABLE in autocommit
+            # (the multi-process capacity-race flake: "trigger already
+            # exists"), and one commit replaces ~15 fsyncs per open.
             db.execute("BEGIN IMMEDIATE")
             try:
+                requests_existed=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guardian_requests'").fetchone() is not None
+                db.execute("CREATE TABLE IF NOT EXISTS guardian_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+                db.execute("""CREATE TABLE IF NOT EXISTS guardian_quarantine_fence_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL CHECK(action IN ('LATCH','CLEAR_AFTER_AUDIT')),
+                    reason TEXT NOT NULL,
+                    audit_record_id TEXT,
+                    created_at TEXT NOT NULL
+                )""")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_events_no_update BEFORE UPDATE ON guardian_quarantine_fence_events BEGIN SELECT RAISE(ABORT,'quarantine fence events are append-only'); END")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_events_no_delete BEFORE DELETE ON guardian_quarantine_fence_events BEGIN SELECT RAISE(ABORT,'quarantine fence events are append-only'); END")
+                db.execute("""CREATE TABLE IF NOT EXISTS guardian_quarantine_recovery_audits (
+                    audit_record_id TEXT PRIMARY KEY,
+                    evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256)=64),
+                    created_at TEXT NOT NULL
+                )""")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_recovery_audits_no_update BEFORE UPDATE ON guardian_quarantine_recovery_audits BEGIN SELECT RAISE(ABORT,'quarantine recovery audits are append-only'); END")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_recovery_audits_no_delete BEFORE DELETE ON guardian_quarantine_recovery_audits BEGIN SELECT RAISE(ABORT,'quarantine recovery audits are append-only'); END")
+                audit_cols={row[1] for row in db.execute("PRAGMA table_info(guardian_quarantine_recovery_audits)").fetchall()}
+                if "latch_event_id" not in audit_cols:
+                    # Existing audit records are deliberately left unbound (NULL);
+                    # they cannot clear a later latch and require a fresh audit.
+                    db.execute("ALTER TABLE guardian_quarantine_recovery_audits ADD COLUMN latch_event_id INTEGER")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_audit_must_bind_latch BEFORE INSERT ON guardian_quarantine_recovery_audits WHEN NEW.latch_event_id IS NULL OR NOT EXISTS(SELECT 1 FROM guardian_quarantine_fence_events WHERE event_id=NEW.latch_event_id AND action='LATCH') BEGIN SELECT RAISE(ABORT,'recovery audit must bind an existing LATCH event'); END")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_clear_event_requires_latest_latch BEFORE INSERT ON guardian_quarantine_fence_events WHEN NEW.action='CLEAR_AFTER_AUDIT' AND NOT EXISTS(SELECT 1 FROM guardian_quarantine_recovery_audits a WHERE a.audit_record_id=NEW.audit_record_id AND a.latch_event_id=(SELECT event_id FROM guardian_quarantine_fence_events WHERE action='LATCH' ORDER BY event_id DESC LIMIT 1)) BEGIN SELECT RAISE(ABORT,'clear event must reference an audit bound to the latest LATCH'); END")
+                db.execute("DROP TRIGGER IF EXISTS guardian_quarantine_fence_clear_requires_audit")
+                db.execute("CREATE TRIGGER guardian_quarantine_fence_clear_requires_audit BEFORE UPDATE OF value ON guardian_meta WHEN OLD.key='quarantine_fenced' AND OLD.value='1' AND NEW.value='0' AND NOT EXISTS(SELECT 1 FROM guardian_quarantine_fence_events c JOIN guardian_quarantine_recovery_audits a ON a.audit_record_id=c.audit_record_id WHERE c.event_id=(SELECT event_id FROM guardian_quarantine_fence_events WHERE action='CLEAR_AFTER_AUDIT' ORDER BY event_id DESC LIMIT 1) AND a.latch_event_id=(SELECT event_id FROM guardian_quarantine_fence_events WHERE action='LATCH' ORDER BY event_id DESC LIMIT 1)) BEGIN SELECT RAISE(ABORT,'quarantine fence clear requires an audit bound to the latest LATCH'); END")
+                fence_schema=db.execute("SELECT value FROM guardian_meta WHERE key='quarantine_fence_schema'").fetchone()
+                if fence_schema is None:
+                    # One-time additive migration for ledgers created before this latch existed.
+                    db.execute("INSERT OR IGNORE INTO guardian_meta(key,value) VALUES('quarantine_fenced','0')")
+                    db.execute("INSERT INTO guardian_meta(key,value) VALUES('quarantine_fence_schema','1')")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_no_delete BEFORE DELETE ON guardian_meta WHEN OLD.key='quarantine_fenced' BEGIN SELECT RAISE(ABORT,'quarantine fence latch cannot be deleted'); END")
+                db.execute("CREATE TRIGGER IF NOT EXISTS guardian_quarantine_fence_clear_requires_audit BEFORE UPDATE OF value ON guardian_meta WHEN OLD.key='quarantine_fenced' AND OLD.value='1' AND NEW.value='0' AND NOT EXISTS(SELECT 1 FROM guardian_quarantine_recovery_audits WHERE audit_record_id=(SELECT audit_record_id FROM guardian_quarantine_fence_events WHERE action='CLEAR_AFTER_AUDIT' ORDER BY event_id DESC LIMIT 1)) BEGIN SELECT RAISE(ABORT,'quarantine fence clear requires durable audit event'); END")
+                db.execute("""CREATE TABLE IF NOT EXISTS guardian_requests (
+                    request_id TEXT PRIMARY KEY, handler_id TEXT NOT NULL,
+                    gateway_pid INTEGER NOT NULL CHECK(gateway_pid>0), gateway_sid TEXT NOT NULL,
+                    arguments_sha256 TEXT NOT NULL, policy_fingerprint TEXT NOT NULL,
+                    protocol_version INTEGER NOT NULL CHECK(protocol_version>0), state TEXT NOT NULL,
+                    worker_pid INTEGER, worker_created_at TEXT, worker_identity_generation INTEGER,
+                    recovery_generation INTEGER NOT NULL DEFAULT 0,
+                    worker_terminated INTEGER NOT NULL DEFAULT 0 CHECK(worker_terminated IN (0,1)),
+                    pipe_closed INTEGER NOT NULL DEFAULT 0 CHECK(pipe_closed IN (0,1)),
+                    job_closed INTEGER NOT NULL DEFAULT 0 CHECK(job_closed IN (0,1)),
+                    worker_handles_closed INTEGER NOT NULL DEFAULT 0 CHECK(worker_handles_closed IN (0,1)),
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, terminal_at TEXT, reason_code TEXT)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS guardian_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
+                    from_state TEXT, to_state TEXT NOT NULL, occurred_at TEXT NOT NULL, reason_code TEXT,
+                    FOREIGN KEY(request_id) REFERENCES guardian_requests(request_id))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS guardian_os_evidence (
+                    evidence_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
+                    recovery_generation INTEGER NOT NULL, kind TEXT NOT NULL, adapter_id TEXT NOT NULL, nonce TEXT NOT NULL,
+                    evidence_sha256 TEXT NOT NULL, observed_at TEXT NOT NULL,
+                    UNIQUE(adapter_id,nonce), FOREIGN KEY(request_id) REFERENCES guardian_requests(request_id))""")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_guardian_requests_state ON guardian_requests(state)")
+                cols={r[1] for r in db.execute("PRAGMA table_info(guardian_requests)").fetchall()}
+                prior_user_version=int(db.execute("PRAGMA user_version").fetchone()[0])
+                gate_existed=db.execute("SELECT 1 FROM guardian_meta WHERE key='migration_reconciliation_required'").fetchone() is not None
+                # Existing r2 databases also need the r3 gate: r2 may already have migrated r1 rows without invalidating their flags.
+                legacy_schema=requests_existed and (prior_user_version<3 or not gate_existed or "worker_identity_generation" not in cols or "recovery_generation" not in cols)
+                # Migration, legacy-flag invalidation, and the durable close gate are one transaction.
                 if "worker_identity_generation" not in cols: db.execute("ALTER TABLE guardian_requests ADD COLUMN worker_identity_generation INTEGER")
                 if "recovery_generation" not in cols: db.execute("ALTER TABLE guardian_requests ADD COLUMN recovery_generation INTEGER NOT NULL DEFAULT 0")
                 db.execute("INSERT OR IGNORE INTO guardian_meta(key,value) VALUES('recovery_generation','0')")
@@ -175,7 +180,7 @@ class GuardianLedger:
                 elif int(row[0])!=max_active_requests: raise GuardianLedgerError("configured capacity differs from durable ledger capacity")
                 db.execute("PRAGMA user_version=3")
                 db.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 if db.in_transaction: db.execute("ROLLBACK")
                 raise
 

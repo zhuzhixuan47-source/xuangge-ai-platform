@@ -177,6 +177,30 @@ def edit_distance(a: str, b: str, *, limit: int = 2) -> int:
     return previous[-1]
 
 
+def _is_distance_one(window: str, keyword: str) -> bool:
+    """等长字符串编辑距离恰为 1 的等价快速判定。
+
+    等长时距离 1 只可能是单字替换，或相邻转置（且共享字符
+    ≥ 半数：转置共享 size-2，故 size=3 的转置共享 1 < 2 被
+    原共享门槛排除）。与旧实现（shared 门槛 + edit_distance
+    limit=1）逐例等价，有等价性回归测试对拍随机文本。
+    """
+    size = len(keyword)
+    first = -1
+    for index in range(size):
+        if window[index] == keyword[index]:
+            continue
+        if first < 0:
+            first = index
+            continue
+        # 第二处不同：仅当与第一处相邻且互换时才是转置距离 1。
+        return (index == first + 1 and size >= 4
+                and window[first] == keyword[index]
+                and window[index] == keyword[first]
+                and window[index + 1:] == keyword[index + 1:])
+    return first >= 0
+
+
 def _fuzzy_fix_segment(segment: str) -> tuple[str, list[str]]:
     """对片段做意图关键词模糊纠正：窗口与关键词等长、距离恰为 1、
     且至少共享一半字符才替换，避免把正常词误纠成意图词。"""
@@ -188,13 +212,7 @@ def _fuzzy_fix_segment(segment: str) -> tuple[str, list[str]]:
         size = len(keyword)
         for start in range(0, len(result) - size + 1):
             window = result[start:start + size]
-            if window == keyword:
-                continue
-            shared = sum(1 for x, y in zip(window, keyword)
-                         if x == y)
-            if shared < (size + 1) // 2:
-                continue
-            if edit_distance(window, keyword, limit=1) == 1:
+            if _is_distance_one(window, keyword):
                 result = (result[:start] + keyword
                           + result[start + size:])
                 fixes.append(f"{window}→{keyword}")

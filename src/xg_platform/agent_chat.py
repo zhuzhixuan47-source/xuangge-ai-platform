@@ -154,6 +154,14 @@ def _route_task_inner(text: str) -> RoutedTask:
         normalized, nlu_notes = goal, []
     else:
         normalized, nlu_notes = normalize_text(goal)
+    routed = _route_normalized(goal, normalized)
+    # 内层一次归一的结果直接带回，避免 wrapper 重算一遍
+    # （normalize 是 route_task 的主要成本，见 PERFORMANCE_R1）。
+    return replace(routed, normalized_goal=normalized,
+                   nlu_notes=tuple(nlu_notes))
+
+
+def _route_normalized(goal: str, normalized: str) -> RoutedTask:
     lowered = normalized.casefold()
     if lowered in _GREETINGS:
         return RoutedTask(goal, "general", "commander", "engineering",
@@ -297,17 +305,7 @@ def _route_task_inner(text: str) -> RoutedTask:
 
 def route_task(text: str) -> RoutedTask:
     """确定性规则理解层：口语/错别字归一后领域路由+工具选择。"""
-    routed = _route_task_inner(text)
-    if routed.normalized_goal:
-        return routed
-    # 内层已归一匹配，wrapper 只补归一文本与说明供上层使用。
-    if re.match(r"^(?:运行代码|执行代码|跑代码|run code|"
-                r"字数统计|统计字数|提取关键词|关键词提取)\s*[:：]",
-                routed.goal, re.I):
-        return replace(routed, normalized_goal=routed.goal)
-    normalized, notes = normalize_text(routed.goal)
-    return replace(routed, normalized_goal=normalized,
-                   nlu_notes=tuple(notes))
+    return _route_task_inner(text)
 
 # ------------------------------------------------------------ 任务历史
 class AgentTaskStore:

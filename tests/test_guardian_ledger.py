@@ -12,8 +12,11 @@ from xg_platform.guardian_ledger import (
 
 REQ='a'*32; ARGS='1'*64; POLICY='2'*64; ADAPTER='test-win32-adapter'; KEY=b'K'*48
 
-def _multi_prepare(path, request_id, queue):
+def _multi_prepare(path, request_id, queue, barrier=None):
     try:
+        # Start all workers together so ledger open + prepare truly
+        # race (this is what exposed the autocommit DDL init race).
+        if barrier is not None: barrier.wait(timeout=60)
         ledger=GuardianLedger(path,max_active_requests=3)
         row,created=ledger.prepare(request_id=request_id,handler_id='echo',gateway_pid=4000,
             gateway_sid='S-1-5-80-111-222-333-444-555',arguments_sha256=ARGS,
@@ -172,22 +175,25 @@ class GuardianLedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.active_count(),3)
 
     def test_mult_process_capacity_race_never_exceeds_limit(self):
-        ctx=multiprocessing.get_context('spawn');queue=ctx.Queue();ids=[f'{i:032x}' for i in range(10)]
-        processes=[ctx.Process(target=_multi_prepare,args=(str(self.path),rid,queue)) for rid in ids]
+        ctx=multiprocessing.get_context('spawn');queue=ctx.Queue();barrier=ctx.Barrier(10);ids=[f'{i:032x}' for i in range(10)]
+        processes=[ctx.Process(target=_multi_prepare,args=(str(self.path),rid,queue,barrier)) for rid in ids]
         for p in processes:p.start()
+        # Drain before join: a child cannot exit until its queue feeder
+        # flushes, so join-first can stall under load.
+        outcomes=[queue.get(timeout=60) for _ in processes]
         for p in processes:p.join(30)
-        self.assertTrue(all(p.exitcode==0 for p in processes))
-        outcomes=[queue.get(timeout=5) for _ in processes]
+        self.assertTrue(all(p.exitcode==0 for p in processes),[p.exitcode for p in processes])
         self.assertEqual(sum(1 for x in outcomes if x[0]=='ok'),3)
         self.assertEqual(sum(1 for x in outcomes if x[0]=='error' and x[1]=='CapacityExceeded'),7)
         self.assertEqual(GuardianLedger(self.path,max_active_requests=3).active_count(),3)
 
     def test_mult_process_same_request_id_has_one_reservation(self):
-        ctx=multiprocessing.get_context('spawn');queue=ctx.Queue()
-        processes=[ctx.Process(target=_multi_prepare,args=(str(self.path),REQ,queue)) for _ in range(8)]
+        ctx=multiprocessing.get_context('spawn');queue=ctx.Queue();barrier=ctx.Barrier(8)
+        processes=[ctx.Process(target=_multi_prepare,args=(str(self.path),REQ,queue,barrier)) for _ in range(8)]
         for p in processes:p.start()
+        outcomes=[queue.get(timeout=60) for _ in processes]
         for p in processes:p.join(30)
-        outcomes=[queue.get(timeout=5) for _ in processes]
+        self.assertTrue(all(p.exitcode==0 for p in processes),[p.exitcode for p in processes])
         self.assertTrue(all(x[0]=='ok' for x in outcomes),outcomes)
         self.assertEqual(sum(1 for x in outcomes if x[1] is True),1)
         self.assertEqual(GuardianLedger(self.path,max_active_requests=3).active_count(),1)
