@@ -195,3 +195,10 @@
 - 协作流水线模板（技能化）`pipelines/research_execute_audit.json`（严格校验：研究→执行→审计三段顺序固定、审计段必须审计员角色、未知字段拒绝；备份范围新增 pipelines/*.json）：研究段专长角色规划+角色记忆召回 → 执行段只读闭环（ticket/审计/成本门不变，工具执行需 project.read 能力、不足直接 blocked 不换角色）→ 审计段审计员独立复核验收标记；段间产出显式传递、每段验收检查、任一段不通过后续跳过。CLI `py tools\collaboration.py pipeline <任务> [--domain ..] [--path ..] [--marker ..]`，对话 `/collab <任务>`（写意图仍拦截走审批门）。
 - 角色记忆隔离：`agent_memories` 新增 `namespace` 列（旧库自动迁移、历史记忆归共享区 shared）；各角色独立记忆区（engineering/quant_research/…）+ 全员共享区，指定角色召回只看本角色区+共享区、私有经验互不串入，`include_shared=False` 只看本区；复合任务/复盘沉淀进执行角色区（不指定命名空间保持旧口径）。CLI `py tools\collaboration.py memory [--namespace engineering]` 看各区统计。
 - 安全边界不变：不启动 Listener/SCM、不发真实请求、未启用角色不执行、写/交易能力永不因路由获得、模型/规划输出永不构成授权。
+
+## 知识库智能化：本地语义检索（2026-12-26，零成本、智能体主线）
+- `semantic_search` 纯标准库 TF-IDF + 字符 n-gram 向量（英文词+字符三元组、中文单字/双字/三字组），L2 归一化余弦排序，语料/特征有界、坏输入降级不崩溃、不联网；无语义命中自动降级既有 FTS5/LIKE 关键词检索。
+- 知识入库自动摘要与标签：`KnowledgeBase.add` 未给 summary 时规则抽取式摘要（句子按关键词覆盖+位置打分），自动提取关键词标签落 `tags_json` 列（旧库自动迁移）；`semantic_search` 语义检索（标题/标签加权）、`related(doc_id)` 相关文档推荐、`get(doc_id)` 查摘要/标签。
+- 长期记忆语义召回 `AgentMemoryStore.semantic_recall`：相似度+重要性微加权，命名空间隔离与关键词 recall 同口径（私有经验不串入），过期不召回、坏行跳过、无命中降级关键词。
+- 混合召回 `semantic_search.hybrid_search`：知识库+长期记忆统一排序，每条带 `[n]（知识库/长期记忆）标题 — 来源` 引用与相似度/标签，单来源损坏只降级该来源。对话「根据知识库…」与 `/knowledge` 升级为语义混合召回；CLI `py tools\knowledge.py search <词> --semantic`、`related <doc_id>`，add-file 回显自动标签/摘要。
+- 安全边界不变：不启动 Listener/SCM、不发真实请求、检索只读本地数据、记忆隔离不放宽。

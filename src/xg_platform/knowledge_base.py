@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -24,6 +25,10 @@ MAX_TITLE_CHARS = 300
 MAX_LIKE_SCAN_ROWS = 1_000
 MAX_LIKE_CONTENT_CHARS = 20_000
 _SOURCE_TYPES = frozenset({"web", "document", "manual"})
+
+from .semantic_search import (  # noqa: E402
+    TfidfIndex, extract_keywords, summarize_text,
+)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[一-鿿]")
 
 
@@ -36,6 +41,7 @@ class KnowledgeHit:
     snippet: str
     fetched_at: str
     score: float = 0.0
+    tags: tuple[str, ...] = ()
 
     def citation(self, index: int) -> str:
         return f"[{index}] {self.title or '（无标题）'} — {self.source}"
@@ -45,7 +51,7 @@ class KnowledgeHit:
             "doc_id": self.doc_id, "title": self.title,
             "source": self.source, "source_type": self.source_type,
             "snippet": self.snippet, "fetched_at": self.fetched_at,
-            "score": self.score,
+            "score": self.score, "tags": list(self.tags),
         }
 
 
@@ -80,6 +86,12 @@ class KnowledgeBase:
                     fetched_at TEXT NOT NULL,
                     UNIQUE(source, content_hash))
             """)
+            columns = {row[1] for row in db.execute(
+                "PRAGMA table_info(knowledge_docs)")}
+            if "tags_json" not in columns:
+                db.execute(
+                    "ALTER TABLE knowledge_docs ADD COLUMN tags_json "
+                    "TEXT NOT NULL DEFAULT '[]'")
             self.fts_available = self._ensure_fts(db)
             db.commit()
 
@@ -117,7 +129,11 @@ class KnowledgeBase:
             raise ValueError("fetched_at must be a bounded string")
         content = content[:MAX_CONTENT_CHARS]
         title = (title or "").strip()[:MAX_TITLE_CHARS]
-        summary = (summary or " ".join(content.split())[:1000])[:2000]
+        # 入库自动摘要（规则抽取）+ 关键词标签；显式 summary 优先。
+        summary = (summary or summarize_text(
+            content, max_chars=500))[:2000]
+        tags = extract_keywords(f"{title}\n{content}", limit=8)
+        tags_json = json.dumps(tags, ensure_ascii=False)
         stamp = fetched_at or datetime.now(timezone.utc).isoformat()
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         with closing(sqlite3.connect(
@@ -131,16 +147,17 @@ class KnowledgeBase:
             if row is not None:
                 db.execute(
                     "UPDATE knowledge_docs SET fetched_at=?, title=?, "
-                    "summary=? WHERE doc_id=?",
-                    (stamp, title, summary, row[0]))
+                    "summary=?, tags_json=? WHERE doc_id=?",
+                    (stamp, title, summary, tags_json, row[0]))
                 doc_id = int(row[0])
             else:
                 cursor = db.execute(
                     "INSERT INTO knowledge_docs "
                     "(title, source, source_type, content, summary, "
-                    "content_hash, fetched_at) VALUES (?,?,?,?,?,?,?)",
+                    "content_hash, fetched_at, tags_json) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
                     (title, source.strip(), source_type, content,
-                     summary, digest, stamp))
+                     summary, digest, stamp, tags_json))
                 doc_id = int(cursor.lastrowid)
                 if self.fts_available:
                     try:
@@ -235,6 +252,117 @@ class KnowledgeBase:
                     fetched_at=row["fetched_at"], score=float(score)))
         scored.sort(key=lambda hit: (-hit.score, hit.doc_id))
         return scored[:limit]
+
+    # ------------------------------------------------------ 语义检索
+    @staticmethod
+    def _decode_tags(raw: Any) -> tuple[str, ...]:
+        try:
+            tags = json.loads(raw) if isinstance(raw, str) else []
+        except ValueError:
+            return ()
+        if not isinstance(tags, list):
+            return ()
+        return tuple(t for t in tags
+                     if isinstance(t, str) and t)[:16]
+
+    def _semantic_rows(self) -> list[dict]:
+        """有界加载语义索引语料；坏行跳过，旧库无 tags 列降级。"""
+        try:
+            with closing(sqlite3.connect(self.db_path)) as db:
+                db.row_factory = sqlite3.Row
+                columns = {row[1] for row in db.execute(
+                    "PRAGMA table_info(knowledge_docs)")}
+                tags_expr = "tags_json" if "tags_json" in columns \
+                    else "'[]' AS tags_json"
+                rows = db.execute(
+                    "SELECT doc_id, title, source, source_type, "
+                    "substr(content, 1, ?) AS content, "
+                    "substr(summary, 1, 500) AS summary, fetched_at, "
+                    f"{tags_expr} FROM knowledge_docs "
+                    "ORDER BY fetched_at DESC, doc_id DESC LIMIT ?",
+                    (MAX_LIKE_CONTENT_CHARS, MAX_LIKE_SCAN_ROWS * 2)
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        docs = []
+        for row in rows:
+            if not isinstance(row["content"], str) \
+                    or not isinstance(row["title"], str):
+                continue
+            docs.append(dict(row))
+        return docs
+
+    @staticmethod
+    def _doc_text(row: dict) -> str:
+        tags = KnowledgeBase._decode_tags(row.get("tags_json"))
+        # 标题/标签加权重复，提升主题匹配。
+        return (f"{row['title']} {row['title']} "
+                f"{' '.join(tags)} {row['content']}")
+
+    def _hit_from_row(self, row: dict, score: float) -> KnowledgeHit:
+        summary = row["summary"] \
+            if isinstance(row.get("summary"), str) else ""
+        return KnowledgeHit(
+            doc_id=row["doc_id"], title=row["title"],
+            source=row["source"], source_type=row["source_type"],
+            snippet=summary[:500], fetched_at=row["fetched_at"],
+            score=float(score),
+            tags=self._decode_tags(row.get("tags_json")))
+
+    def semantic_search(self, query: str, *, limit: int = 5,
+                        min_score: float = 0.02) -> list[KnowledgeHit]:
+        """TF-IDF 语义检索；无语义命中时降级关键词检索。"""
+        if not isinstance(query, str):
+            raise ValueError("query must be a string")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be within [1, 50]")
+        if not query.strip():
+            return []
+        rows = self._semantic_rows()
+        if rows:
+            index = TfidfIndex(
+                [(row["doc_id"], self._doc_text(row))
+                 for row in rows])
+            by_id = {row["doc_id"]: row for row in rows}
+            hits = [self._hit_from_row(by_id[doc_id], score)
+                    for doc_id, score in index.query(
+                        query, limit=limit, min_score=min_score)]
+            if hits:
+                return hits
+        return self.search(query, limit=limit)
+
+    def related(self, doc_id: int, *, limit: int = 5,
+                min_score: float = 0.02) -> list[KnowledgeHit]:
+        """相关文档推荐：与指定文档语义最相似的其他文档。"""
+        if type(doc_id) is not int or doc_id < 1:
+            raise ValueError("doc_id must be a positive int")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be within [1, 50]")
+        rows = self._semantic_rows()
+        if not rows:
+            return []
+        index = TfidfIndex(
+            [(row["doc_id"], self._doc_text(row)) for row in rows])
+        by_id = {row["doc_id"]: row for row in rows}
+        return [self._hit_from_row(by_id[other_id], score)
+                for other_id, score in index.similar_to(
+                    doc_id, limit=limit, min_score=min_score)]
+
+    def get(self, doc_id: int) -> dict | None:
+        if type(doc_id) is not int or doc_id < 1:
+            raise ValueError("doc_id must be a positive int")
+        for row in self._semantic_rows():
+            if row["doc_id"] == doc_id:
+                return {
+                    "doc_id": row["doc_id"], "title": row["title"],
+                    "source": row["source"],
+                    "source_type": row["source_type"],
+                    "summary": row["summary"],
+                    "tags": list(self._decode_tags(
+                        row.get("tags_json"))),
+                    "fetched_at": row["fetched_at"]}
+        return None
+
 
     # ---------------------------------------------------------- 统计
     def count(self) -> int:

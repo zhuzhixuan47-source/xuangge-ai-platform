@@ -29,6 +29,7 @@ from typing import Any, Callable
 from .agent_runtime import AgentRuntime
 from .observability import AUDIT_CHAINS, chain_values, ensure_chain_columns
 from .readonly_agent_loop import ReadOnlyAgentLoop
+from .semantic_search import TfidfIndex
 
 ROLE_GENERAL_MANAGER = "general_manager"
 ROLE_AUDITOR = "auditor"
@@ -242,6 +243,86 @@ class AgentMemoryStore:
                     (moment.isoformat(), record.memory_id))
             db.commit()
         return top
+
+    def semantic_recall(self, query: str, *, limit: int = 5,
+                        now: datetime | None = None,
+                        namespace: str | None = None,
+                        include_shared: bool = True,
+                        min_score: float = 0.02) -> list[MemoryRecord]:
+        """TF-IDF 语义召回：相似度 + 重要性微加权。
+
+        命名空间隔离与 recall 同口径（指定角色只看本区+共享区）；
+        过期不召回、坏行跳过；无语义命中降级关键词 recall。
+        """
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be within [1, 50]")
+        if not isinstance(query, str):
+            raise ValueError("query must be a string")
+        if namespace is not None:
+            namespace = validate_memory_namespace(namespace)
+        if type(include_shared) is not bool:
+            raise ValueError("include_shared must be bool")
+        if not query.strip():
+            return []
+        moment = now or _now()
+        self.purge_expired(now=moment)
+        with closing(self._connect()) as db:
+            if namespace is None:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories "
+                    "ORDER BY created_at DESC LIMIT 2000").fetchall()
+            elif include_shared and \
+                    namespace != SHARED_MEMORY_NAMESPACE:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories WHERE namespace IN "
+                    "(?,?) ORDER BY created_at DESC LIMIT 2000",
+                    (namespace, SHARED_MEMORY_NAMESPACE)).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories WHERE namespace=? "
+                    "ORDER BY created_at DESC LIMIT 2000",
+                    (namespace,)).fetchall()
+            healthy: list[tuple[Any, tuple[str, ...]]] = []
+            for row in rows:
+                decoded = self._decode_row(row)
+                if decoded is not None:
+                    healthy.append((row, decoded))
+            if not healthy:
+                return []
+            index = TfidfIndex([
+                (row["id"],
+                 f"{row['content']} {' '.join(tags)}")
+                for row, tags in healthy])
+            by_id = {row["id"]: (row, tags)
+                     for row, tags in healthy}
+            scored: list[MemoryRecord] = []
+            for memory_id, similarity in index.query(
+                    query, limit=limit, min_score=min_score):
+                row, tags = by_id[memory_id]
+                score = similarity + float(row["importance"]) * 0.05
+                scored.append(MemoryRecord(
+                    memory_id=row["id"], content=row["content"],
+                    tags=tags, importance=float(row["importance"]),
+                    source=row["source"],
+                    created_at=row["created_at"],
+                    expires_at=row["expires_at"],
+                    score=round(score, 6),
+                    namespace=self._row_namespace(row)))
+            if not scored:
+                return self.recall(
+                    query, limit=limit, now=moment,
+                    namespace=namespace,
+                    include_shared=include_shared)
+            scored.sort(key=lambda r: (-r.score, r.created_at))
+            top = scored[:limit]
+            for record in top:
+                db.execute(
+                    "UPDATE agent_memories SET access_count="
+                    "access_count+1, last_accessed_at=? WHERE id=?",
+                    (moment.isoformat(), record.memory_id))
+            db.commit()
+        return top
+
 
     @staticmethod
     def _decode_row(row) -> tuple[str, ...] | None:

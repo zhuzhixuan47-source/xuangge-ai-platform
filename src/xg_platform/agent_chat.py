@@ -41,6 +41,7 @@ from .conversation import (
     suggest_next_steps)
 from .data_backup import collect_backups, create_backup
 from .knowledge_base import KnowledgeBase
+from .semantic_search import hybrid_search
 from .observability import (AlertStore, collect_alerts,
                             collect_health, format_health)
 from .orchestrator import DOMAIN_AGENT
@@ -889,14 +890,23 @@ class AgentChatService:
         for word in _KNOWLEDGE_WORDS:
             query = query.replace(word, " ")
         query = query.strip(" ：:？?。") or routed.goal
-        hits = self.knowledge.search(query, limit=5)
+        # 语义混合召回：知识库 + 长期记忆，统一排序带引用。
+        hits = hybrid_search(
+            query, knowledge_base=self.knowledge,
+            memory_store=self.memory, limit=5)
         if hits:
-            lines = [f"知识库检索「{query}」命中 {len(hits)} 条："]
+            lines = [f"语义检索「{query}」命中 {len(hits)} 条"
+                     "（知识库+长期记忆）："]
             for index, hit in enumerate(hits, 1):
+                tag_text = (f" 标签：{'/'.join(hit.tags[:5])}"
+                            if hit.tags else "")
                 lines.append(
-                    f"{hit.citation(index)}\n  {hit.snippet[:300]}")
+                    f"{hit.citation(index)}"
+                    f"（相似度 {hit.score:.2f}）{tag_text}\n"
+                    f"  {hit.snippet[:300]}")
             output = "\n".join(lines)
-            summary = "已根据本地知识库回答并标注来源（未联网）。"
+            summary = ("已根据本地知识库与长期记忆语义召回回答"
+                       "并标注来源（未联网）。")
             status = "completed"
         else:
             output = ""
@@ -1213,12 +1223,16 @@ class AgentChatService:
                 f"- {r['title'] or '（无标题）'} — {r['source']} "
                 f"[{r['source_type']}] {r['fetched_at'][:19]}"
                 for r in recent)
-        hits = self.knowledge.search(query, limit=5)
+        hits = hybrid_search(
+            query, knowledge_base=self.knowledge,
+            memory_store=self.memory, limit=5)
         if not hits:
-            return f"知识库检索「{query}」无命中。"
-        return f"知识库检索「{query}」命中 {len(hits)} 条：\n" + "\n".join(
-            f"{hit.citation(i)}\n  {hit.snippet[:300]}"
-            for i, hit in enumerate(hits, 1))
+            return f"语义检索「{query}」无命中。"
+        return (f"语义检索「{query}」命中 {len(hits)} 条"
+                "（知识库+长期记忆）：\n" + "\n".join(
+                    f"{hit.citation(i)}（相似度 {hit.score:.2f}）\n"
+                    f"  {hit.snippet[:300]}"
+                    for i, hit in enumerate(hits, 1)))
 
     def _skills_text(self) -> str:
         if not self.skills:

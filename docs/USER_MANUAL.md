@@ -255,7 +255,7 @@ py tools\backup.py cleanup        # 数据清理计划（dry-run，只看不删�
 
 ```powershell
 py tools\knowledge.py list
-py tools\knowledge.py search 审批
+py tools\knowledge.py search <词> --semantic（语义混合召回）/ related <doc_id>（相关推荐）；普通检索 py tools\knowledge.py search 审批
 py tools\knowledge.py add-file docs\AGENT_RUNTIME.md
 py tools\documents.py parse docs\AGENT_RUNTIME.md   # 文档大纲/结构
 py tools\documents.py analyze <csv> --column <列>   # CSV 统计/趋势/异常

@@ -20,7 +20,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from xg_platform.agent_core import AgentMemoryStore  # noqa: E402
 from xg_platform.knowledge_base import KnowledgeBase  # noqa: E402
+from xg_platform.semantic_search import hybrid_search  # noqa: E402
 from xg_platform.web_fetch import (  # noqa: E402
     WebFetchConfig, WebFetchDeniedError, WebFetchError, WebFetcher,
 )
@@ -44,8 +46,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="data directory (default: <repo>/data)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="知识库统计与最近条目")
-    search = sub.add_parser("search", help="全文检索")
+    search = sub.add_parser("search", help="全文/语义检索")
     search.add_argument("query")
+    search.add_argument("--semantic", action="store_true",
+                        help="TF-IDF 语义混合召回（知识库+长期记忆）")
+    search.add_argument("--limit", type=int, default=10)
+    related = sub.add_parser("related", help="相关文档推荐")
+    related.add_argument("doc_id", type=int)
+    related.add_argument("--limit", type=int, default=5)
     add = sub.add_parser("add-file", help="仓库内文档入库")
     add.add_argument("path")
     add.add_argument("--title", default="")
@@ -66,13 +74,54 @@ def main(argv: list[str] | None = None) -> int:
                   f"[{row['source_type']}] {row['fetched_at'][:19]}")
         return 0
     if args.command == "search":
-        hits = kb.search(args.query, limit=10)
+        if not 1 <= args.limit <= 50:
+            print("拒绝：--limit 须在 1..50。", file=sys.stderr)
+            return 2
+        if args.semantic:
+            memory = AgentMemoryStore(
+                data_dir / "agent_memory.sqlite3")
+            hits = hybrid_search(
+                args.query, knowledge_base=kb,
+                memory_store=memory, limit=args.limit)
+            if not hits:
+                print(f"语义检索「{args.query}」无命中。")
+                return 0
+            print(f"语义检索「{args.query}」命中 {len(hits)} 条"
+                  "（知识库+长期记忆）：")
+            for index, hit in enumerate(hits, 1):
+                tags = (f" 标签：{'/'.join(hit.tags[:5])}"
+                        if hit.tags else "")
+                print(f"{hit.citation(index)}"
+                      f"（相似度 {hit.score:.2f}）{tags}\n"
+                      f"  {hit.snippet[:300]}")
+            return 0
+        hits = kb.search(args.query, limit=args.limit)
         if not hits:
             print(f"知识库检索「{args.query}」无命中。")
             return 0
         print(f"知识库检索「{args.query}」命中 {len(hits)} 条：")
         for index, hit in enumerate(hits, 1):
             print(f"{hit.citation(index)}\n  {hit.snippet[:300]}")
+        return 0
+    if args.command == "related":
+        if not 1 <= args.limit <= 50:
+            print("拒绝：--limit 须在 1..50。", file=sys.stderr)
+            return 2
+        doc = kb.get(args.doc_id)
+        if doc is None:
+            print(f"拒绝：doc {args.doc_id} 不存在。", file=sys.stderr)
+            return 2
+        print(f"与 doc {args.doc_id}「{doc['title']}」相关的文档：")
+        if doc["tags"]:
+            print(f"  标签：{'/'.join(doc['tags'])}")
+        hits = kb.related(args.doc_id, limit=args.limit)
+        if not hits:
+            print("  （暂无相关文档）")
+            return 0
+        for index, hit in enumerate(hits, 1):
+            print(f"{hit.citation(index)}"
+                  f"（相似度 {hit.score:.2f}）\n"
+                  f"  {hit.snippet[:300]}")
         return 0
     if args.command == "add-file":
         target = (ROOT / args.path).resolve()
@@ -101,6 +150,12 @@ def main(argv: list[str] | None = None) -> int:
             title=args.title or relative, source_label=relative,
             content=content)
         print(f"已入库 doc {doc_id}：{relative}（{len(content)} 字）")
+        doc = kb.get(doc_id)
+        if doc:
+            if doc["tags"]:
+                print(f"  自动标签：{'/'.join(doc['tags'])}")
+            if doc["summary"]:
+                print(f"  自动摘要：{doc['summary'][:300]}")
         return 0
     if args.command == "fetch":
         config = WebFetchConfig.from_file()
