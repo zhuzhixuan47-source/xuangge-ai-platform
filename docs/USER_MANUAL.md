@@ -52,6 +52,11 @@ py tools\console.py               # 本地 Web 控制台，浏览器打开打印
 - 可选开关（默认关，需你显式加）：`--enable-web-fetch` 允许抓取
   白名单网页、`--enable-code-sandbox` 允许沙箱跑代码/测试、
   `--no-session-executor` 只出计划不执行。
+- 本地模型（默认关）：`py tools\agent_chat.py --enable-local`
+  才连本机 Ollama 做对话/总结/审查建议，每轮回复标注模型来源
+  （本地模型或 Mock 降级）；对话里 `/model` 看当前来源、
+  `/ask <问题>` 自由对话、`/review <文本>` 审查建议。模型输出
+  仅为建议，永不构成授权、不覆盖审计员结论。
 
 ## 3. 本地 Web 控制台（console）
 
@@ -70,6 +75,8 @@ py tools\console.py               # 随机端口；也可 --port 8766 指定
   深色/浅色主题和字体大小，偏好只存本机浏览器。
 - 只绑定 `127.0.0.1`，外网和局域网都进不来；无 token 一律拒绝。
   它**不是**生产服务，不自启，`Ctrl+C` 即停。
+- 「我的」页与对话卡片显示当前模型来源；`--enable-local` 启动
+  才用本机 Ollama 总结产出，默认 Mock 并如实标注。
 
 ## 4. 仪表盘（dashboard）
 
@@ -363,6 +370,9 @@ py tools\model.py estimate --task-type planning --text "巡检项目"
 py tools\model.py route-test      # Mock 故障注入验证路由切换
 py tools\model.py ollama-status   # 本地模型状态（默认不连接，降级 Mock）
 py tools\model.py ollama-plan --goal "巡检项目"  # 本地模型规划（默认 Mock）
+py tools\model.py ollama-chat --text "你好"  # 本地模型对话（默认 Mock）
+py tools\model.py ollama-summarize --text "产出…"  # 总结（默认 Mock 抽取式）
+py tools\model.py ollama-review --text "产出…"  # 审查建议（不覆盖审计）
 py tools\multimodal.py status     # 语音/多模态状态（OCR 默认禁用）
 py tools\multimodal.py voice "轩哥，巡检一下项目"  # 语音转写解析
 py tools\multimodal.py speak --status completed --summary "巡检完成"
@@ -381,6 +391,11 @@ py tools\federation.py advertise  # 本地签名能力广告（不发送）
   （需先自行安装 Ollama 并拉取模型，如 `ollama pull llama3.1`）。
   本地模型只建议计划步骤，输出经结构校验后仅作标注，永不构成授权、
   不能换工具或绕过审批门；无 Ollama 时优雅降级 Mock。
+- 本地模型接入对话（v0.4）：`--enable-local` 后对话 `/ask`、任务
+  产出自动总结、`/review` 审查建议可走本地模型，聊天与控制台
+  每轮标注来源（本地模型/Mock 降级）；输出净化与结构校验同
+  R3 口径，审查结论仅为建议不覆盖审计员 PASS/FAIL。降级时
+  CLI 退出码 3（`--allow-degraded` 改回 0）。
 - 语音与多模态（本地准备层）：语音只解析外部 ASR 转写文本
   （唤醒词/语气词/同音误识清洗后走同一路由，写/交易/报告需
   二次确认，不录音、不接语音服务）；`speak` 只生成 TTS 播报稿
@@ -436,7 +451,7 @@ py tools\federation.py advertise  # 本地签名能力广告（不发送）
 | 平台状态 | `py tools\platform_status.py` |
 | 一键自检 | `py tools\doctor.py [--json\|--strict]` |
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
-| 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan` |
+| 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan\|ollama-chat\|ollama-summarize\|ollama-review` |
 | 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image` |
 | 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |

@@ -310,3 +310,10 @@
 - 整合验收升级 13→16 项：新增只读检查「Ollama 本地模型（默认禁用）」（transport_enabled=False、端点仅回环、probe reachable=None 降级 Mock、身份未验证标注，不连接）、「多模态（语音/OCR 安全口径）」（OCR disabled_by_default、语音 transcript_only/TTS script_only、语音写意图 blocked_write 需确认）、「联邦骨架（默认不信任）」（enabled=False、network_service=not_started、trust_default=untrusted、memory_sharing_default=deny、evaluate_never_acceptable、版本一致）；结论行更新 v0.3。隔离沙箱口径不变，不污染真实 data/。
 - doctor 同步：安全门新增 Ollama 本地模型/多模态语音/OCR/协作网络联邦骨架三项只读检查（状态函数默认口径，不连接回环、不读联邦身份密钥），偏离默认 warn+修复建议；手册同步。
 - 发布包导出验证：`tools/export_package.py` 导出 0.3.0 可移植包并 verify 清单哈希/排除口径（不含 data/密钥），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。
+
+## v0.4 第一轮：本地模型真正接入对话（2026-12-26，零成本）
+- 新增 `local_assistant` 模块：对话 `chat`/总结 `summarize`/审查 `review` 三入口，默认 Mock 降级不连接（连回环也不连），显式 `--enable-local`/`transport_enabled=True` 才连本机 Ollama `127.0.0.1:11434`；每次回复带 `source`（ollama_local/mock_fallback）/`source_label`/`degraded`/`reason`/`truncated`，降级与截断不静默，身份未验证恒标注。
+- 安全口径复用 R3：回包白名单+字符净化（控制/ANSI/bidi/零宽剥除）在 provider 内完成；输入按不可信数据定界（定界符中和）才进提示词；审查走 AUDIT_VERDICT_SCHEMA 结构化校验+有界修复，证据逐条净化限长，结论仅为 `advisory_verdict` 建议、不覆盖确定性审计员 PASS/FAIL；对话只回文本不派发执行，模型输出永不构成授权。输入类型/长度前置校验，非法直接拒绝不降级掩盖。
+- 聊天接入：`AgentChatService(enable_local_model=..., local_model=..., local_model_transport=...)`（transport 注入仅供测试）；执行完成且启用时自动总结产出并标注 `[模型总结]` 与来源，失败降级 Mock 抽取式总结任务照常完成；`ChatReply` 新增 `model_source/model_label`（render/to_dict 同步）；命令 `/model` 当前来源、`/ask <问题>` 对话、`/review <文本>` 审查建议；`/status` 增模型来源行。CLI `py tools\agent_chat.py --enable-local [--local-model 名]`。
+- 控制台接入：`LocalConsoleServer(enable_local_model=...)`/`py tools\console.py --enable-local`，总览 `model` 段（配置口径不连接）、「我的」页模型来源行、对话卡片模型标签（全转义）；安全口径不变。
+- CLI `py tools\model.py ollama-chat|ollama-summarize|ollama-review --text ... [--goal ...] [--enable-local] [--json]`（UTF-8，降级退出码 3、参数非法 2，同 ollama-status 口径）；手册同步。不启动 Listener/SCM、不连远程付费模型、测试假 transport 绝不发真实请求。

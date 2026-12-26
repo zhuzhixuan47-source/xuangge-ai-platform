@@ -8,6 +8,10 @@
 自然语言经规则路由到角色智能体，复合任务服务分解/只读执行/审计/
 沉淀记忆。写意图不自动执行，须走 tools/approvals.py 人工审批。
 不启动 Listener/SCM，不联网。
+
+本地模型默认禁用（Mock，回复标注来源）；显式 --enable-local 才连
+本机 Ollama（127.0.0.1:11434）做 /ask 对话、产出总结与 /review
+审查建议，零 API 费用，模型输出永不构成授权。
 """
 from __future__ import annotations
 
@@ -54,6 +58,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="显式开启 web.fetch（allowlist+SSRF 防护；"
                              "handler 仍需 XG_ENABLE_WEB_FETCH=1 或 "
                              "config/web_fetch.json enabled）")
+    parser.add_argument("--enable-local", action="store_true",
+                        help="显式启用本地模型：仅连接本机 Ollama "
+                             "127.0.0.1:11434 做对话/总结/审查建议"
+                             "（默认禁用=Mock 降级，零 API 费用）")
+    parser.add_argument("--local-model", default="llama3.1",
+                        help="本地模型名（默认 llama3.1）")
     args = parser.parse_args(argv)
     service = build_chat_service(
         root=ROOT,
@@ -62,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         enable_session_executor=not args.no_session_executor,
         enable_web_fetch=args.enable_web_fetch,
         enable_code_sandbox=args.enable_code_sandbox,
+        enable_local_model=args.enable_local,
+        local_model=args.local_model,
         session_id=args.session)
 
     task = " ".join(args.task).strip()
@@ -83,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
             "needs_clarification") else 1
 
     print("轩哥AI智能体平台 · 本地对话（/help 看命令，/exit 退出）")
+    print("模型来源：" + service.assistant.status()["source_label"])
     print("直接说任务，如：查看项目结构 / 读取 README.md / 做一次项目巡检")
     while True:
         try:

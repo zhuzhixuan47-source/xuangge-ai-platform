@@ -10,6 +10,11 @@
 （仅 project.read，内存覆盖、不改 config/agents.json 持久配置）；
 其余智能体保持注册表状态。任务历史落 data/agent_state.sqlite3，
 供仪表盘与 /tasks 查询。
+
+v0.4 本地模型接入：显式 enable_local_model（CLI --enable-local）
+才连本机 Ollama 做对话（/ask）、产出总结（执行后自动）与审查
+建议（/review）；默认 Mock 且回复如实标注模型来源。模型输出
+经净化/结构校验后仅作建议，永不构成授权、不覆盖审计结论。
 """
 from __future__ import annotations
 
@@ -42,6 +47,8 @@ from .conversation import (
 from .nlu import extract_entities, normalize_text
 from .data_backup import collect_backups, create_backup
 from .knowledge_base import KnowledgeBase
+from .local_assistant import (
+    MAX_SUMMARIZE_INPUT_CHARS, LocalAssistant, build_local_assistant)
 from .semantic_search import hybrid_search
 from .observability import (AlertStore, collect_alerts,
                             collect_health, format_health)
@@ -434,6 +441,10 @@ class ChatReply:
     recalled_memories: int = 0
     suggestions: tuple = ()          # 主动下一步建议（仅提示）
     clarification: str | None = None  # 待用户回答的澄清问题
+    # 本轮模型来源：默认规则/Mock 未调用模型；本地模型实际参与
+    # 对话/总结时为 ollama_local，降级时 mock_fallback 如实标注。
+    model_source: str = "mock_fallback"
+    model_label: str = "Mock 规则理解（本轮未调用模型）"
 
     def to_dict(self) -> dict:
         return {
@@ -445,6 +456,8 @@ class ChatReply:
             "recalled_memories": self.recalled_memories,
             "suggestions": list(self.suggestions),
             "clarification": self.clarification,
+            "model_source": self.model_source,
+            "model_label": self.model_label,
         }
 
     def render(self) -> str:
@@ -453,6 +466,7 @@ class ChatReply:
             + (f" · 工具 {self.tool_id}" if self.tool_id else "")
             + f" · 状态 {self.status}"
             + (f" · 审计 {self.verdict}" if self.verdict else ""),
+            f"[模型] {self.model_label}",
             self.summary,
         ]
         if self.recalled_memories:
@@ -479,6 +493,9 @@ class AgentChatService:
                  enable_session_executor: bool = True,
                  enable_web_fetch: bool = False,
                  enable_code_sandbox: bool = False,
+                 enable_local_model: bool = False,
+                 local_model: str = "llama3.1",
+                 local_model_transport=None,
                  session_id: str = "default"):
         self.root = Path(root)
         self.data_dir = Path(data_dir)
@@ -525,6 +542,12 @@ class AgentChatService:
             self.runtime, self.coord_audit)
         self.enable_web_fetch = enable_web_fetch is True
         self.enable_code_sandbox = enable_code_sandbox is True
+        # 本地模型助手：默认禁用=Mock 降级不连接；显式启用才连
+        # 本机 Ollama 回环。transport 注入仅供测试假传输。
+        self.enable_local_model = enable_local_model is True
+        self.assistant: LocalAssistant = build_local_assistant(
+            transport_enabled=self.enable_local_model,
+            model=local_model, transport=local_model_transport)
         gateway = create_offline_readonly_tool_gateway(
             audit_database=self.data_dir / "tool_audit.sqlite3",
             agents=self.runtime.agents,
@@ -953,6 +976,23 @@ class AgentChatService:
         summary = f"{routed.reason}。{result.summary}"
         if routed.tool_id == "web.fetch" and result.status == "completed":
             summary += self._ingest_fetch_output(result.output)
+        # 本地模型总结：仅显式启用时调用；失败自动降级 Mock 并
+        # 如实标注来源。总结只是标注，不改状态/审计结论。
+        model_source = "mock_fallback"
+        model_label = "Mock 规则理解（本轮未调用模型）"
+        if self.enable_local_model \
+                and result.status == "completed" \
+                and result.output.strip():
+            try:
+                assisted = self.assistant.summarize(
+                    result.output[:MAX_SUMMARIZE_INPUT_CHARS],
+                    goal=routed.goal)
+            except ValueError:
+                assisted = None
+            if assisted is not None:
+                summary += (f"\n[模型总结] {assisted.text}")
+                model_source = assisted.source
+                model_label = assisted.source_label
         self.tasks.record(
             task_id=task_id, source=source, goal=routed.goal,
             routed_agent=routed.routed_agent,
@@ -974,7 +1014,8 @@ class AgentChatService:
             task_id, "execute", result.status, routed.routed_agent,
             routed.tool_id, result.verdict, summary, result.output,
             result.audit_id,
-            recalled_memories=len(result.recalled_memory_ids))
+            recalled_memories=len(result.recalled_memory_ids),
+            model_source=model_source, model_label=model_label)
 
 
     def _schedule_from_entities(self, routed, entities, task_id,
@@ -1265,11 +1306,19 @@ class AgentChatService:
                 "/rules [tick|enable <id>|disable <id>] 自动化规则 · "
                 "/collab <任务> 协作流水线（研究→执行→审计）· "
                 "/roles 智能体团队与专长 · "
+                "/model 当前模型来源 · /ask <问题> 本地模型对话"
+                "（默认 Mock 降级）· /review <文本> 本地模型审查建议 · "
                 "/context 对话上下文 · /new 新会话（清空上下文）· "
                 "/exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
                 "做一次项目巡检")
+        if command == "model":
+            return self._model_text()
+        if command == "ask":
+            return self._ask_text(argument)
+        if command == "review":
+            return self._review_text(argument)
         if command == "collab":
             return self._collab_text(argument)
         if command == "roles":
@@ -1316,6 +1365,42 @@ class AgentChatService:
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _model_text(self) -> str:
+        status = self.assistant.status()
+        lines = [f"当前模型来源：{status['source_label']}",
+                 f"传输启用={status['transport_enabled']}"
+                 "（默认禁用，连回环也不连；显式 --enable-local "
+                 "才连本机 127.0.0.1:11434）"]
+        if status["identity_warning"]:
+            lines.append(f"⚠ {status['identity_warning']}")
+        lines.append("模型输出仅为建议，永不构成授权；"
+                     "执行与审计结论由平台固定。")
+        return "\n".join(lines)
+
+    def _ask_text(self, argument: str) -> str:
+        question = argument.strip()
+        if not question:
+            return ("用法：/ask <问题>（本地模型对话，只回文本"
+                    "建议不执行；默认 Mock 降级，--enable-local "
+                    "才用本机 Ollama）")
+        try:
+            reply = self.assistant.chat(question)
+        except ValueError as exc:
+            return f"对话输入被拒绝：{exc}"
+        return f"[模型] {reply.source_label}\n{reply.text}"
+
+    def _review_text(self, argument: str) -> str:
+        text = argument.strip()
+        if not text:
+            return ("用法：/review <文本>（本地模型审查建议，"
+                    "结构化校验后仅作建议，不覆盖平台审计结论；"
+                    "默认 Mock 降级）")
+        try:
+            reply = self.assistant.review(text)
+        except ValueError as exc:
+            return f"审查输入被拒绝：{exc}"
+        return f"[模型] {reply.source_label}\n{reply.text}"
 
     def _collab_text(self, argument: str) -> str:
         goal = argument.strip()
@@ -1554,6 +1639,8 @@ class AgentChatService:
                      f"代码沙箱 {'已开启' if self.enable_code_sandbox else '未开启'} · "
                      f"插件启用 {len(self.enabled_plugin_list)} 个 · "
                      "生产 Listener/SCM 未启动 · Mock 规划器零成本")
+        lines.append("模型来源：" + self.assistant.status()
+                     ["source_label"])
         return "\n".join(lines)
 
     def _memory_text(self, query: str) -> str:
@@ -1692,6 +1779,9 @@ def build_chat_service(*, root: Path | None = None,
                        enable_session_executor: bool = True,
                        enable_web_fetch: bool = False,
                        enable_code_sandbox: bool = False,
+                       enable_local_model: bool = False,
+                       local_model: str = "llama3.1",
+                       local_model_transport=None,
                        session_id: str = "default"
                        ) -> AgentChatService:
     root = Path(root) if root else ROOT
@@ -1703,4 +1793,7 @@ def build_chat_service(*, root: Path | None = None,
         enable_session_executor=enable_session_executor,
         enable_web_fetch=enable_web_fetch,
         enable_code_sandbox=enable_code_sandbox,
+        enable_local_model=enable_local_model,
+        local_model=local_model,
+        local_model_transport=local_model_transport,
         session_id=session_id)

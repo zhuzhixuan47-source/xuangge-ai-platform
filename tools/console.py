@@ -10,6 +10,9 @@
 token 每次启动随机生成并打印一次，绝不对外。对话/审批/告警
 操作仍走既有安全门（AgentChatService / WriteApprovalGate /
 AlertStore），不降低任何门槛。
+
+本地模型默认禁用（Mock，页面标注来源）；显式 --enable-local 才
+连本机 Ollama 做对话产出总结，零 API 费用，永不构成授权。
 """
 from __future__ import annotations
 
@@ -39,17 +42,29 @@ def main(argv: list[str] | None = None) -> int:
                         help="端口（默认 0=随机空闲端口）")
     parser.add_argument("--data-dir", default=None,
                         help="data 目录（默认 <repo>/data）")
+    parser.add_argument("--enable-local", action="store_true",
+                        help="显式启用本地模型：仅连接本机 Ollama "
+                             "127.0.0.1:11434 做产出总结"
+                             "（默认禁用=Mock，页面标注来源）")
+    parser.add_argument("--local-model", default="llama3.1",
+                        help="本地模型名（默认 llama3.1）")
     args = parser.parse_args(argv)
     try:
         server = LocalConsoleServer(
             root=ROOT,
             data_dir=Path(args.data_dir) if args.data_dir else None,
-            port=args.port)
+            port=args.port,
+            enable_local_model=args.enable_local,
+            local_model=args.local_model)
     except (ConsoleError, OSError) as exc:
         print(f"控制台启动失败：{exc}")
         return 1
     print("轩哥AI智能体平台 · 本地控制台已启动（仅 127.0.0.1）", flush=True)
     print(f"打开地址（带 token，勿分享）：{server.url}", flush=True)
+    print("模型来源：" + ("本地模型 " + args.local_model
+          + "（Ollama 回环，身份未验证）" if args.enable_local
+          else "Mock（本地模型未启用，--enable-local 才连本机 Ollama）"),
+          flush=True)
     print("Ctrl+C 停止。控制台默认不自启，非生产 Listener/SCM。", flush=True)
     try:
         server.serve_forever()

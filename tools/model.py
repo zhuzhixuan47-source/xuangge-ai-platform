@@ -8,6 +8,9 @@
   py tools\\model.py route-test --task-type review --fail meta
   py tools\\model.py ollama-status [--enable-local] [--json]
   py tools\\model.py ollama-plan --goal "巡检项目" [--enable-local] [--json]
+  py tools\\model.py ollama-chat --text "你好" [--enable-local] [--json]
+  py tools\\model.py ollama-summarize --text "产出…" [--goal 目标] [--enable-local]
+  py tools\\model.py ollama-review --text "产出…" [--enable-local] [--json]
 
 transport 在配置层硬禁用：本 CLI 不发外部真实请求，route-test 用
 Mock caller 验证故障切换；estimate 做调用前 token 估算与预算检查，
@@ -16,7 +19,9 @@ Ollama 本地模型默认禁用（连回环也不连、规划降级 Mock）；�
 --enable-local 才连接本机 127.0.0.1:11434，零 API 费用。回环无
 身份验证，启用时恒提示身份未验证（本机进程可冒充 Ollama）。
 ollama-status/ollama-plan 降级 Mock 时退出码 3（--allow-degraded
-可改回 0），参数/goal 非法退出码 2。
+可改回 0），参数/goal 非法退出码 2。ollama-chat/summarize/review
+同口径：默认 Mock 降级并标注来源，审查结论仅为建议不覆盖平台
+审计，模型输出永不构成授权。
 """
 from __future__ import annotations
 
@@ -34,6 +39,7 @@ from xg_platform.model_provider import ModelResponse  # noqa: E402
 from xg_platform.model_routing import (  # noqa: E402
     ModelConfigError, ModelRouter, NoRouteError, check_budget,
     estimate_cost, estimate_tokens, load_model_config)
+from xg_platform.local_assistant import build_local_assistant  # noqa: E402
 from xg_platform.ollama_local import (  # noqa: E402
     IDENTITY_WARNING, MAX_GOAL_CHARS, build_local_planner,
     ollama_status_report, sanitize_untrusted_text, validate_goal)
@@ -276,6 +282,35 @@ def _cmd_ollama_plan(args) -> int:
     return 0
 
 
+def _cmd_ollama_assistant(args, kind: str) -> int:
+    try:
+        assistant = build_local_assistant(
+            transport_enabled=args.enable_local, model=args.model)
+        if kind == "chat":
+            reply = assistant.chat(args.text)
+        elif kind == "summarize":
+            reply = assistant.summarize(args.text, goal=args.goal)
+        else:
+            reply = assistant.review(args.text, goal=args.goal)
+    except ValueError as exc:
+        print(f"ollama-{kind} 参数非法：{exc}", file=sys.stderr)
+        return 2
+    payload = reply.to_dict()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if args.enable_local:
+            print(f"⚠ {IDENTITY_WARNING}")
+        print(f"模型来源：{payload['source_label']}")
+        print(payload["text"])
+        if payload["truncated"]:
+            print("⚠ 模型输出已被截断")
+        print(payload["note"])
+    if payload["degraded_to_mock"] and not args.allow_degraded:
+        return EXIT_DEGRADED
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -329,6 +364,23 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-degraded", action="store_true",
         help="降级 Mock 时仍退出 0（默认退出码 3）")
     ollama_plan_parser.add_argument("--json", action="store_true")
+    for name, help_text in (
+            ("ollama-chat", "本地模型对话（默认 Mock 降级）"),
+            ("ollama-summarize", "本地模型总结产出（默认 Mock 抽取式）"),
+            ("ollama-review", "本地模型审查建议（不覆盖平台审计）")):
+        assistant_parser = sub.add_parser(name, help=help_text)
+        assistant_parser.add_argument("--text", required=True,
+                                      help="输入文本")
+        assistant_parser.add_argument("--goal", default="",
+                                      help="任务目标（总结/审查可选）")
+        assistant_parser.add_argument(
+            "--enable-local", action="store_true",
+            help="显式启用：仅连接本机 127.0.0.1:11434")
+        assistant_parser.add_argument("--model", default="llama3.1")
+        assistant_parser.add_argument(
+            "--allow-degraded", action="store_true",
+            help="降级 Mock 时仍退出 0（默认退出码 3）")
+        assistant_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         config = load_model_config(args.config)
@@ -344,6 +396,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_ollama_status(args)
     if args.command == "ollama-plan":
         return _cmd_ollama_plan(args)
+    if args.command in ("ollama-chat", "ollama-summarize",
+                        "ollama-review"):
+        return _cmd_ollama_assistant(
+            args, args.command.removeprefix("ollama-"))
     return _cmd_route_test(router, args)
 
 

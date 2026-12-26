@@ -140,7 +140,9 @@ def _ro_query(db_path: Path, query: str, params: tuple = ()):
 
 
 def collect_overview(root: Path | None = None,
-                     data_dir: Path | None = None) -> dict:
+                     data_dir: Path | None = None, *,
+                     enable_local_model: bool = False,
+                     local_model: str = "llama3.1") -> dict:
     """控制台总览：复用现有聚合函数，逐项降级不崩溃。"""
     root = Path(root) if root else ROOT
     data_dir = Path(data_dir) if data_dir else root / "data"
@@ -155,6 +157,7 @@ def collect_overview(root: Path | None = None,
 
     from .agent_chat import pending_approvals
     from .agent_improvement import collect_evaluation
+    from .local_assistant import local_model_status
     from .automation_rules import collect_rules
     from .metrics_history import collect_topology, collect_trends
     from .observability import collect_alerts, collect_health
@@ -232,6 +235,16 @@ def collect_overview(root: Path | None = None,
     return {
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
+        # 当前模型来源（配置口径，不连接回环）：默认 Mock，
+        # 显式 --enable-local 才标注本地模型。
+        "model": _safe(
+            lambda: local_model_status(
+                transport_enabled=enable_local_model is True,
+                model=local_model),
+            {"provider": "mock_fallback", "model": local_model,
+             "transport_enabled": False,
+             "source_label": "Mock（本地模型状态不可用）",
+             "identity_verified": False}),
         "home": home,
         "health": health,
         "alerts": alerts,
@@ -1038,6 +1051,7 @@ document.getElementById('mine-status').innerHTML=table(['项','值'],[
 ['进行中任务',home.in_progress||0],
 ['未确认告警',unack],
 ['待审批',(d.approvals||{}).pending||0],
+['模型来源',(d.model||{}).source_label||'Mock（本地模型未启用）'],
 ['数据生成时间',d.generated_at||'-']].map(function(r){
 return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}));}
 function render(d){
@@ -1236,6 +1250,7 @@ var tag=r.status==='completed'?'<span class="tag done">已完成</span>':
 '<span class="tag wait">'+esc(r.status)+'</span>');
 card.innerHTML='<div class="q">🧑 '+esc(text)+'</div>'+
 '<div class="meta">'+tag+
+(r.model_label?'<span class="dim">模型 '+esc(r.model_label)+'</span>':'')+
 (r.verdict?'<span class="dim">审计 '+esc(r.verdict)+'</span>':'')+
 (r.audit_id?'<span class="dim">审计ID '+esc(r.audit_id)+'</span>':'')+
 '</div><pre></pre>'+
@@ -1284,7 +1299,10 @@ class LocalConsoleServer:
     def __init__(self, *, root: Path | None = None,
                  data_dir: Path | None = None,
                  port: int = 0, token: str | None = None,
-                 host: str = BIND_HOST):
+                 host: str = BIND_HOST,
+                 enable_local_model: bool = False,
+                 local_model: str = "llama3.1",
+                 local_model_transport=None):
         if host != BIND_HOST:
             raise ConsoleError(
                 f"local console binds {BIND_HOST} only; "
@@ -1303,6 +1321,11 @@ class LocalConsoleServer:
         if (self.data_dir / "console_audit.sqlite3").is_symlink():
             raise ConsoleError("console audit db must not be a symlink")
         self.audit = ConsoleAudit(self.data_dir / "console_audit.sqlite3")
+        # 本地模型：默认禁用=Mock；显式启用才连本机 Ollama 回环，
+        # 对话总结与总览来源标注同口径。transport 注入仅供测试。
+        self.enable_local_model = enable_local_model is True
+        self.local_model = local_model
+        self._local_model_transport = local_model_transport
         self._chat_service = None
         self._chat_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -1383,6 +1406,9 @@ class LocalConsoleServer:
             from .agent_chat import build_chat_service
             self._chat_service = build_chat_service(
                 root=self.root, data_dir=self.data_dir,
+                enable_local_model=self.enable_local_model,
+                local_model=self.local_model,
+                local_model_transport=self._local_model_transport,
                 session_id="console")
         return self._chat_service
 
@@ -1523,7 +1549,10 @@ class LocalConsoleServer:
             return self._send(handler, 200, _PAGE.encode("utf-8"),
                               "text/html; charset=utf-8")
         if path == "/api/overview":
-            payload = collect_overview(self.root, self.data_dir)
+            payload = collect_overview(
+                self.root, self.data_dir,
+                enable_local_model=self.enable_local_model,
+                local_model=self.local_model)
             self.audit.record(kind="read", endpoint=path, status=200,
                               detail="overview")
             return self._send_json(handler, 200, payload)
