@@ -2,7 +2,7 @@
 
 一键备份：data/ 关键库（*.sqlite3 一致性快照、tasks.json、
 paper_trading/*.json、plugin_state.json）+ config/*.json +
-skills/*.json + plugins/*.json 打包 zip，
+skills/*.json + plugins/*.json + pipelines/*.json 打包 zip，
 带清单（manifest.json：逐文件 sha256/大小/类型）与哈希校验，
 保留最近 N 份轮转。密钥类文件（.env*、*secret*、*token*、*.key、
 *.pem、credentials*、隐藏文件、符号链接、锁/WAL 侧车）硬排除，
@@ -45,7 +45,7 @@ MAX_KEEP = 100
 MAX_BACKUP_ENTRIES = 1_000
 MAX_BACKUP_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
-_ALLOWED_TOP = ("data", "config", "skills", "plugins")
+_ALLOWED_TOP = ("data", "config", "skills", "plugins", "pipelines")
 
 _SECRET_NAME = re.compile(
     r"(^\.env($|\.)|secret|token|credential|passwd|password|"
@@ -126,7 +126,7 @@ def collect_backup_sources(root: Path) -> list[tuple[Path, str, str]]:
         if paper.is_dir():
             for path in sorted(paper.glob("*.json")):
                 consider(path, f"data/paper_trading/{path.name}", "json")
-    for top in ("config", "skills", "plugins"):
+    for top in ("config", "skills", "plugins", "pipelines"):
         folder = root / top
         if folder.is_dir():
             for path in sorted(folder.glob("*.json")):

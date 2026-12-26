@@ -1,0 +1,14 @@
+{
+  "name": "research_execute_audit",
+  "title": "研究→执行→审计协作流水线",
+  "description": "专长角色先研究规划，再只读执行，最后审计员独立复核验收；未启用角色只规划不执行。",
+  "stages": [
+    {"name": "research", "title": "研究", "role": "specialist",
+     "acceptance": ["专长角色与能力明确", "研究产出非空"]},
+    {"name": "execute", "title": "执行", "role": "specialist",
+     "acceptance": ["只读工具执行成功", "产出非空", "有审计记录"]},
+    {"name": "audit", "title": "审计", "role": "auditor",
+     "acceptance": ["审计员给出 PASS/FAIL", "验收标记齐全"]}
+  ],
+  "acceptance": ["三段产出齐全并逐段传递", "审计 PASS", "经验沉淀进执行角色记忆区"]
+}

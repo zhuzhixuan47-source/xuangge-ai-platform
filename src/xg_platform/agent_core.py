@@ -56,6 +56,21 @@ def _tokens(text: str) -> set[str]:
 
 
 # ---------------------------------------------------------------- 记忆
+# 角色记忆命名空间：每个专业角色独立区 + 全员共享区。旧记忆与
+# 未指定命名空间的写入一律归共享区（向后兼容）；召回指定角色时
+# 只看该角色区 + 共享区，绝不串到其他角色的私有经验。
+SHARED_MEMORY_NAMESPACE = "shared"
+_NAMESPACE_RE = re.compile(r"[a-z][a-z0-9_]{1,63}")
+
+
+def validate_memory_namespace(namespace: str) -> str:
+    if not isinstance(namespace, str) \
+            or not _NAMESPACE_RE.fullmatch(namespace):
+        raise ValueError(
+            "memory namespace must match [a-z][a-z0-9_]{1,63}")
+    return namespace
+
+
 @dataclass(frozen=True)
 class MemoryRecord:
     memory_id: str
@@ -66,10 +81,11 @@ class MemoryRecord:
     created_at: str
     expires_at: str | None
     score: float = 0.0
+    namespace: str = SHARED_MEMORY_NAMESPACE
 
 
 class AgentMemoryStore:
-    """长期记忆：重要性、过期、标签与关键词召回评分。"""
+    """长期记忆：重要性、过期、标签、关键词召回与角色命名空间隔离。"""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -81,8 +97,19 @@ class AgentMemoryStore:
                     tags_json TEXT NOT NULL, importance REAL NOT NULL,
                     source TEXT NOT NULL, created_at TEXT NOT NULL,
                     expires_at TEXT, access_count INTEGER NOT NULL DEFAULT 0,
-                    last_accessed_at TEXT)
+                    last_accessed_at TEXT,
+                    namespace TEXT NOT NULL DEFAULT 'shared')
             """)
+            # 旧库迁移：无 namespace 列时补列，历史记忆归共享区。
+            columns = {row[1] for row in db.execute(
+                "PRAGMA table_info(agent_memories)")}
+            if "namespace" not in columns:
+                db.execute(
+                    "ALTER TABLE agent_memories ADD COLUMN namespace "
+                    "TEXT NOT NULL DEFAULT 'shared'")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_memories_namespace "
+                "ON agent_memories(namespace)")
             db.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -93,6 +120,7 @@ class AgentMemoryStore:
     def remember(self, content: str, *, tags: list[str] | None = None,
                  importance: float = 0.5, source: str = "agent",
                  ttl_days: float | None = None,
+                 namespace: str = SHARED_MEMORY_NAMESPACE,
                  now: datetime | None = None) -> MemoryRecord:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("memory content must not be empty")
@@ -118,27 +146,38 @@ class AgentMemoryStore:
                            and len(t) <= 128 for t in tags):
             raise ValueError("tags must be a list of non-empty strings")
         tags = list(tags)
+        namespace = validate_memory_namespace(namespace)
         moment = now or _now()
         expires = (moment + timedelta(days=ttl_days)).isoformat() \
             if ttl_days is not None else None
         record = MemoryRecord(
             memory_id=str(uuid.uuid4()), content=content.strip(),
             tags=tuple(tags), importance=float(importance), source=source,
-            created_at=moment.isoformat(), expires_at=expires)
+            created_at=moment.isoformat(), expires_at=expires,
+            namespace=namespace)
         with closing(self._connect()) as db:
             db.execute(
-                "INSERT INTO agent_memories VALUES (?,?,?,?,?,?,?,0,NULL)",
+                "INSERT INTO agent_memories(id,content,tags_json,"
+                "importance,source,created_at,expires_at,access_count,"
+                "last_accessed_at,namespace) "
+                "VALUES (?,?,?,?,?,?,?,0,NULL,?)",
                 (record.memory_id, record.content,
                  json.dumps(list(record.tags), ensure_ascii=False),
                  record.importance, record.source, record.created_at,
-                 record.expires_at))
+                 record.expires_at, record.namespace))
             db.commit()
         return record
 
     def recall(self, query: str, *, tags: list[str] | None = None,
                limit: int = 5, now: datetime | None = None,
-               min_score: float = 0.0) -> list[MemoryRecord]:
-        """关键词+标签+重要性评分召回；过期记忆不召回并顺手清理。"""
+               min_score: float = 0.0,
+               namespace: str | None = None,
+               include_shared: bool = True) -> list[MemoryRecord]:
+        """关键词+标签+重要性评分召回；过期记忆不召回并顺手清理。
+
+        namespace=None 为旧口径（全部）；指定角色时只召回该角色区
+        （include_shared 时加共享区），其他角色私有记忆永不串入。
+        """
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
         if query is not None and not isinstance(query, str):
@@ -151,12 +190,28 @@ class AgentMemoryStore:
                 or not isinstance(min_score, (int, float)) \
                 or not math.isfinite(min_score):
             raise ValueError("min_score must be a finite number")
+        if namespace is not None:
+            namespace = validate_memory_namespace(namespace)
+        if type(include_shared) is not bool:
+            raise ValueError("include_shared must be bool")
         moment = now or _now()
         self.purge_expired(now=moment)
         query_tokens = _tokens(query or "")
         wanted_tags = {t.casefold() for t in (tags or [])}
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT * FROM agent_memories").fetchall()
+            if namespace is None:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories").fetchall()
+            elif include_shared and \
+                    namespace != SHARED_MEMORY_NAMESPACE:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories WHERE namespace IN "
+                    "(?,?)", (namespace, SHARED_MEMORY_NAMESPACE)
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories WHERE namespace=?",
+                    (namespace,)).fetchall()
             scored: list[MemoryRecord] = []
             for row in rows:
                 decoded = self._decode_row(row)
@@ -176,7 +231,8 @@ class AgentMemoryStore:
                     memory_id=row["id"], content=row["content"],
                     tags=row_tags, importance=float(row["importance"]),
                     source=row["source"], created_at=row["created_at"],
-                    expires_at=row["expires_at"], score=score))
+                    expires_at=row["expires_at"], score=score,
+                    namespace=self._row_namespace(row)))
             scored.sort(key=lambda r: (-r.score, r.created_at))
             top = scored[:limit]
             for record in top:
@@ -197,6 +253,11 @@ class AgentMemoryStore:
         if not isinstance(tags, list) or not all(
                 isinstance(t, str) for t in tags):
             return None
+        namespace = row["namespace"] if "namespace" in row.keys() \
+            else SHARED_MEMORY_NAMESPACE
+        if not isinstance(namespace, str) \
+                or not _NAMESPACE_RE.fullmatch(namespace):
+            return None
         if not isinstance(row["content"], str) \
                 or not isinstance(row["id"], str) \
                 or not isinstance(row["source"], str) \
@@ -215,19 +276,51 @@ class AgentMemoryStore:
             db.commit()
             return cursor.rowcount
 
-    def count(self) -> int:
-        with closing(self._connect()) as db:
-            return int(db.execute(
-                "SELECT COUNT(*) FROM agent_memories").fetchone()[0])
+    @staticmethod
+    def _row_namespace(row) -> str:
+        value = row["namespace"] if "namespace" in row.keys() \
+            else SHARED_MEMORY_NAMESPACE
+        return value if isinstance(value, str) \
+            and _NAMESPACE_RE.fullmatch(value) \
+            else SHARED_MEMORY_NAMESPACE
 
-    def recent(self, limit: int = 10) -> list[MemoryRecord]:
+    def count(self, namespace: str | None = None) -> int:
+        with closing(self._connect()) as db:
+            if namespace is None:
+                return int(db.execute(
+                    "SELECT COUNT(*) FROM agent_memories").fetchone()[0])
+            namespace = validate_memory_namespace(namespace)
+            return int(db.execute(
+                "SELECT COUNT(*) FROM agent_memories WHERE namespace=?",
+                (namespace,)).fetchone()[0])
+
+    def namespace_counts(self) -> dict[str, int]:
+        """各命名空间记忆条数（坏命名空间行归共享区口径不计入）。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT namespace, COUNT(*) FROM agent_memories "
+                "GROUP BY namespace").fetchall()
+        return {row[0]: int(row[1]) for row in rows
+                if isinstance(row[0], str)
+                and _NAMESPACE_RE.fullmatch(row[0])}
+
+    def recent(self, limit: int = 10,
+               namespace: str | None = None) -> list[MemoryRecord]:
         """最近沉淀的记忆（不计召回、不改访问计数）。"""
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
+        if namespace is not None:
+            namespace = validate_memory_namespace(namespace)
         with closing(self._connect()) as db:
-            rows = db.execute(
-                "SELECT * FROM agent_memories ORDER BY created_at DESC, "
-                "id DESC LIMIT ?", (limit * 4,)).fetchall()
+            if namespace is None:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories ORDER BY created_at "
+                    "DESC, id DESC LIMIT ?", (limit * 4,)).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories WHERE namespace=? "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (namespace, limit * 4)).fetchall()
         records = []
         for row in rows:
             tags = self._decode_row(row)
@@ -237,7 +330,8 @@ class AgentMemoryStore:
                 memory_id=row["id"], content=row["content"],
                 tags=tags, importance=float(row["importance"]),
                 source=row["source"], created_at=row["created_at"],
-                expires_at=row["expires_at"]))
+                expires_at=row["expires_at"],
+                namespace=self._row_namespace(row)))
             if len(records) >= limit:
                 break
         return records
@@ -626,8 +720,16 @@ class CompositeAgentService:
                       arguments: dict[str, Any],
                       model_fixture: Any = None,
                       executor_agent: str = "engineering",
-                      tags: list[str] | None = None) -> CompositeResult:
-        recalled = self.memory.recall(goal, tags=tags, limit=5)
+                      tags: list[str] | None = None,
+                      memory_namespace: str | None = None
+                      ) -> CompositeResult:
+        # 指定命名空间时召回只看该角色区+共享区，经验沉淀进该区；
+        # 不指定保持旧口径（全部召回、沉淀共享区）。
+        if memory_namespace is not None:
+            memory_namespace = validate_memory_namespace(
+                memory_namespace)
+        recalled = self.memory.recall(
+            goal, tags=tags, limit=5, namespace=memory_namespace)
         adjustment = self.improvement.planner_adjustment(tool_id) \
             if self.improvement is not None else None
         nodes = self.planner.decompose(
@@ -713,7 +815,9 @@ class CompositeAgentService:
                 status=status, verdict=verdict_value,
                 summary=summary_text, goal=goal,
                 recalled_memories=len(recalled),
-                steps=len(outcomes))
+                steps=len(outcomes),
+                memory_namespace=memory_namespace
+                or SHARED_MEMORY_NAMESPACE)
             return record.review_id
         states = {nid: o.state for nid, o in outcomes.items()}
         verdict = verdict_holder.get("verdict")
@@ -745,7 +849,8 @@ class CompositeAgentService:
             f"任务「{goal}」经 {tool_id} 只读执行成功并通过审计；"
             f"产出摘要：{execute.output[:200]}",
             tags=(tags or []) + ["experience", tool_id],
-            importance=0.7, source=f"composite:{task_id}")
+            importance=0.7, source=f"composite:{task_id}",
+            namespace=memory_namespace or SHARED_MEMORY_NAMESPACE)
         return CompositeResult(
             task_id=task_id, status="completed", verdict="PASS",
             node_states=states, output=execute.output,

@@ -52,6 +52,8 @@ from .readonly_agent_loop import (
 )
 from .registry import load_registry
 from .skills import SkillError, SkillRunner, load_skills, match_skill
+from .specialist_collaboration import (
+    CollaborationError, CollaborationPipeline, load_pipeline_template)
 from .task_queue import QueuedTask, TaskQueue
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -484,6 +486,18 @@ class AgentChatService:
             self.skills = {}  # 坏技能包不拖垮对话入口，CLI 校验报错
         self.skill_runner = SkillRunner(
             self.composite, improvement=self.improvement)
+        # 多智能体协作：专长路由 + 研究→执行→审计流水线；模板
+        # 文件损坏时回退内置模板，不拖垮对话入口。
+        try:
+            pipeline_template = load_pipeline_template(
+                self.root / "pipelines" / "research_execute_audit.json")
+        except CollaborationError:
+            from .specialist_collaboration import DEFAULT_TEMPLATE
+            pipeline_template = DEFAULT_TEMPLATE
+        self.collaboration = CollaborationPipeline(
+            runtime=self.runtime, composite=self.composite,
+            memory=self.memory, coordinator=self.coordinator,
+            template=pipeline_template)
         # 多轮对话上下文：同 session_id 跨进程恢复（指代/待澄清）。
         self.conversation_store = ConversationStore(
             self.data_dir / "agent_state.sqlite3")
@@ -994,11 +1008,17 @@ class AgentChatService:
                 "/reviews 最近复盘 · /health 健康检查 · "
                 "/alerts [ack <id>] 告警中心 · /backup [create] 数据备份 · "
                 "/rules [tick|enable <id>|disable <id>] 自动化规则 · "
+                "/collab <任务> 协作流水线（研究→执行→审计）· "
+                "/roles 智能体团队与专长 · "
                 "/context 对话上下文 · /new 新会话（清空上下文）· "
                 "/exit 退出\n"
                 "自然语言示例：查看项目结构 / 读取 README.md / "
                 "搜索包含 Guardian 的文件 / 查看 git 状态 / 系统信息 / "
                 "做一次项目巡检")
+        if command == "collab":
+            return self._collab_text(argument)
+        if command == "roles":
+            return self._roles_text()
         if command == "skills":
             return self._skills_text()
         if command == "plugins":
@@ -1041,6 +1061,51 @@ class AgentChatService:
         if command in ("exit", "quit"):
             return "__EXIT__"
         return f"未知命令 /{command}，用 /help 查看。"
+
+    def _collab_text(self, argument: str) -> str:
+        goal = argument.strip()
+        if not goal:
+            return ("用法：/collab <任务>（按领域派给专长角色，"
+                    "研究→执行→审计三段；未启用角色只规划不执行）")
+        routed = route_task(goal)
+        tool_id = routed.tool_id or "project.list_directory"
+        arguments = routed.arguments if routed.tool_id else {"path": ""}
+        if routed.action == "blocked_write":
+            return ("写意图不在协作流水线自动执行：须提交写请求并经"
+                    "人工审批（tools/approvals.py），未批准一律不写。")
+        try:
+            result = self.collaboration.run(
+                task_id=f"collab-{uuid.uuid4().hex[:12]}",
+                goal=goal, domain=routed.domain,
+                tool_id=tool_id, arguments=arguments)
+        except (CollaborationError, ValueError) as exc:
+            return f"协作流水线被拒绝：{exc}"
+        self.tasks.record(
+            task_id=result.task_id, source="collaboration",
+            goal=goal, routed_agent=result.assignment.agent_id,
+            executor_agent=result.assignment.agent_id
+            if result.status == "completed" else None,
+            tool_id=tool_id, status=result.status,
+            verdict=result.verdict, summary=result.summary,
+            output=result.output, audit_id=result.audit_id)
+        return result.render()
+
+    def _roles_text(self) -> str:
+        counts = self.memory.namespace_counts()
+        lines = ["智能体团队（专长路由 · 角色记忆隔离）："]
+        for row in self.collaboration.router.roster():
+            state = "已启用" if row["enabled"] else "未启用（只规划）"
+            lines.append(
+                f"- {row['agent_name']}({row['agent_id']}) "
+                f"领域 {row['domain']} · {state} · 研究能力 "
+                f"{row['research_capability']} · 记忆区 "
+                f"{row['memory_namespace']}"
+                f"（{counts.get(row['memory_namespace'], 0)} 条）")
+        lines.append(
+            f"共享记忆区 shared（{counts.get('shared', 0)} 条）："
+            "全员可召回；各角色私有记忆互不串入。")
+        lines.append("用 /collab <任务> 走研究→执行→审计流水线。")
+        return "\n".join(lines)
 
     def _context_text(self) -> str:
         ctx = self.context
@@ -1232,7 +1297,8 @@ class AgentChatService:
         if not records:
             return head + "\n（暂无）"
         return head + "\n" + "\n".join(
-            f"- [{r.created_at[:19]}] {r.content[:160]}"
+            f"- [{r.created_at[:19]}][{r.namespace}] "
+            f"{r.content[:160]}"
             f"（标签 {', '.join(r.tags) or '无'}）" for r in records)
 
     def _approvals_text(self) -> str:

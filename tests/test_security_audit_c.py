@@ -334,8 +334,10 @@ class MemoryTests(unittest.TestCase):
             for i, bad in enumerate(("not-json", '"str"', "[1,2]",
                                      '{"a":1}')):
                 db.execute(
-                    "INSERT INTO agent_memories VALUES "
-                    "(?,?,?,?,?,?,?,0,NULL)",
+                    "INSERT INTO agent_memories(id,content,tags_json,"
+                    "importance,source,created_at,expires_at,"
+                    "access_count,last_accessed_at,namespace) VALUES "
+                    "(?,?,?,?,?,?,?,0,NULL,'shared')",
                     (f"bad{i}", "alpha beta", bad, 0.5, "t",
                      "2026-01-01", None))
             db.commit()

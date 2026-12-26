@@ -189,3 +189,9 @@
 - 仪表盘新增「调度健康 SCHEDULER」区 + KPI 卡，本地控制台工作台同步区块（`/api/overview` 新增 `scheduler` 聚合），显示状态/上次 tick/下次预计/来源结果/心跳数，未挂载时给出生成脚本指引；token/CSRF/审计口径不变。
 - 自动化规则新增事件 `scheduler_stale`（条件 `stale_after_seconds` 默认 1800、范围 300..604800）：调度停滞时可触发白名单动作（如 notify_alert/enqueue_task），从未 tick 不触发。注意规则评估本身靠 tick 驱动：计划任务完全停摆时需靠健康检查/仪表盘/手动 `check-stale` 发现。
 - 默认巡检规则包 `py tools\scheduler_setup.py rule-pack`：显式命令才添加每日 03:00 备份（create_backup keep=7）、critical 告警自动巡检（alert_raised→enqueue 查看项目结构）、队列空闲报告（queue_idle→generate_report 走审批门）三条规则；幂等，同名已存在跳过绝不覆盖 Cameron 已调整的规则。
+
+## 多智能体真协作深化（2026-12-26，零成本、智能体主线）
+- 角色专长路由 `specialist_collaboration.SpecialistRouter`：任务按领域关键词/显式领域派给专长角色（engineering 研发工程 / quant_research 量化研究 / global_intelligence 全球情报 / computer_automation 电脑自动化 / business_operations 商业运营，general 由总经理接单）；能力必须在该角色注册表权限内，不符直接 blocked 且绝不换角色绕过；未启用角色只给 plan-only 规划不执行工具；审计员（policy）永不作执行器。CLI `py tools\collaboration.py roles|route <任务> [--domain quant] [--json]`，对话 `/roles` 看团队名册。
+- 协作流水线模板（技能化）`pipelines/research_execute_audit.json`（严格校验：研究→执行→审计三段顺序固定、审计段必须审计员角色、未知字段拒绝；备份范围新增 pipelines/*.json）：研究段专长角色规划+角色记忆召回 → 执行段只读闭环（ticket/审计/成本门不变，工具执行需 project.read 能力、不足直接 blocked 不换角色）→ 审计段审计员独立复核验收标记；段间产出显式传递、每段验收检查、任一段不通过后续跳过。CLI `py tools\collaboration.py pipeline <任务> [--domain ..] [--path ..] [--marker ..]`，对话 `/collab <任务>`（写意图仍拦截走审批门）。
+- 角色记忆隔离：`agent_memories` 新增 `namespace` 列（旧库自动迁移、历史记忆归共享区 shared）；各角色独立记忆区（engineering/quant_research/…）+ 全员共享区，指定角色召回只看本角色区+共享区、私有经验互不串入，`include_shared=False` 只看本区；复合任务/复盘沉淀进执行角色区（不指定命名空间保持旧口径）。CLI `py tools\collaboration.py memory [--namespace engineering]` 看各区统计。
+- 安全边界不变：不启动 Listener/SCM、不发真实请求、未启用角色不执行、写/交易能力永不因路由获得、模型/规划输出永不构成授权。

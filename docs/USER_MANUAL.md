@@ -85,6 +85,22 @@ py tools\skills.py run project_inspection     # 直接跑项目巡检
 `document_summary` 文档摘要。对话里说「做一次项目巡检」也会触发。
 技能只能声明只读能力，写/交易能力在加载时就被拒绝。
 
+### 多智能体协作（collaboration）
+
+任务按领域自动派给专长角色：工程类给研发工程、行情/回测给量化研究、
+新闻情报给全球情报、营销文案给商业运营、桌面操作给电脑自动化。
+未启用的专业智能体只给研究规划、不执行；审计员只读复核。
+
+```powershell
+py tools\collaboration.py roles                # 团队名册/专长/记忆区
+py tools\collaboration.py route 分析 BTC 行情   # 派单预览（不执行）
+py tools\collaboration.py pipeline 查看项目结构 # 研究→执行→审计流水线
+py tools\collaboration.py memory               # 各角色记忆区统计
+```
+
+对话里 `/roles` 看团队、`/collab <任务>` 走三段流水线。各角色有独立
+记忆区（经验互不串入），共享区全员可召回。
+
 ## 6. 自主目标（goals）
 
 给智能体一个目标 + 验收标准，它自己拆步、执行、审计验收：
@@ -279,6 +295,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | Web 控制台 | `py tools\console.py` |
 | 仪表盘 | `py tools\dashboard.py` → 打开 `data\dashboard.html` |
 | 技能 | `py tools\skills.py list\|show\|run` |
+| 多智能体协作 | `py tools\collaboration.py roles\|route\|pipeline\|memory` |
 | 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover` |
 | 任务队列 | `py tools\queue.py submit\|list\|status\|cancel\|tick` |
 | 自动化规则 | `py tools\rules.py list\|add\|enable\|disable\|remove\|tick` |

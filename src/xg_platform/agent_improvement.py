@@ -268,7 +268,8 @@ class ImprovementEngine:
                status: str, verdict: str | None = None,
                summary: str = "", goal: str = "",
                recalled_memories: int = 0,
-               steps: int | None = None) -> ReviewRecord:
+               steps: int | None = None,
+               memory_namespace: str = "shared") -> ReviewRecord:
         record = build_review(
             task_id=task_id, kind=kind, category=category,
             status=status, verdict=verdict, summary=summary,
@@ -289,7 +290,8 @@ class ImprovementEngine:
                 tags=["review", kind, category,
                       "success" if status == "completed" else "failure"],
                 importance=0.85 if status == "completed" else 0.9,
-                source=f"review:{task_id}")
+                source=f"review:{task_id}",
+                namespace=memory_namespace)
             memory_id = stored.memory_id
         from dataclasses import replace
         return self.store.save(replace(record, memory_id=memory_id))
