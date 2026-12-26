@@ -385,6 +385,107 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "协作网络联邦骨架", "warn",
             f"状态读取失败 {type(exc).__name__}（按离线禁用处理）",
             "运行 py tools\\federation.py status 复查。"))
+    # v0.4：本地模型对话默认 Mock 降级（只读状态，不连接回环）
+    try:
+        from .local_assistant import local_model_status
+        assistant = local_model_status()
+        safe = assistant["provider"] == "mock_fallback" \
+            and assistant["transport_enabled"] is False \
+            and assistant["identity_verified"] is False
+        checks.append(_check(
+            "安全门", "本地模型对话",
+            "ok" if safe else "warn",
+            f"来源={assistant['provider']}，"
+            f"transport_enabled={assistant['transport_enabled']}，"
+            f"模型 {assistant['model']}，审查仅建议不覆盖审计结论",
+            "默认应 Mock 降级；显式 --enable-local 仅连本机回环，"
+            "模型输出永不构成授权。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "本地模型对话", "warn",
+            f"状态读取失败 {type(exc).__name__}（按 Mock 降级处理）",
+            "运行 py tools\\agent_chat.py /model 复查。"))
+    # v0.4：备份签名（只报密钥存在/指纹）+ 加密默认关
+    try:
+        import inspect
+
+        from .data_backup import backup_signing_status, create_backup
+        signing = backup_signing_status(root)
+        encrypt_default = inspect.signature(create_backup) \
+            .parameters["encrypt"].default
+        if signing["error"]:
+            checks.append(_check(
+                "安全门", "备份签名与加密", "fail",
+                f"签名密钥异常：{signing['error']}",
+                "保留现场人工处理；不要删密钥后重生，"
+                "否则旧签名备份不可验。"))
+        else:
+            checks.append(_check(
+                "安全门", "备份签名与加密",
+                "ok" if encrypt_default is False else "warn",
+                "签名密钥"
+                + (f"已生成（key_id={signing['key_id']}）"
+                   if signing["key_present"]
+                   else "未生成（首次备份时安全生成）")
+                + f"，新备份强制签名验签，加密默认关"
+                  f"（encrypt 默认={encrypt_default}，显式开启才加密）",
+                "加密须显式 create --encrypt 并保管口令；"
+                "签名密钥文件勿删勿外发。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "备份签名与加密", "warn",
+            f"状态读取失败 {type(exc).__name__}",
+            "运行 py tools\\backup.py list 复查备份与签名状态。"))
+    # v0.4：控制台手机端体验标记 + 零外部资源（不启动服务）
+    try:
+        from .local_console import _PAGE
+        markers = ("detail-sheet", "quick-grid", "skel",
+                   "POLL_MS", "visibilitychange")
+        missing = [m for m in markers if m not in _PAGE]
+        external = [f for f in ("http://", "https://", "<link",
+                                "@import") if f in _PAGE]
+        safe = not missing and not external \
+            and "setInterval(refresh" not in _PAGE
+        checks.append(_check(
+            "安全门", "控制台手机端体验",
+            "ok" if safe else "warn",
+            "详情抽屉/一键宫格/骨架屏/轮询节流"
+            + ("齐全" if not missing else f"缺 {missing}")
+            + "，零外部资源" + ("" if not external
+                                else f"（发现 {external}）")
+            + "，仅 127.0.0.1+token",
+            "恢复 local_console 页面到发布版；"
+            "不要引入外部资源或无节流轮询。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "控制台手机端体验", "warn",
+            f"页面检查失败 {type(exc).__name__}",
+            "运行 py tools\\console.py --help 复查入口。"))
+    # v0.4：量化组合纯模拟（合成数据小样本，不发请求）
+    try:
+        from .paper_trading import generate_sample_candles
+        from .quant_research import run_strategy_combo_backtest
+        combo = run_strategy_combo_backtest(
+            generate_sample_candles(count=120, seed=7))
+        weights = combo["weights"]
+        safe = combo["simulated"] is True \
+            and "非实盘" in combo["disclaimer"] \
+            and weights["trend"] + weights["mean_reversion"] \
+            + weights["cash"] <= 1.0 + 1e-9 \
+            and combo["max_gross_exposure"] <= 1.0 + 1e-9
+        checks.append(_check(
+            "安全门", "量化组合模拟",
+            "ok" if safe else "warn",
+            f"合成样本 {combo['bars']} 根，权重和≤1 不加杠杆，"
+            f"失效检测={combo['decay']['status']}，"
+            "纯模拟非实盘/非投资建议",
+            "量化结果仅供模拟研究；实盘须 Cameron 单独批准"
+            "+风险限额+熔断，永不提币。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "量化组合模拟", "warn",
+            f"模拟检查失败 {type(exc).__name__}",
+            "运行 py tools\\quant_research.py combo --sample 复查。"))
     checks.append(_check(
         "安全门", "生产 Listener/SCM", "ok",
         "未启动（doctor 不启动任何服务；启动须 Cameron 单独批准）"))

@@ -334,3 +334,9 @@
 - 风险预算与仓位建议 `risk_budget_report`：按袖套权重/波动率算总/净敞口、组合波动近似（总敞口加权、完全相关保守口径并标注）、风险贡献、日亏与回撤预算按风险贡献拆分；建议缩放只降不升（目标波动/总敞口/单袖套上限任一超限即缩），状态 within_budget/reduce_recommended + 告警码；仅模拟建议、不构成下单授权。
 - 策略失效检测 `detect_strategy_decay`：近期窗口 vs 开局基线窗口对比（均值收益衰减、夏普低于下限、近期负收益、回撤破限、胜率下滑）+ 滚动夏普下穿/回撤首破扫描，状态 healthy/watch/decayed/insufficient_data；只告警供人工复核，不自动暂停/调仓/下单，样本不足不下失效结论。
 - CLI `py tools\quant_research.py combo|risk-budget|decay`（UTF-8，拒绝退出码 2）：`combo --sample|--file`、`risk-budget --equity --allocations name:weight:vol,...`、`decay --sample|--file|--equities`；手册/quickstart 同步。不启动 Listener/SCM、不发真实请求、不接真实交易，全部标注模拟/非实盘/非投资建议，实盘仍需 Cameron 单独批准+风险限额+熔断+永不提币。新增测试 13 例（组合权重/完整桶防重绘/均值回归反转/现金余量、风险预算只降不升/预算拆分/校验、衰减检出/健康/样本不足、CLI）。
+
+## v0.4 收官（版本 0.4.0 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 0.4.0：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README 测试基线更新为 Windows 1812/1812（v0.4 第四轮量化组合后基线）并补 v0.4 能力清单；CHANGELOG 新增 0.4.0 条目（本地模型对话/备份签名加密/控制台手机端体验/量化组合 + 未开启与残余）。
+- 整合验收升级 16→20 项：新增只读检查「本地模型对话（默认 Mock 降级）」（provider=mock_fallback、transport_enabled=False、对话/总结/审查降级标注、审查 advisory NOT TESTED，不连接回环）、「备份签名与加密口径」（签名密钥状态只报指纹、验收备份签名复核通过、加密默认关 encrypt=False）、「控制台手机端体验（不启动服务）」（详情抽屉/一键宫格/骨架屏/轮询节流标记、零外部资源、旧 setInterval 已移除、总览模型来源默认 Mock）、「量化组合回测（纯模拟）」（合成数据组合回测 simulated+非实盘标注、权重和≤1 不加杠杆、失效检测状态、风险预算建议只降不升）；结论行更新 v0.4。隔离沙箱口径不变，不污染真实 data/。
+- doctor 同步：安全门新增本地模型对话/备份签名与加密/控制台手机端体验/量化组合模拟四项只读检查（状态函数默认口径，不连接回环、不回显签名密钥、合成小样本纯模拟），偏离默认 warn（签名密钥损坏 fail）+修复建议；手册同步。
+- 发布包导出验证：`tools/export_package.py` 导出 0.4.0 可移植包并 verify 清单哈希/排除口径（不含 data/密钥，含 local_assistant/data_backup 签名加密/quant_research 组合源码），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。

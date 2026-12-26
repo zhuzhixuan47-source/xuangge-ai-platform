@@ -1,7 +1,7 @@
 # 轩哥 AI 智能体平台
 
-> 当前版本：0.3.0（本地优先、零成本离线运行）
-> 测试基线：1767/1767（Windows 全量验证，2026-12-26；v0.3 收官基线）
+> 当前版本：0.4.0（本地优先、零成本离线运行）
+> 测试基线：1812/1812（Windows 全量验证，2026-12-26；v0.4 收官基线）
 > 变更记录：[CHANGELOG.md](CHANGELOG.md)；发布前检查：[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)
 > 新手入口：`py tools\quickstart.py` 一键体检+演示；完整说明见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 
@@ -79,6 +79,19 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
   信任分级/记忆共享策略，全部离线不联网不监听；外部实例默认
   untrusted、记忆默认不共享、委托受理永不 acceptable
   （HMAC 无法核验对端），接网前须非对称签名+公钥钉住。
+- **本地模型对话（v0.4）**：对话/总结/审查可走 Ollama 本地模型
+  （显式 `--enable-local` 才连回环，默认 Mock 降级并标注来源），
+  输出净化+结构校验，审查仅建议不覆盖平台审计结论，
+  模型输出永不构成授权。
+- **备份签名与加密（v0.4）**：新备份 HMAC-SHA256 清单签名、
+  恢复强制验签（篡改/密钥缺失拒绝，旧无签名包须显式放行），
+  可选口令加密导出默认关、显式开启，口令不走命令行参数。
+- **控制台手机端体验（v0.4）**：任务/队列/审批详情底部抽屉、
+  常用任务一键宫格、首屏骨架屏、轮询节流（隐藏暂停/失败退避），
+  安全口径不变（仅 127.0.0.1、token/CSRF、零外部资源）。
+- **量化研究深化（v0.4，纯模拟）**：多周期趋势+均值回归组合
+  回测（完整桶防未来泄漏、权重和 ≤1 不加杠杆）、风险预算与
+  仓位建议（只降不升）、策略失效检测（只告警不自动调仓）。
 - **交易铺路（模拟）**：OKX 只读连接器骨架（GET 白名单、传输禁用、
   无 key）、纸面交易、多策略回测与策略实验室（参数网格、样本外
   过拟合检测、评分卡、逐根回放落表、风控报告）；无实盘，
@@ -108,7 +121,8 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 
 - [docs/USER_MANUAL.md](docs/USER_MANUAL.md)：用户手册（命令速查+安全边界）
 - `docs/AGENT_RUNTIME.md`：智能体运行时逐轮记录
-- `docs/SECURITY_AUDIT_R1.md` / `docs/SECURITY_AUDIT_R2.md`：安全审计报告
+- `docs/SECURITY_AUDIT_R1.md` / `docs/SECURITY_AUDIT_R2.md` /
+  `docs/SECURITY_AUDIT_R3.md`：安全审计报告
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录
 - `docs/RELEASE_CHECKLIST.md`：发布检查清单
 - `docs/H2D_ACCEPTANCE_R1.md`：H2-D 隔离验收记录

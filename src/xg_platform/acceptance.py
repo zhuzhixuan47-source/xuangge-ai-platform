@@ -1,4 +1,4 @@
-"""全平台整合验收（v0.3 收官）：模拟 Cameron 一天使用，逐项判定。
+"""全平台整合验收（v0.4 收官）：模拟 Cameron 一天使用，逐项判定。
 
 默认隔离模式：在临时目录搭沙箱根（拷贝真实 config/skills/plugins/
 pipelines 与版本文档，data 全新隔离），跑巡检/对话/技能/目标/队列/
@@ -269,6 +269,7 @@ def run_acceptance(root: Path | None = None,
                 create_backup, restore_drill, verify_backup)
             backup = create_backup(work_root, keep=3)
             path = Path(backup["path"])
+            ctx["backup_path"] = path
             verified = verify_backup(path, root=work_root)
             _expect(verified["ok"] and verified["signature_verified"],
                     "备份签名校验失败")
@@ -379,6 +380,120 @@ def run_acceptance(root: Path | None = None,
             return ("联邦离线未启动，外部默认 untrusted，"
                     "记忆默认 deny，委托永不 acceptable")
         steps.run("联邦骨架（默认不信任）", federation_step)
+
+        def local_assistant_step():
+            # v0.4：默认 Mock 降级不连接（连回环也不连），
+            # 对话/总结/审查来源如实标注，审查仅建议。
+            from .local_assistant import (
+                build_local_assistant, local_model_status)
+            status = local_model_status()
+            _expect(status["provider"] == "mock_fallback"
+                    and status["transport_enabled"] is False,
+                    f"本地模型对话默认口径漂移：{status}")
+            _expect(status["identity_verified"] is False,
+                    "本地模型身份未验证标注缺失")
+            assistant = build_local_assistant()
+            chat = assistant.chat("平台状态怎么样")
+            _expect(chat.source == "mock_fallback" and chat.degraded,
+                    "默认对话未降级 Mock")
+            summary = assistant.summarize(
+                "巡检完成。健康分 95。", goal="验收总结")
+            _expect(summary.source == "mock_fallback"
+                    and summary.degraded and summary.text,
+                    "默认总结未降级 Mock 抽取式")
+            review = assistant.review("任务产出示例", goal="验收审查")
+            _expect(review.source == "mock_fallback"
+                    and review.advisory_verdict == "NOT TESTED",
+                    "默认审查应为 Mock NOT TESTED 建议")
+            return ("本地模型对话默认 Mock 降级未连接回环，"
+                    "对话/总结/审查来源标注，审查仅建议")
+        steps.run("本地模型对话（默认 Mock 降级）", local_assistant_step)
+
+        def backup_signing_step():
+            # v0.4：签名强制验签 + 加密默认关显式开启口径。
+            import inspect
+
+            from .data_backup import (
+                backup_signing_status, create_backup,
+                is_encrypted_backup, verify_backup)
+            _expect(inspect.signature(create_backup)
+                    .parameters["encrypt"].default is False,
+                    "备份加密默认应为关")
+            signing = backup_signing_status(work_root)
+            _expect(signing["error"] is None
+                    and signing["key_present"] is True
+                    and signing["key_id"],
+                    f"备份签名密钥状态异常：{signing}")
+            path = ctx.get("backup_path")
+            _expect(path is not None and Path(path).is_file(),
+                    "验收备份包缺失，无法复核签名口径")
+            _expect(not is_encrypted_backup(Path(path)),
+                    "默认备份不应加密")
+            verified = verify_backup(Path(path), root=work_root)
+            _expect(verified["ok"] and verified["signed"]
+                    and verified["signature_verified"] is True,
+                    "备份签名复核失败")
+            return ("备份 HMAC 签名强制验签通过，"
+                    "加密默认关（显式开启才加密）")
+        steps.run("备份签名与加密口径", backup_signing_step)
+
+        def console_ux_step():
+            # v0.4：手机端详情抽屉/一键宫格/骨架屏/轮询节流
+            # 只查页面标记与聚合口径，不启动服务。
+            from .local_console import _PAGE, collect_overview
+            for marker in ("detail-sheet", "quick-grid",
+                           "常用任务一键入口", "skel", "shimmer",
+                           "POLL_MS", "visibilitychange"):
+                _expect(marker in _PAGE,
+                        f"控制台页面缺体验标记 {marker}")
+            _expect("setInterval(refresh" not in _PAGE,
+                    "旧无节流轮询未移除")
+            for forbidden in ("http://", "https://", "<link",
+                              "@import"):
+                _expect(forbidden not in _PAGE,
+                        f"控制台页面含外部资源 {forbidden}")
+            overview = collect_overview(work_root, work_data)
+            model = overview.get("model") or {}
+            _expect(model.get("provider") == "mock_fallback"
+                    and model.get("transport_enabled") is False,
+                    f"控制台模型来源口径漂移：{model}")
+            return ("控制台详情抽屉/一键宫格/骨架屏/轮询节流齐全，"
+                    "零外部资源，模型来源默认 Mock")
+        steps.run("控制台手机端体验（不启动服务）", console_ux_step)
+
+        def quant_combo_step():
+            # v0.4：合成数据纯模拟组合回测 + 风险预算只降不升，
+            # 不发请求、不接真实交易。
+            from .paper_trading import generate_sample_candles
+            from .quant_research import (
+                risk_budget_report, run_strategy_combo_backtest)
+            result = run_strategy_combo_backtest(
+                generate_sample_candles(count=240, seed=42))
+            _expect(result["simulated"] is True
+                    and "非实盘" in result["disclaimer"],
+                    "量化组合未标注纯模拟")
+            weights = result["weights"]
+            _expect(weights["trend"] + weights["mean_reversion"]
+                    + weights["cash"] <= 1.0 + 1e-9,
+                    f"组合权重和超 1：{weights}")
+            _expect(result["max_gross_exposure"] <= 1.0 + 1e-9,
+                    "组合总敞口超 1（疑似加杠杆）")
+            _expect(result["decay"]["status"] in (
+                "healthy", "watch", "decayed", "insufficient_data"),
+                "策略失效检测状态异常")
+            budget = risk_budget_report(
+                10_000,
+                [{"name": "trend", "weight": 0.6, "volatility": 0.5},
+                 {"name": "meanrev", "weight": 0.4,
+                  "volatility": 0.3}],
+                target_vol=0.2)
+            _expect(budget["simulated"] is True
+                    and budget["suggested_scale"] <= 1.0,
+                    "风险预算建议应只降不升")
+            return ("量化组合回测纯模拟（权重和≤1 不加杠杆），"
+                    f"失效检测 {result['decay']['status']}，"
+                    "风险预算只降不升，非投资建议")
+        steps.run("量化组合回测（纯模拟）", quant_combo_step)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -401,7 +516,8 @@ def format_acceptance(report: dict) -> str:
         else "真实根（留下正常运行痕迹）"
     lines = [f"轩哥AI智能体平台整合验收 v{report['version']}（{mode}）",
              "模拟 Cameron 一天：巡检→对话→技能→目标→队列→规则→"
-             "报告→备份→健康→控制台→doctor→Ollama→多模态→联邦"]
+             "报告→备份→健康→控制台→doctor→Ollama→多模态→联邦→"
+             "本地模型对话→备份签名→控制台体验→量化组合"]
     for step in report["steps"]:
         icon = "✅" if step["status"] == "PASS" else "❌"
         lines.append(f"{icon} [{step['status']}] {step['name']}"
@@ -410,6 +526,6 @@ def format_acceptance(report: dict) -> str:
                  f"PASS {report['passed']} / FAIL {report['failed']}"
                  f"（共 {len(report['steps'])} 项）")
     if report["verdict"] == "PASS":
-        lines.append("v0.3 收官验收通过。生产 Listener/SCM、真实远程"
+        lines.append("v0.4 收官验收通过。生产 Listener/SCM、真实远程"
                      "模型、联邦互联、实盘仍未开启，须 Cameron 单独批准。")
     return "\n".join(lines)
