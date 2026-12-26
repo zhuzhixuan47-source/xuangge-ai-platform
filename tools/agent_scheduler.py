@@ -161,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
             # 调度整合：同一格再单步消费一个队列任务（不常驻）。
             queued = service.tick_queue(worker_id="scheduler-worker",
                                         now=now)
+            print("调度心跳已落表（tools/scheduler_setup.py "
+                  "status 查看上次/下次 tick）。")
             if queued is None:
                 print("任务队列为空。")
             else:

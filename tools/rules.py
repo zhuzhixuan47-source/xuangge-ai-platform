@@ -12,7 +12,8 @@
     py tools\\rules.py enable|disable|remove <rule_id或名称>
     py tools\\rules.py tick [--json]     单步评估（挂计划任务周期跑）
 
-事件：alert_raised/task_failed/health_below/schedule/queue_idle。
+事件：alert_raised/task_failed/health_below/schedule/queue_idle/
+scheduler_stale。
 动作白名单：enqueue_task/generate_report/create_backup/
 notify_alert（只读/受控，不绕审批门/能力边界）。
 条件/参数也可用 --condition/--params 传 JSON 对象。
@@ -70,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--name", required=True)
     add.add_argument("--event", required=True,
                      help="alert_raised/task_failed/health_below/"
-                          "schedule/queue_idle")
+                          "schedule/queue_idle/scheduler_stale")
     add.add_argument("--action", required=True,
                      help="enqueue_task/generate_report/"
                           "create_backup/notify_alert")
@@ -83,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--category", default=None, help="告警类别过滤")
     add.add_argument("--threshold", type=int, default=None,
                      help="health_below 健康分阈值")
+    add.add_argument("--stale-seconds", type=int, default=None,
+                     help="scheduler_stale 未 tick 阈值秒（默认 1800）")
     add.add_argument("--interval", type=int, default=None,
                      help="schedule 间隔秒数（>=300）")
     add.add_argument("--daily-at", default=None,
@@ -135,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.event == "health_below" \
                     and args.threshold is not None:
                 condition["threshold"] = args.threshold
+            elif args.event == "scheduler_stale" \
+                    and args.stale_seconds is not None:
+                condition["stale_after_seconds"] = args.stale_seconds
             elif args.event == "schedule":
                 if args.interval is not None:
                     condition["interval_seconds"] = args.interval

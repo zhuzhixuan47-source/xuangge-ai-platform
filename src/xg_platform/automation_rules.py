@@ -15,6 +15,8 @@ rule_executions）。默认无规则、零自动执行；只有 Cameron 显式
 - health_below   健康分低于阈值（threshold 默认 90）
 - schedule       定时（interval_seconds 间隔或 daily_at 每日时刻）
 - queue_idle     任务队列空闲（无 queued/running）
+- scheduler_stale 调度器长时间未 tick（stale_after_seconds
+                 默认 1800；从未 tick 不触发，未挂载不算故障）
 
 动作（白名单，只读/受控，绝不绕安全门）：
 - enqueue_task   入队一个任务（执行仍走对话路由/写意图拦截/
@@ -48,7 +50,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[2]
 
 EVENT_TYPES = ("alert_raised", "task_failed", "health_below",
-               "schedule", "queue_idle")
+               "schedule", "queue_idle", "scheduler_stale")
 ACTION_TYPES = ("enqueue_task", "generate_report", "create_backup",
                 "notify_alert")
 MAX_RULES = 100
@@ -159,6 +161,12 @@ def validate_condition(event_type: str, condition: Any) -> dict:
             raise RuleError("daily_at 须为 HH:MM（24 小时）")
     elif event_type == "queue_idle":
         _check_keys(condition, set(), "queue_idle 条件")
+    elif event_type == "scheduler_stale":
+        _check_keys(condition, {"stale_after_seconds"},
+                    "scheduler_stale 条件")
+        condition["stale_after_seconds"] = _check_int(
+            condition.get("stale_after_seconds", 1800),
+            "stale_after_seconds", 300, 7 * 24 * 3600)
     return condition
 
 
@@ -551,6 +559,22 @@ class RuleEngine:
             if key == rule.last_event_key:
                 return None
             return key, "任务队列空闲（无 queued/running）"
+        if rule.event_type == "scheduler_stale":
+            from .scheduler_setup import collect_scheduler_health
+            threshold = cond.get("stale_after_seconds", 1800)
+            health = collect_scheduler_health(
+                self.data_dir, now=now,
+                stale_after_seconds=threshold)
+            if not health["stale"]:
+                return None
+            key = (f"scheduler_stale:{health['last_tick_at']}:"
+                   f"{now.date().isoformat()}")
+            if key == rule.last_event_key:
+                return None
+            age_minutes = (health["age_seconds"] or 0) // 60
+            return key, (f"调度器已 {age_minutes} 分钟未 tick"
+                         f"（上次 {str(health['last_tick_at'])[:19]}，"
+                         f"阈值 {threshold // 60} 分钟）")
         return None
 
     # ---------------------------------------------------------- 动作执行

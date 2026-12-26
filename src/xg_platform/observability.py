@@ -376,6 +376,31 @@ def collect_health(root: Path | None = None,
             label, "ok" if count is not None else "warn",
             f"{count} 条" if count is not None else "未初始化/不可读"))
 
+    # 调度心跳：从未 tick = 自动调度未挂载（可选，不扣分）；
+    # 曾经 tick 后长时间停滞才扣分并可进告警中心。
+    try:
+        from .scheduler_setup import collect_scheduler_health
+        sched = collect_scheduler_health(data_dir)
+        if sched["status"] == "never":
+            checks.append(_check(
+                "调度心跳", "ok",
+                "从未 tick（自动调度未挂载，可选；"
+                "tools/scheduler_setup.py scripts 生成挂载脚本）"))
+        elif sched["stale"]:
+            checks.append(_check(
+                "调度心跳", "warn",
+                f"已 {(sched['age_seconds'] or 0) // 60} 分钟未 tick"
+                f"（上次 {str(sched['last_tick_at'])[:19]}），"
+                "请检查 Windows 计划任务"))
+        else:
+            checks.append(_check(
+                "调度心跳", "ok",
+                f"上次 tick {str(sched['last_tick_at'])[:19]}，"
+                f"下次预计 {str(sched['next_expected_at'])[:19]}"))
+    except Exception as exc:
+        checks.append(_check("调度心跳", "warn",
+                             f"无法读取 {type(exc).__name__}"))
+
     # 未确认告警
     alerts = collect_alerts(data_dir)
     checks.append(_check(

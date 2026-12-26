@@ -155,6 +155,7 @@ def collect_overview(root: Path | None = None,
     from .metrics_history import collect_topology, collect_trends
     from .observability import collect_alerts, collect_health
     from .plugins import collect_plugins
+    from .scheduler_setup import collect_scheduler_health
     from .skills import load_skills
     from .task_queue import collect_queue
 
@@ -234,6 +235,12 @@ def collect_overview(root: Path | None = None,
         "alerts": alerts,
         "evaluation": evaluation,
         "queue": queue,
+        "scheduler": _safe(
+            lambda: collect_scheduler_health(data_dir),
+            {"available": False, "status": "never",
+             "last_tick_at": None, "next_expected_at": None,
+             "age_seconds": None, "stale": False,
+             "heartbeat_count": 0}),
         "rules": _safe(lambda: collect_rules(data_dir),
                        {"available": False, "rules": [],
                         "enabled_count": 0, "total": 0,
@@ -506,6 +513,8 @@ data-anchor="sec-tasks">查看全部 ›</button></h2>
 <section class="card"><h2>健康检查 HEALTH</h2><div id="health"></div></section>
 <section class="card" id="sec-queue"><h2>任务队列 QUEUE</h2>
 <div id="queue"></div></section>
+<section class="card" id="sec-scheduler"><h2>调度健康 SCHEDULER</h2>
+<div id="scheduler"></div></section>
 <section class="card" id="sec-rules"><h2>自动化规则 RULES</h2>
 <div id="rules"></div></section>
 <section class="card" id="sec-tasks"><h2>最近任务 TASKS</h2>
@@ -769,6 +778,21 @@ document.getElementById('queue').innerHTML=
 return '<tr><td>'+esc(String(t.title||t.text||'').slice(0,42))+
 '</td><td>'+esc(t.priority)+'</td><td>'+statusTag(t.status)+
 '</td><td>'+esc(whenText(t.created_at))+'</td></tr>';}));
+var sched=d.scheduler||{};
+document.getElementById('scheduler').innerHTML=
+(!sched.last_tick_at?
+'<p class="dim">从未 tick（自动调度未挂载，可选）。生成挂载脚本：'+
+'py tools\\scheduler_setup.py scripts，审阅后自己运行 '+
+'data\\install_scheduler_task.ps1（每 5 分钟 tick）。</p>':
+'<p class="dim">'+(sched.stale?'<span class="bad">⚠ 已停滞</span>':
+'<span class="ok">✅ 正常</span>')+
+' · 上次 tick '+esc(String(sched.last_tick_at).slice(0,19))+
+'（'+esc(Math.floor((sched.age_seconds||0)/60))+' 分钟前）'+
+' · 下次预计 '+esc(String(sched.next_expected_at||'-').slice(0,19))+
+' · 来源 '+esc(sched.last_source||'-')+
+' / '+esc(sched.last_status||'-')+
+' · 心跳 '+esc(sched.heartbeat_count||0)+' 条</p>'+
+'<p class="dim">'+esc(sched.last_detail||'')+'</p>');
 var rules=d.rules||{};
 document.getElementById('rules').innerHTML=
 '<p class="dim">规则 '+esc(rules.enabled_count||0)+'/'+

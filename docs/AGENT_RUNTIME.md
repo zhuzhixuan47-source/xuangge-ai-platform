@@ -182,3 +182,10 @@
 - 本地控制台首页按 Cameron 分享的手机端 UI 稿改造：深蓝科技感、X logo、「轩哥AI智能体平台 / 让AI为你工作，创造更大价值」、内联 SVG 机器人吉祥物 + 气泡问候（按本地时段早上好/下午好/晚上好，兄弟）+「开始任务」按钮、四宫格卡（智能对话→对话视图、任务管理→工作台队列区、智能体团队→工作台拓扑区、自动化控制→工作台规则区）、运行状态区、最近任务列表（已完成/执行中/排队中/失败标签）、底部导航（首页/工作台/发布任务+/消息/我的，消息与铃铛带未确认告警角标）。移动优先响应式（手机宽度适配、桌面居中限宽 560px），零外部资源。
 - 数据全部真实聚合：`/api/overview` 新增 `home`（问候、今日完成任务、进行中任务=队列排队+执行+运行中目标、任务成功率、健康分/状态、未确认告警数）、`queue`（collect_queue）、`rules`（collect_rules），逐项降级不编造；工作台保留原总览（KPI/趋势/拓扑/健康/队列/规则/任务/目标/记忆/技能/插件），消息视图含告警确认与审批决定，我的视图含平台状态与安全边界。
 - 安全口径完全不变：仅 127.0.0.1、token 鉴权、CSRF 自定义头+同源 Origin、请求体上限、二次确认审批、审计哈希链、CSP/no-store/nosniff、动态内容全转义；不启动 Listener/SCM，不发真实请求。
+
+## 调度器真自动化准备（2026-12-26，零成本、智能体主线）
+- 计划任务脚本生成 `scheduler_setup.write_scheduler_scripts` + CLI `py tools\scheduler_setup.py scripts [--interval-minutes 5]`：只把 `data/install_scheduler_task.ps1` 与 `data/uninstall_scheduler_task.ps1` 两个可审计文本脚本原子写入 data/（utf-8-sig、返回 sha256），**不执行、不直接安装**；Cameron 审阅后自己运行安装脚本才生效（当前用户 Interactive+Limited，不需要管理员），每 5 分钟运行 `py tools\agent_scheduler.py tick --once`（规则评估+到期定时巡检+一个队列任务，单步不常驻，MultipleInstances IgnoreNew、执行上限 10 分钟），不启动生产 Listener/SCM、不联网、不读凭据。卸载脚本注销同名任务 `XuanggeAIPlatformSchedulerTick`，不删平台数据。
+- tick 心跳：`AgentScheduler.tick` 每格（含无到期任务）落 `data/agent_state.sqlite3` 的 `scheduler_heartbeats`（保留最近 500 条，失败也落 failed 心跳后原样抛出）；`collect_scheduler_health` 只读聚合上次 tick/下次预计（上次+5 分钟）/年龄/是否停滞，缺失损坏降级。从未 tick 视为自动调度未挂载（可选，不扣健康分、不告警）；曾经 tick 后停滞超阈值（默认 30 分钟）健康检查扣分，`py tools\scheduler_setup.py check-stale` 进告警中心（dedupe 带上次 tick 时刻，同一次停滞只报一次、合并计数）。
+- 仪表盘新增「调度健康 SCHEDULER」区 + KPI 卡，本地控制台工作台同步区块（`/api/overview` 新增 `scheduler` 聚合），显示状态/上次 tick/下次预计/来源结果/心跳数，未挂载时给出生成脚本指引；token/CSRF/审计口径不变。
+- 自动化规则新增事件 `scheduler_stale`（条件 `stale_after_seconds` 默认 1800、范围 300..604800）：调度停滞时可触发白名单动作（如 notify_alert/enqueue_task），从未 tick 不触发。注意规则评估本身靠 tick 驱动：计划任务完全停摆时需靠健康检查/仪表盘/手动 `check-stale` 发现。
+- 默认巡检规则包 `py tools\scheduler_setup.py rule-pack`：显式命令才添加每日 03:00 备份（create_backup keep=7）、critical 告警自动巡检（alert_raised→enqueue 查看项目结构）、队列空闲报告（queue_idle→generate_report 走审批门）三条规则；幂等，同名已存在跳过绝不覆盖 Cameron 已调整的规则。

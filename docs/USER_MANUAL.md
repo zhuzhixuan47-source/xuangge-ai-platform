@@ -201,6 +201,23 @@ py tools\agent_scheduler.py alerts
 就实现无人值守巡检 + 规则自动化 + 队列消费。定时任务只允许只读工具，
 失败自动告警。注意：是否挂计划任务由你决定，平台不会自己改系统设置。
 
+一键挂载准备（只生成脚本，不直接安装）：
+
+```powershell
+py tools\scheduler_setup.py scripts   # 生成 data\install_scheduler_task.ps1
+                                       # 与 data\uninstall_scheduler_task.ps1
+# 审阅脚本后自己运行（当前用户身份，不需要管理员）：
+powershell -ExecutionPolicy Bypass -File data\install_scheduler_task.ps1
+py tools\scheduler_setup.py status    # 调度心跳：上次/下次 tick
+py tools\scheduler_setup.py check-stale  # 长时间未 tick 进告警中心
+py tools\scheduler_setup.py rule-pack    # 显式添加默认巡检规则包（幂等）
+```
+
+挂载后每 5 分钟 tick 一次并落心跳，仪表盘/控制台「调度健康」区与
+健康检查都能看到上次/下次 tick；停滞超 30 分钟告警。默认规则包 =
+每日 03:00 备份 + critical 告警自动巡检 + 队列空闲报告，同名规则
+已存在时跳过不覆盖。卸载运行 `data\uninstall_scheduler_task.ps1`。
+
 ## 13. 备份与恢复（backup）
 
 ```powershell
@@ -270,6 +287,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 审批 | `py tools\approvals.py list\|show\|approve\|reject\|policy` |
 | 备份 | `py tools\backup.py create\|list\|verify\|drill\|restore\|cleanup` |
 | 定时调度 | `py tools\agent_scheduler.py list\|init-default\|tick --once` |
+| 调度挂载 | `py tools\scheduler_setup.py scripts\|status\|check-stale\|rule-pack` |
 | 知识库 | `py tools\knowledge.py list\|search\|add-file\|fetch` |
 | 文档/数据 | `py tools\documents.py parse\|analyze\|report` |
 | 评估/复盘 | `py tools\evaluate.py [--reviews]` |

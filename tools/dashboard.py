@@ -384,6 +384,19 @@ def collect_queue_section(data_dir: Path) -> dict:
                 "tasks": []}
 
 
+def collect_scheduler_section(data_dir: Path) -> dict:
+    """Scheduler heartbeat summary; missing/corrupt degrades."""
+    try:
+        from xg_platform.scheduler_setup import (
+            collect_scheduler_health)
+        return collect_scheduler_health(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "status": "never",
+                "last_tick_at": None, "next_expected_at": None,
+                "age_seconds": None, "stale": False,
+                "heartbeat_count": 0, "error": type(exc).__name__}
+
+
 def collect_rules_section(data_dir: Path) -> dict:
     """Automation rules summary; missing/corrupt degrades gracefully."""
     try:
@@ -450,6 +463,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "plugins": collect_plugins_section(data_dir),
         "queue": collect_queue_section(data_dir),
         "rules": collect_rules_section(data_dir),
+        "scheduler": collect_scheduler_section(data_dir),
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
         "status": collect_status(audit_db),
@@ -1203,6 +1217,47 @@ def _queue_section(queue_data: dict) -> str:
             + rows + "</table></div></section>")
 
 
+def _scheduler_section(sched: dict) -> str:
+    head = '<section class="card"><h2>调度健康 SCHEDULER</h2>'
+    sched = sched or {}
+    if sched.get("error"):
+        return (head + '<p class="note">调度心跳读取失败'
+                f'（{_esc(sched["error"])}）。</p></section>')
+    if sched.get("status") == "never" or not sched.get("last_tick_at"):
+        return (head + '<p class="empty">从未 tick（自动调度未挂载，'
+                '可选）。生成挂载脚本：'
+                '<code>py tools\\scheduler_setup.py scripts</code>，'
+                '审阅后自己运行 '
+                '<code>data\\install_scheduler_task.ps1</code>，'
+                '每 5 分钟 tick 一次；卸载脚本同目录生成。'
+                '</p></section>')
+    age = sched.get("age_seconds")
+    age_text = f"{int(age) // 60} 分钟前" if isinstance(age, int) \
+        else "-"
+    state = "⚠ 已停滞" if sched.get("stale") else "✅ 正常"
+    rows = (
+        f"<tr><td>状态</td><td>{state}</td></tr>"
+        f"<tr><td>上次 tick</td><td>"
+        f"{_esc(str(sched.get('last_tick_at') or '-')[:19])}"
+        f"（{_esc(age_text)}）</td></tr>"
+        f"<tr><td>下次预计</td><td>"
+        f"{_esc(str(sched.get('next_expected_at') or '-')[:19])}"
+        "</td></tr>"
+        f"<tr><td>来源 / 结果</td><td>"
+        f"{_esc(sched.get('last_source') or '-')} / "
+        f"{_esc(sched.get('last_status') or '-')}</td></tr>"
+        f"<tr><td>详情</td><td>"
+        f"{_esc(str(sched.get('last_detail') or '')[:160])}</td></tr>"
+        f"<tr><td>心跳总数</td><td>"
+        f"{_count(sched.get('heartbeat_count', 0))}</td></tr>")
+    intro = ('<p class="empty">计划任务周期 tick 心跳 · '
+             '长时间未 tick 进告警中心 · '
+             '<code>py tools\\scheduler_setup.py status</code> 查看 · '
+             '<code>check-stale</code> 停滞告警。</p>')
+    return (head + intro + '<div class="tablewrap"><table>'
+            + rows + "</table></div></section>")
+
+
 def _rules_section(rules_data: dict) -> str:
     head = '<section class="card"><h2>自动化规则 RULES</h2>'
     rules_data = rules_data or {}
@@ -1600,6 +1655,13 @@ def _kpi_section(dashboard: dict) -> str:
                   f"{_count(rules_data.get('enabled_count', 0))}/"
                   f"{_count(rules_data.get('total', 0))}",
                   "已启用/总数 · 默认无规则", ""))
+    sched_data = dashboard.get("scheduler") or {}
+    cards.append(("调度心跳 SCHEDULER",
+                  "停滞" if sched_data.get("stale") else
+                  "正常" if sched_data.get("last_tick_at") else "未挂载",
+                  "上次 tick " + _esc(
+                      str(sched_data.get("last_tick_at") or "-")[:16]),
+                  ""))
     cards.append(("待审批 APPROVALS",
                   _count(agents.get("pending_approvals", 0)),
                   "写请求待人工决定", ""))
@@ -1674,6 +1736,7 @@ def render_html(dashboard: dict) -> str:
         + _topology_section(dashboard.get("topology") or {})
         + _health_section(dashboard.get("health") or {})
         + _queue_section(dashboard.get("queue") or {})
+        + _scheduler_section(dashboard.get("scheduler") or {})
         + _rules_section(dashboard.get("rules") or {})
         + _agents_section(dashboard["agents"])
         + _goals_section(dashboard.get("goals") or {})

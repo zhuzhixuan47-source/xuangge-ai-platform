@@ -362,8 +362,34 @@ class AgentScheduler:
 
     def tick(self, runner: Callable[[ScheduledJob], Any], *,
              now: datetime | None = None) -> list[TickOutcome]:
-        """推进一格：执行全部到期任务并记录/告警，不常驻。"""
+        """推进一格：执行全部到期任务并记录/告警，不常驻。
+
+        每格 tick 落一条心跳（scheduler_heartbeats），供仪表盘/
+        控制台/健康检查/规则判断调度是否还活着；无到期任务也
+        落心跳（计划任务挂载后靠它证明在跑）。
+        """
         moment = _aware(now)
+        try:
+            outcomes = self._tick_due(runner, moment, now)
+        except Exception as exc:
+            from .scheduler_setup import safe_record_tick_heartbeat
+            safe_record_tick_heartbeat(
+                self.db_path, source="scheduler", status="failed",
+                detail=f"{type(exc).__name__}: {exc}"[:500],
+                now=moment)
+            raise
+        from .scheduler_setup import safe_record_tick_heartbeat
+        failed = sum(1 for o in outcomes if o.status != "completed")
+        safe_record_tick_heartbeat(
+            self.db_path, source="scheduler",
+            status="failed" if failed else "ok",
+            detail=f"到期任务 {len(outcomes)} 个，失败 {failed} 个",
+            now=moment)
+        return outcomes
+
+    def _tick_due(self, runner: Callable[[ScheduledJob], Any],
+                  moment: datetime,
+                  now: datetime | None) -> list[TickOutcome]:
         outcomes: list[TickOutcome] = []
         while len(outcomes) < MAX_TICK_EXECUTIONS:
             claimed = self._claim_due(moment)
