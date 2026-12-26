@@ -54,6 +54,8 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
          "语音/多模态状态（转写解析/播报稿/OCR 默认禁用）"),
         ("py tools\\federation.py status",
          "协作网络骨架（离线、外部实例默认不信任、记忆默认不共享）"),
+        ("py tools\\federation.py audit-verify",
+         "联邦决策审计哈希链校验（委托/共享留痕）"),
         ("py tools\\evaluate.py", "智能体能力评估与复盘"),
     )),
     ("安全与运维", (

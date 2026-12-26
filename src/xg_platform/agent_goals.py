@@ -4,6 +4,12 @@
 分解为子任务 -> 逐个执行 -> 每步评估 -> 决定下一步
 （continue 继续 / adjust 调整重试 / complete 完成 / fail 失败上报）。
 步数与成本预算为硬上限：超限自动停并上报，绝不无界循环。
+终身预算（v0.5，R3 残余收尾）：单次运行预算之外另有跨运行累计
+上限（步数与成本，默认单次预算的 10 倍、硬顶 500 步 / 50 USD），
+累计用量以 goal_steps 全历史为准，重跑不重置；终身预算耗尽后
+拒绝再跑，须显式调高终身预算（tools/goals.py run
+--lifetime-max-steps/--lifetime-max-cost）才可继续，防失败目标
+被无限重跑烧预算。
 完成判定由审计员复核验收标准（标记须出现在产出中、全部步骤
 成功、审计记录齐全），验收失败不标记完成。
 
@@ -45,9 +51,14 @@ GOAL_RERUNNABLE = frozenset({GOAL_PENDING, GOAL_FAILED,
                              GOAL_BUDGET_EXCEEDED,
                              GOAL_ACCEPTANCE_FAILED})
 
-MAX_STEPS_HARD_CAP = 50          # 步数预算硬顶，防失控循环
-MAX_COST_HARD_CAP = Decimal("5")  # 模拟成本预算硬顶（USD）
+MAX_STEPS_HARD_CAP = 50          # 单次步数预算硬顶，防失控循环
+MAX_COST_HARD_CAP = Decimal("5")  # 单次模拟成本预算硬顶（USD）
 STEP_COST_FLOOR = Decimal("0.0005")  # 每步最低模拟记账，预算必收敛
+# 终身预算：跨运行累计硬顶与默认倍数（默认 = 单次预算 × 10，
+# 不超过硬顶）。显式设置同样受硬顶约束，调高须人工显式操作。
+LIFETIME_MAX_STEPS_HARD_CAP = 500
+LIFETIME_MAX_COST_HARD_CAP = Decimal("50")
+LIFETIME_BUDGET_MULTIPLIER = 10
 
 _SPLIT_RE = re.compile(r"[；;。\n]|，然后|然后|接着|之后|最后|并且|同时")
 
@@ -68,6 +79,10 @@ class Goal:
     acceptance: tuple[str, ...]
     max_steps: int
     max_cost_usd: str
+    # 终身预算（跨运行累计上限）；0/"0" 表示未显式设置，
+    # 由 default_lifetime_budget 按单次预算派生（旧行兼容）。
+    lifetime_max_steps: int = 0
+    lifetime_max_cost_usd: str = "0"
     status: str = GOAL_PENDING
     steps_used: int = 0
     cost_used_usd: str = "0"
@@ -83,6 +98,8 @@ class Goal:
             "acceptance": list(self.acceptance),
             "max_steps": self.max_steps,
             "max_cost_usd": self.max_cost_usd,
+            "lifetime_max_steps": self.lifetime_max_steps,
+            "lifetime_max_cost_usd": self.lifetime_max_cost_usd,
             "status": self.status, "steps_used": self.steps_used,
             "cost_used_usd": self.cost_used_usd,
             "verdict": self.verdict, "summary": self.summary,
@@ -116,6 +133,11 @@ class GoalRunResult:
     reused_from: str | None = None
     template_id: str | None = None
     self_check_scores: tuple[float, ...] = ()
+    # 终身预算口径：本次运行结束后的跨运行累计用量与上限。
+    lifetime_steps_used: int = 0
+    lifetime_cost_used_usd: str = "0"
+    lifetime_max_steps: int = 0
+    lifetime_max_cost_usd: str = "0"
 
     def to_dict(self) -> dict:
         return {
@@ -130,6 +152,10 @@ class GoalRunResult:
             "reused_from": self.reused_from,
             "template_id": self.template_id,
             "self_check_scores": list(self.self_check_scores),
+            "lifetime_steps_used": self.lifetime_steps_used,
+            "lifetime_cost_used_usd": self.lifetime_cost_used_usd,
+            "lifetime_max_steps": self.lifetime_max_steps,
+            "lifetime_max_cost_usd": self.lifetime_max_cost_usd,
         }
 
 
@@ -142,10 +168,59 @@ def _validate_budget(max_steps: int, max_cost_usd: Any) -> Decimal:
         cost = Decimal(str(max_cost_usd))
     except (InvalidOperation, ValueError) as exc:
         raise GoalError("max_cost_usd must be a number") from exc
-    if cost <= 0 or cost > MAX_COST_HARD_CAP:
+    if not cost.is_finite() or cost <= 0 \
+            or cost > MAX_COST_HARD_CAP:
         raise GoalError(
             f"max_cost_usd must be within (0, {MAX_COST_HARD_CAP}]")
     return cost
+
+
+def default_lifetime_budget(max_steps: int,
+                            max_cost_usd: Any) -> tuple[int, Decimal]:
+    """终身预算默认值：单次预算 × 倍数，不超过终身硬顶。"""
+    steps = min(LIFETIME_MAX_STEPS_HARD_CAP,
+                max_steps * LIFETIME_BUDGET_MULTIPLIER)
+    cost = min(LIFETIME_MAX_COST_HARD_CAP,
+               Decimal(str(max_cost_usd)) * LIFETIME_BUDGET_MULTIPLIER)
+    return steps, cost
+
+
+def _validate_lifetime_budget(lifetime_max_steps: Any,
+                              lifetime_max_cost_usd: Any,
+                              *, max_steps: int,
+                              max_cost_usd: Any) -> tuple[int, Decimal]:
+    """校验/派生终身预算。None 表示按单次预算派生默认。
+
+    显式值受终身硬顶约束；允许小于单次预算（终身先绑定，
+    等价于更紧的累计上限），但必须为正。
+    """
+    default_steps, default_cost = default_lifetime_budget(
+        max_steps, max_cost_usd)
+    if lifetime_max_steps is None:
+        steps = default_steps
+    else:
+        if not isinstance(lifetime_max_steps, int) \
+                or isinstance(lifetime_max_steps, bool) \
+                or not 1 <= lifetime_max_steps \
+                <= LIFETIME_MAX_STEPS_HARD_CAP:
+            raise GoalError(
+                "lifetime_max_steps must be within "
+                f"[1, {LIFETIME_MAX_STEPS_HARD_CAP}]")
+        steps = lifetime_max_steps
+    if lifetime_max_cost_usd is None:
+        cost = default_cost
+    else:
+        try:
+            cost = Decimal(str(lifetime_max_cost_usd))
+        except (InvalidOperation, ValueError) as exc:
+            raise GoalError(
+                "lifetime_max_cost_usd must be a number") from exc
+        if not cost.is_finite() or cost <= 0 \
+                or cost > LIFETIME_MAX_COST_HARD_CAP:
+            raise GoalError(
+                "lifetime_max_cost_usd must be within "
+                f"(0, {LIFETIME_MAX_COST_HARD_CAP}]")
+    return steps, cost
 
 
 class GoalStore:
@@ -162,6 +237,8 @@ class GoalStore:
                     acceptance_json TEXT NOT NULL,
                     max_steps INTEGER NOT NULL,
                     max_cost_usd TEXT NOT NULL,
+                    lifetime_max_steps INTEGER,
+                    lifetime_max_cost_usd TEXT,
                     status TEXT NOT NULL, steps_used INTEGER NOT NULL,
                     cost_used_usd TEXT NOT NULL, verdict TEXT,
                     summary TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -179,6 +256,26 @@ class GoalStore:
                     goal_id TEXT NOT NULL, at TEXT NOT NULL,
                     event TEXT NOT NULL, detail TEXT NOT NULL);
             """)
+            # 终身预算列迁移（旧库）：加列并按单次预算派生回填，
+            # 回填只写上限不改历史用量；累计用量以 goal_steps 为准。
+            columns = {r[1] for r in db.execute(
+                "PRAGMA table_info(agent_goals)")}
+            for name, kind in (("lifetime_max_steps", "INTEGER"),
+                               ("lifetime_max_cost_usd", "TEXT")):
+                if name not in columns:
+                    db.execute(
+                        f"ALTER TABLE agent_goals ADD COLUMN {name} {kind}")
+            legacy = db.execute(
+                "SELECT goal_id, max_steps, max_cost_usd FROM agent_goals "
+                "WHERE lifetime_max_steps IS NULL "
+                "OR lifetime_max_cost_usd IS NULL").fetchall()
+            for goal_id, max_steps, max_cost in legacy:
+                steps, cost = default_lifetime_budget(
+                    int(max_steps), max_cost)
+                db.execute(
+                    "UPDATE agent_goals SET lifetime_max_steps=?, "
+                    "lifetime_max_cost_usd=? WHERE goal_id=?",
+                    (steps, str(cost), goal_id))
             db.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -188,12 +285,26 @@ class GoalStore:
 
     @staticmethod
     def _row_goal(row: sqlite3.Row) -> Goal:
+        keys = row.keys()
+        lifetime_steps = row["lifetime_max_steps"] \
+            if "lifetime_max_steps" in keys else None
+        lifetime_cost = row["lifetime_max_cost_usd"] \
+            if "lifetime_max_cost_usd" in keys else None
+        if not lifetime_steps or not lifetime_cost:
+            # 未迁移行（只读旧库等）：按单次预算派生，不放宽。
+            derived_steps, derived_cost = default_lifetime_budget(
+                int(row["max_steps"]), row["max_cost_usd"])
+            lifetime_steps = lifetime_steps or derived_steps
+            lifetime_cost = lifetime_cost or str(derived_cost)
         return Goal(
             goal_id=row["goal_id"], title=row["title"],
             description=row["description"],
             acceptance=tuple(json.loads(row["acceptance_json"])),
             max_steps=row["max_steps"],
-            max_cost_usd=row["max_cost_usd"], status=row["status"],
+            max_cost_usd=row["max_cost_usd"],
+            lifetime_max_steps=int(lifetime_steps),
+            lifetime_max_cost_usd=str(lifetime_cost),
+            status=row["status"],
             steps_used=row["steps_used"],
             cost_used_usd=row["cost_used_usd"], verdict=row["verdict"],
             summary=row["summary"], created_at=row["created_at"],
@@ -202,7 +313,9 @@ class GoalStore:
     def create(self, *, title: str, description: str,
                acceptance: list[str] | tuple[str, ...],
                max_steps: int = 10,
-               max_cost_usd: Any = "0.10") -> Goal:
+               max_cost_usd: Any = "0.10",
+               lifetime_max_steps: int | None = None,
+               lifetime_max_cost_usd: Any = None) -> Goal:
         title = (title or "").strip()
         description = (description or "").strip()
         if not title or len(title) > 200:
@@ -214,25 +327,37 @@ class GoalStore:
         if not criteria or len(criteria) > 20:
             raise GoalError("goal requires 1..20 acceptance criteria")
         cost = _validate_budget(max_steps, max_cost_usd)
+        lifetime_steps, lifetime_cost = _validate_lifetime_budget(
+            lifetime_max_steps, lifetime_max_cost_usd,
+            max_steps=max_steps, max_cost_usd=cost)
         stamp = _now()
         goal = Goal(
             goal_id=f"goal-{uuid.uuid4().hex[:12]}", title=title,
             description=description, acceptance=criteria,
             max_steps=max_steps, max_cost_usd=str(cost),
+            lifetime_max_steps=lifetime_steps,
+            lifetime_max_cost_usd=str(lifetime_cost),
             created_at=stamp, updated_at=stamp)
         with closing(self._connect()) as db:
             db.execute(
-                "INSERT INTO agent_goals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO agent_goals(goal_id,title,description,"
+                "acceptance_json,max_steps,max_cost_usd,"
+                "lifetime_max_steps,lifetime_max_cost_usd,status,"
+                "steps_used,cost_used_usd,verdict,summary,created_at,"
+                "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (goal.goal_id, goal.title, goal.description,
                  json.dumps(list(criteria), ensure_ascii=False),
-                 goal.max_steps, goal.max_cost_usd, goal.status, 0,
-                 "0", None, "", stamp, stamp))
+                 goal.max_steps, goal.max_cost_usd,
+                 goal.lifetime_max_steps, goal.lifetime_max_cost_usd,
+                 goal.status, 0, "0", None, "", stamp, stamp))
             db.execute(
                 "INSERT INTO goal_audit(goal_id,at,event,detail) "
                 "VALUES (?,?,?,?)",
                 (goal.goal_id, stamp, "goal_created",
                  f"title={title[:120]} max_steps={max_steps} "
-                 f"max_cost_usd={cost}"))
+                 f"max_cost_usd={cost} "
+                 f"lifetime_max_steps={lifetime_steps} "
+                 f"lifetime_max_cost_usd={lifetime_cost}"))
             db.commit()
         return goal
 
@@ -258,7 +383,9 @@ class GoalStore:
                verdict: str | None = None,
                summary: str | None = None,
                max_steps: int | None = None,
-               max_cost_usd: Any = None) -> Goal:
+               max_cost_usd: Any = None,
+               lifetime_max_steps: int | None = None,
+               lifetime_max_cost_usd: Any = None) -> Goal:
         goal = self.get(goal_id)
         if goal is None:
             raise GoalError(f"unknown goal {goal_id}")
@@ -267,6 +394,19 @@ class GoalStore:
                 max_steps if max_steps is not None else goal.max_steps,
                 max_cost_usd if max_cost_usd is not None
                 else goal.max_cost_usd)
+        # 终身预算调整须显式给值；调单次预算不自动放大终身预算。
+        lifetime_steps = lifetime_cost = None
+        if lifetime_max_steps is not None \
+                or lifetime_max_cost_usd is not None:
+            lifetime_steps, lifetime_cost = _validate_lifetime_budget(
+                lifetime_max_steps
+                if lifetime_max_steps is not None
+                else goal.lifetime_max_steps,
+                lifetime_max_cost_usd
+                if lifetime_max_cost_usd is not None
+                else goal.lifetime_max_cost_usd,
+                max_steps=goal.max_steps,
+                max_cost_usd=goal.max_cost_usd)
         fields: dict[str, Any] = {"updated_at": _now()}
         if status is not None:
             fields["status"] = status
@@ -282,6 +422,10 @@ class GoalStore:
             fields["max_steps"] = max_steps
         if max_cost_usd is not None:
             fields["max_cost_usd"] = str(Decimal(str(max_cost_usd)))
+        if lifetime_steps is not None:
+            fields["lifetime_max_steps"] = lifetime_steps
+        if lifetime_cost is not None:
+            fields["lifetime_max_cost_usd"] = str(lifetime_cost)
         assignments = ", ".join(f"{k}=?" for k in fields)
         with closing(self._connect()) as db:
             db.execute(f"UPDATE agent_goals SET {assignments} "
@@ -319,6 +463,36 @@ class GoalStore:
             if value.is_finite() and value > 0:
                 total += value
         return str(total)
+
+    def cumulative_steps(self, goal_id: str) -> int:
+        """跨运行累计步数（goal_steps 全历史，重跑不重置）。"""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT COUNT(*) FROM goal_steps WHERE goal_id=?",
+                (goal_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def lifetime_usage(self, goal_id: str) -> dict:
+        """终身预算用量/剩余/是否耗尽（累计口径）。"""
+        goal = self.get(goal_id)
+        if goal is None:
+            raise GoalError(f"unknown goal {goal_id}")
+        steps_used = self.cumulative_steps(goal_id)
+        cost_used = Decimal(self.cumulative_cost_usd(goal_id))
+        cost_cap = Decimal(goal.lifetime_max_cost_usd)
+        return {
+            "goal_id": goal_id,
+            "lifetime_steps_used": steps_used,
+            "lifetime_max_steps": goal.lifetime_max_steps,
+            "lifetime_steps_remaining": max(
+                0, goal.lifetime_max_steps - steps_used),
+            "lifetime_cost_used_usd": str(cost_used),
+            "lifetime_max_cost_usd": goal.lifetime_max_cost_usd,
+            "lifetime_cost_remaining_usd": str(
+                max(Decimal("0"), cost_cap - cost_used)),
+            "exhausted": steps_used >= goal.lifetime_max_steps
+            or cost_used + STEP_COST_FLOOR > cost_cap,
+        }
 
     def record_step(self, *, goal_id: str, step_index: int,
                     attempt: int, task: str, status: str,
@@ -547,10 +721,20 @@ class GoalRunner:
             raise GoalError(
                 f"goal {goal_id} already running or not rerunnable; "
                 "concurrent run refused")
+        # 终身预算：累计用量以 goal_steps 全历史为准（claim 只重置
+        # 本次计数，不动历史步），本次可用额度 = 终身上限 - 累计。
+        lifetime_prior_steps = self.store.cumulative_steps(goal_id)
+        lifetime_prior_cost = Decimal(
+            self.store.cumulative_cost_usd(goal_id))
+        lifetime_max_cost = Decimal(goal.lifetime_max_cost_usd)
         self.store.audit(
             goal_id, "goal_run_started",
             f"tasks={len(tasks)} max_steps={goal.max_steps} "
-            f"max_cost_usd={max_cost}")
+            f"max_cost_usd={max_cost} "
+            f"lifetime_steps={lifetime_prior_steps}/"
+            f"{goal.lifetime_max_steps} "
+            f"lifetime_cost={lifetime_prior_cost}/"
+            f"{lifetime_max_cost}")
         if plan is not None:
             self.store.audit(
                 goal_id, "goal_plan",
@@ -617,7 +801,11 @@ class GoalRunner:
             self.store.audit(
                 goal_id, "goal_run_finished",
                 f"status={status} verdict={verdict} "
-                f"steps={steps_used} cost={cost_used} {summary[:300]}")
+                f"steps={steps_used} cost={cost_used} "
+                f"lifetime_steps={lifetime_prior_steps + steps_used}/"
+                f"{goal.lifetime_max_steps} "
+                f"lifetime_cost={lifetime_prior_cost + cost_used}/"
+                f"{lifetime_max_cost} {summary[:300]}")
             return GoalRunResult(
                 goal_id=goal_id, status=status, verdict=verdict,
                 steps_used=steps_used, cost_used_usd=str(cost_used),
@@ -626,7 +814,27 @@ class GoalRunner:
                 plan_source=plan.source if plan else "decomposed",
                 reused_from=plan.reused_from if plan else None,
                 template_id=template_id,
-                self_check_scores=tuple(self_check_scores))
+                self_check_scores=tuple(self_check_scores),
+                lifetime_steps_used=lifetime_prior_steps + steps_used,
+                lifetime_cost_used_usd=str(
+                    lifetime_prior_cost + cost_used),
+                lifetime_max_steps=goal.lifetime_max_steps,
+                lifetime_max_cost_usd=goal.lifetime_max_cost_usd)
+
+        # 终身预算已耗尽：拒绝执行任何一步（不烧新预算），
+        # 须显式调高终身预算后才可再跑。
+        if lifetime_prior_steps >= goal.lifetime_max_steps \
+                or lifetime_prior_cost + STEP_COST_FLOOR \
+                > lifetime_max_cost:
+            decisions.append("fail:lifetime_budget_exhausted")
+            return finish(
+                GOAL_BUDGET_EXCEEDED, None,
+                f"终身预算已耗尽（累计步数 "
+                f"{lifetime_prior_steps}/{goal.lifetime_max_steps}、"
+                f"累计成本 {lifetime_prior_cost}/"
+                f"{lifetime_max_cost} USD），拒绝再跑；显式调高"
+                "终身预算（--lifetime-max-steps/"
+                "--lifetime-max-cost）后才可继续。")
 
         for index, task in enumerate(tasks):
             attempt = 0
@@ -634,13 +842,34 @@ class GoalRunner:
             self_check_used = 0
             current_task = task
             while True:
-                # 预算硬上限：执行前检查，超限自动停并上报。
+                # 预算硬上限：执行前检查（单次与终身双上限，
+                # 先到者绑定），超限自动停并上报。
+                if lifetime_prior_steps + steps_used \
+                        >= goal.lifetime_max_steps:
+                    decisions.append("fail:lifetime_budget_steps")
+                    return finish(
+                        GOAL_BUDGET_EXCEEDED, None,
+                        f"终身步数预算耗尽（累计 "
+                        f"{lifetime_prior_steps + steps_used}/"
+                        f"{goal.lifetime_max_steps}），目标未完成，"
+                        "已自动停止并上报；显式调高终身预算后"
+                        "才可继续。")
                 if steps_used >= goal.max_steps:
                     decisions.append("fail:budget_steps")
                     return finish(
                         GOAL_BUDGET_EXCEEDED, None,
                         f"步数预算耗尽（{steps_used}/{goal.max_steps}），"
                         f"目标未完成，已自动停止并上报。")
+                if lifetime_prior_cost + cost_used + STEP_COST_FLOOR \
+                        > lifetime_max_cost:
+                    decisions.append("fail:lifetime_budget_cost")
+                    return finish(
+                        GOAL_BUDGET_EXCEEDED, None,
+                        f"终身成本预算耗尽（累计 "
+                        f"{lifetime_prior_cost + cost_used}/"
+                        f"{lifetime_max_cost} USD），目标未完成，"
+                        "已自动停止并上报；显式调高终身预算后"
+                        "才可继续。")
                 if cost_used + STEP_COST_FLOOR > max_cost:
                     decisions.append("fail:budget_cost")
                     return finish(
@@ -742,6 +971,15 @@ class GoalRunner:
                     f"子任务 {index + 1}/{len(tasks)}「{task[:80]}」"
                     f"{reason}（{result.summary[:200]}），"
                     f"已停止并上报。")
+            if lifetime_prior_cost + cost_used > lifetime_max_cost:
+                decisions.append("fail:lifetime_budget_cost")
+                return finish(
+                    GOAL_BUDGET_EXCEEDED, None,
+                    f"终身成本预算超限（累计 "
+                    f"{lifetime_prior_cost + cost_used}/"
+                    f"{lifetime_max_cost} USD），目标未完成，"
+                    "已自动停止并上报；显式调高终身预算后"
+                    "才可继续。")
             if cost_used > max_cost:
                 decisions.append("fail:budget_cost")
                 return finish(

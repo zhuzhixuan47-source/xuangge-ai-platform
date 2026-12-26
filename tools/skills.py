@@ -9,8 +9,9 @@
   py tools/skills.py install-local <包.json>   # 校验后入库（默认禁用）
   py tools/skills.py enable <名称>             # 显式启用新装技能
   py tools/skills.py disable <名称>
-内置技能默认启用；install-local 新装技能默认禁用，enable 后才可
-匹配/执行。run 走 AgentChatService 复合任务服务（分解/审计/记忆），
+启用门：含内容读取步骤的高风险（elevated）技能默认禁用、须显式
+enable；仅元数据的 standard 内置技能默认启用；install-local
+新装技能一律默认禁用。enable 后才可匹配/执行。run 走 AgentChatService 复合任务服务（分解/审计/记忆），
 不启动 Listener/SCM，不发真实请求。
 """
 from __future__ import annotations
@@ -79,14 +80,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("技能目录为空。")
                 return 0
             state = load_skill_state(data_dir)
+            installed = load_skills(skills_dir)
             print(f"技能目录 {len(entries)} 个（本地市场雏形）：")
             for entry in entries:
-                mark = "已启用" if skill_enabled(entry.name, state) \
+                mark = "已启用" if skill_enabled(
+                    entry.name, state, installed.get(entry.name)) \
                     else "未启用"
                 origin = "内置" if entry.builtin else "本地安装"
+                risk = "高风险" if entry.risk_level == "elevated" \
+                    else "标准"
                 print(f"{entry.name}\t{entry.title}\t[{entry.category}]"
                       f"\tv{entry.version}\t评分 {entry.rating:.1f}"
-                      f"\t{origin}\t{mark}")
+                      f"\t{origin}\t{risk}\t{mark}")
             return 0
         if args.command == "search":
             hits = search_catalog(args.query, load_catalog(skills_dir))
@@ -123,10 +128,12 @@ def main(argv: list[str] | None = None) -> int:
             print("暂无技能（skills/ 目录为空）。")
             return 0
         for skill in sorted(skills.values(), key=lambda s: s.name):
-            mark = "已启用" if skill_enabled(skill.name, state) \
+            mark = "已启用" if skill_enabled(skill.name, state, skill) \
                 else "未启用"
+            risk = "高风险" if skill.risk_level == "elevated" else "标准"
             print(f"{skill.name}\t{skill.title}\t[{skill.category}]"
-                  f"\tv{skill.version}\t{mark}\t{len(skill.steps)} 步"
+                  f"\tv{skill.version}\t{risk}\t{mark}"
+                  f"\t{len(skill.steps)} 步"
                   f"\t触发：{'/'.join(skill.triggers)}")
         return 0
     skill = skills.get(args.name)
@@ -135,13 +142,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "show":
         payload = skill.to_dict()
-        payload["enabled"] = skill_enabled(skill.name, state)
+        payload["enabled"] = skill_enabled(skill.name, state, skill)
         payload["builtin"] = skill.name not in state["installed"]
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     # run：启用门——未启用技能不执行
-    if not skill_enabled(skill.name, state):
-        print(f"技能「{skill.title}」({skill.name}) 未启用，不执行。"
+    if not skill_enabled(skill.name, state, skill):
+        reason = "高风险技能默认禁用" if not skill.default_enabled \
+            else "未启用"
+        print(f"技能「{skill.title}」({skill.name}) {reason}，不执行。"
               f"显式启用：py tools\\skills.py enable {skill.name}")
         return 2
     from xg_platform.agent_chat import AgentChatService

@@ -108,7 +108,7 @@ py tools\skills.py run project_inspection     # 直接跑项目巡检
 py tools\skills.py catalog                    # 技能目录（分类/版本/评分）
 py tools\skills.py search 巡检                 # 目录检索
 py tools\skills.py install-local <包.json>     # 本地包校验后入库
-py tools\skills.py enable <名称>               # 显式启用新装技能
+py tools\skills.py enable <名称>               # 显式启用高风险/新装技能
 py tools\skills.py disable <名称>              # 禁用技能
 ```
 
@@ -116,12 +116,17 @@ py tools\skills.py disable <名称>              # 禁用技能
 `document_summary` 文档摘要、`log_troubleshooting` 日志排查、
 `config_audit` 配置审计、`data_quality_check` 数据质量检查、
 `weekly_report` 周报生成、`dependency_health_check` 依赖健康检查。
-对话里说「做一次项目巡检」「生成周报」也会触发。
+对话里说「做一次项目巡检」也会触发；「生成周报」等高风险技能
+须先显式启用（见下）。
 技能目录在 `skills/catalog.json`（分类/版本/评分索引，与已装技能
 严格交叉校验，漂移报错）。技能只能声明只读能力，写/交易能力在
-加载与安装时就被拒绝。**启用门**：内置技能默认启用；
-`install-local` 新装技能默认禁用，`enable` 显式启用后才可触发/执行，
-未启用时对话会拦截并提示启用命令；状态存 `data/skill_state.json`。
+加载与安装时就被拒绝。**启用门（风险分级）**：含内容读取步骤
+（读文件/grep/解析文档，产出文件内容）的技能为高风险
+（elevated，如周报/代码审查/文档摘要等七个），**默认禁用**，
+`py tools\skills.py enable <名称>` 显式启用后才可触发/执行；
+仅元数据步骤的 `project_inspection` 为标准风险，默认启用。
+`install-local` 新装技能一律默认禁用。未启用时对话会拦截并提示
+启用命令；状态存 `data/skill_state.json`，显式禁用优先。
 
 ### 多智能体协作（collaboration）
 
@@ -153,6 +158,12 @@ py tools\goals.py templates
 ```
 
 - 有步数和模拟成本双预算硬上限，超了自动停并报告，不会无限跑。
+- **终身预算**：单次预算之外另有跨运行累计上限（默认单次预算
+  10 倍，硬顶 500 步 / 50 USD；create 时可用
+  `--lifetime-max-steps/--lifetime-max-cost` 指定）。重跑不重置
+  累计用量，终身预算耗尽后拒绝再跑，须
+  `run <goal_id> --lifetime-max-steps N` 显式调高才可继续
+  （调单次预算不自动放大终身预算）；`list/status` 显示终身用量。
 - 验收标记没在产出里出现 = 验收失败，不算完成、不沉淀记忆。
 - 进程被杀遗留的 running 目标：`py tools\goals.py recover` 回收标记，
   结果未知绝不自动重放。
@@ -398,6 +409,8 @@ py tools\multimodal.py image data\imports\shot.png  # 图片元数据
 py tools\federation.py status     # 协作网络骨架状态（离线、默认不信任）
 py tools\federation.py identity --init  # 生成本机实例身份（密钥只存本机）
 py tools\federation.py advertise  # 本地签名能力广告（不发送）
+py tools\federation.py audit-list    # 联邦决策审计链记录
+py tools\federation.py audit-verify  # 校验联邦审计哈希链
 ```
 
 - 真实模型接入已备好多 provider 配置、任务路由、故障切换、成本预估与
@@ -427,8 +440,11 @@ py tools\federation.py advertise  # 本地签名能力广告（不发送）
   任务委托信封/验收回执协议骨架，外部实例**默认不信任**（委托一律
   拒绝，known 仅只读摘要且需本地确认，trusted 也只限只读白名单，
   写/交易/代码永不委托）；跨实例记忆**默认不共享**，显式白名单
-  （实例+命名空间+分类+过期）才导出，疑似密钥条目剔除。不启动
-  网络服务、不发请求，真实互联须你单独批准。
+  （实例+命名空间+分类+过期）才导出，疑似密钥条目剔除。委托/
+  共享等决策写入 `data/federation_audit.sqlite3` 哈希链留痕
+  （`audit-list` 查看、`audit-verify` 校验，任务原文/记忆内容/
+  密钥永不入链，篡改可检出）。不启动网络服务、不发请求，
+  真实互联须你单独批准。
 - OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
   策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
   风险限额、熔断开关，永不开启提币权限）。
@@ -479,7 +495,7 @@ py tools\federation.py advertise  # 本地签名能力广告（不发送）
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
 | 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan\|ollama-chat\|ollama-summarize\|ollama-review` |
 | 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image` |
-| 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check` |
+| 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check\|audit-list\|audit-verify` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
 | 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing\|combo\|risk-budget\|decay --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |

@@ -584,14 +584,15 @@ class AgentChatService:
             skill_state = load_skill_state(self.data_dir)
         except SkillError:
             # 坏技能包/坏启用状态不拖垮对话入口，fail-closed 全禁用，
-            # CLI 校验报错。内置默认启用，新装技能须显式 enable。
+            # CLI 校验报错。高风险技能与新装技能默认禁用，
+            # 须显式 enable；standard 内置技能默认启用。
             self.all_skills = {}
             skill_state = {"installed": frozenset(),
                            "enabled": frozenset(),
                            "disabled": frozenset()}
         self.skills = {name: skill
                        for name, skill in self.all_skills.items()
-                       if skill_enabled(name, skill_state)}
+                       if skill_enabled(name, skill_state, skill)}
         self.disabled_skills = {
             name: skill for name, skill in self.all_skills.items()
             if name not in self.skills}
@@ -957,8 +958,10 @@ class AgentChatService:
             return self._run_skill(skill, routed, task_id, source)
         disabled = match_skill(routed.normalized_goal, self.disabled_skills)
         if disabled is not None:
+            reason = ("高风险技能默认禁用" if not disabled.default_enabled
+                      else "未启用")
             summary = (f"匹配技能「{disabled.title}」({disabled.name}) "
-                       "但未启用，不执行。显式启用："
+                       f"{reason}，不执行。显式启用："
                        f"py tools\\skills.py enable {disabled.name}")
             self.tasks.record(
                 task_id=task_id, source=source, goal=routed.goal,
@@ -1575,9 +1578,10 @@ class AgentChatService:
         for skill in sorted(self.all_skills.values(),
                             key=lambda item: item.name):
             mark = "已启用" if skill.name in self.skills else "未启用"
+            risk = "高风险" if skill.risk_level == "elevated" else "标准"
             lines.append(
                 f"- {skill.title}({skill.name})[{skill.category} "
-                f"v{skill.version} 评分{skill.rating:.1f} {mark}]："
+                f"v{skill.version} 评分{skill.rating:.1f} {risk} {mark}]："
                 f"{skill.description} 触发：{'/'.join(skill.triggers)}")
         return "\n".join(lines)
 

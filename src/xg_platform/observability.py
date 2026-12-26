@@ -3,7 +3,8 @@
 零成本、离线、只读自检（告警落本地 SQLite）。不启动 Listener/SCM，
 不发网络请求，不读凭据值。
 
-审计哈希链：tool_audit / coordination_audit / write_audit 每行带
+审计哈希链：tool_audit / coordination_audit / write_audit /
+console_audit / federation_audit 每行带
 chain_seq（连续序号）、prev_hash（前条 row_hash）、row_hash
 （sha256(prev_hash + seq + 不可变字段规范 JSON)）。校验可发现
 篡改、删除、插入与重排。历史行在首次 ensure 时按 rowid 顺序
@@ -40,6 +41,12 @@ AUDIT_CHAINS = {
     "console_audit": ("console_audit.sqlite3",
                       ("audit_id", "at", "kind", "endpoint",
                        "status", "detail")),
+    # 联邦委托/共享决策留痕（v0.5）：detail 只存脱敏预览+摘要，
+    # 任务原文/记忆内容/密钥永不入链。
+    "federation_audit": ("federation_audit.sqlite3",
+                         ("audit_id", "at", "event", "peer_instance",
+                          "decision", "detail_preview",
+                          "detail_digest")),
 }
 
 SEVERITIES = ("info", "warning", "critical")
@@ -344,10 +351,11 @@ def collect_health(root: Path | None = None,
     # 审计链
     for chain in verify_audit_chains(data_dir):
         if not chain["available"] \
-                and chain["table"] == "console_audit":
-            # 控制台手动运行、默认不自启：未运行过不扣分。
+                and chain["table"] in ("console_audit",
+                                       "federation_audit"):
+            # 控制台手动运行、联邦离线骨架：未运行过不扣分。
             checks.append(_check(f"审计链 {chain['table']}", "ok",
-                                 "控制台未运行（暂无审计）"))
+                                 "未运行（暂无审计）"))
         elif not chain["available"]:
             checks.append(_check(f"审计链 {chain['table']}", "warn",
                                  f"{chain['database']} 不存在（暂无审计）"))

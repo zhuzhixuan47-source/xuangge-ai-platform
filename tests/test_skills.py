@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from xg_platform.agent_chat import AgentChatService  # noqa: E402
 from xg_platform.skills import (  # noqa: E402
     SkillError, load_skills, match_skill, parse_skill,
-    render_arguments,
+    render_arguments, set_skill_enabled,
 )
 
 
@@ -115,6 +115,15 @@ class SkillExecutionTests(unittest.TestCase):
                          "skill:project_inspection")
 
     def test_document_summary_skill_with_path(self):
+        # document_summary 含 read_text（elevated），默认禁用；
+        # 先验证拦截，再显式启用后执行（v0.5 技能门）。
+        reply = self.service.handle_text("文档摘要 README.md")
+        self.assertEqual(reply.status, "blocked_not_enabled")
+        data_dir = Path(self._tmp.name) / "data"
+        set_skill_enabled("document_summary", True, data_dir=data_dir)
+        self.service = AgentChatService(
+            root=ROOT, data_dir=data_dir,
+            registry_path=ROOT / "config" / "agents.json")
         reply = self.service.handle_text("文档摘要 README.md")
         self.assertEqual(reply.tool_id, "skill:document_summary")
         self.assertEqual(reply.status, "completed")

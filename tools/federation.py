@@ -14,7 +14,9 @@
 身份（密钥只存本机、0600 落盘，切勿外发）；advertise/delegate
 只生成本地签名清单/信封 JSON；外部实例默认不信任，记忆默认
 不共享。HMAC 无法核验对端签名，委托受理永不 acceptable，
-一律 needs_confirmation 人工确认（fail-closed）。
+一律 needs_confirmation 人工确认（fail-closed）。委托/共享等
+决策写入 federation_audit 哈希链留痕（audit-list/audit-verify
+查看与校验，任务原文/记忆内容/密钥永不入链）。
 """
 from __future__ import annotations
 
@@ -27,11 +29,30 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from xg_platform.federation import (  # noqa: E402
-    FederationError, MemorySharePolicy, build_capability_advertisement,
+    FEDERATION_AUDIT_DB, FederationAuditLog, FederationError,
+    MemorySharePolicy, build_capability_advertisement,
     build_delegation_envelope, create_identity, federation_status,
     load_identity, save_identity)
 
-IDENTITY_PATH = ROOT / "data" / "federation" / "identity.json"
+DEFAULT_DATA_DIR = ROOT / "data"
+
+
+def _identity_path(data_dir: Path) -> Path:
+    return data_dir / "federation" / "identity.json"
+
+
+def _audit(data_dir: Path) -> FederationAuditLog:
+    return FederationAuditLog.for_data_dir(data_dir)
+
+
+def _record(data_dir: Path, event: str, **kwargs) -> None:
+    """决策留痕；审计写入失败 fail-closed（不静默放行）。"""
+    try:
+        _audit(data_dir).record(event, **kwargs)
+    except Exception as exc:
+        raise FederationError(
+            f"联邦审计链写入失败（{type(exc).__name__}），"
+            "决策未执行") from exc
 
 
 def _utf8_stdio():
@@ -46,15 +67,25 @@ def _print_json(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def _load_or_none():
+def _load_or_none(data_dir: Path):
+    path = _identity_path(data_dir)
     # 链接（含断链）也走 load_identity 拒绝，不静默当未初始化。
-    if IDENTITY_PATH.is_symlink() or IDENTITY_PATH.exists():
-        return load_identity(IDENTITY_PATH)
+    if path.is_symlink() or path.exists():
+        return load_identity(path)
     return None
 
 
-def _cmd_status(as_json: bool) -> int:
-    status = federation_status(_load_or_none())
+def _audit_summary(data_dir: Path) -> dict:
+    path = data_dir / FEDERATION_AUDIT_DB
+    if not path.is_file():
+        return {"available": False, "ok": True, "rows": 0,
+                "issues": []}
+    return FederationAuditLog(path).verify()
+
+
+def _cmd_status(data_dir: Path, as_json: bool) -> int:
+    status = federation_status(_load_or_none(data_dir))
+    status["audit_chain_status"] = _audit_summary(data_dir)
     if as_json:
         _print_json(status)
     else:
@@ -67,24 +98,30 @@ def _cmd_status(as_json: bool) -> int:
         print("- 记忆共享默认：deny（显式白名单才共享）")
         print("- 受理上限：needs_confirmation（HMAC 无法核验"
               "对端签名，永不 acceptable）")
+        chain = status["audit_chain_status"]
+        print(f"- 审计链：federation_audit {chain['rows']} 行，"
+              f"{'完整' if chain['ok'] else '异常 ' + str(chain['issues'])}")
         print(f"- 安全：{status['note']}")
     return 0
 
 
-def _cmd_identity(args) -> int:
-    identity = _load_or_none()
+def _cmd_identity(data_dir: Path, args) -> int:
+    identity = _load_or_none(data_dir)
     if identity is None:
         if not args.init:
             print("本机实例未初始化。运行 identity --init 生成"
                   "（密钥只存 data/federation/，切勿外发）。")
             return 2
         identity = create_identity(args.name)
-        save_identity(identity, IDENTITY_PATH)
+        save_identity(identity, _identity_path(data_dir))
+        _record(data_dir, "identity_initialized", decision="recorded",
+                peer_instance=identity.instance_id,
+                detail=f"display_name={identity.display_name}")
     payload = {"instance_id": identity.instance_id,
                "display_name": identity.display_name,
                "created_at": identity.created_at,
                "key_fingerprint": identity.key_fingerprint,
-               "identity_file": str(IDENTITY_PATH)}
+               "identity_file": str(_identity_path(data_dir))}
     if args.json:
         _print_json(payload)
     else:
@@ -96,26 +133,35 @@ def _cmd_identity(args) -> int:
     return 0
 
 
-def _require_identity():
-    identity = _load_or_none()
+def _require_identity(data_dir: Path):
+    identity = _load_or_none(data_dir)
     if identity is None:
         raise FederationError("先运行 identity --init 初始化本机实例")
     return identity
 
 
-def _cmd_advertise(as_json: bool) -> int:
-    manifest = build_capability_advertisement(_require_identity())
+def _cmd_advertise(data_dir: Path, as_json: bool) -> int:
+    identity = _require_identity(data_dir)
+    manifest = build_capability_advertisement(identity)
+    _record(data_dir, "advertisement_built", decision="recorded",
+            peer_instance=identity.instance_id,
+            detail="capability advertisement built (not sent)")
     _print_json(manifest)
     if not as_json:
         print("（本地签名能力广告，未发送；对端默认不信任本实例）")
     return 0
 
 
-def _cmd_delegate(args) -> int:
+def _cmd_delegate(data_dir: Path, args) -> int:
     envelope = build_delegation_envelope(
-        _require_identity(), to_instance=args.to, task=args.task,
-        acceptance_criteria=args.accept, capability=args.capability,
-        budget_usd=args.budget)
+        _require_identity(data_dir), to_instance=args.to,
+        task=args.task, acceptance_criteria=args.accept,
+        capability=args.capability, budget_usd=args.budget)
+    _record(data_dir, "delegation_built", decision="recorded",
+            peer_instance=args.to,
+            detail=(f"delegation={envelope.get('delegation_id', '')} "
+                    f"capability={args.capability} "
+                    f"budget_usd={args.budget}"))
     _print_json(envelope)
     if not args.json:
         print("（委托信封已本地签名，未发送；对端默认不信任，"
@@ -124,8 +170,15 @@ def _cmd_delegate(args) -> int:
     return 0
 
 
-def _cmd_share_check(args) -> int:
+def _cmd_share_check(data_dir: Path, args) -> int:
     verdict = MemorySharePolicy().evaluate(args.to, args.namespace)
+    try:
+        _audit(data_dir).record_share_evaluation(
+            args.to, args.namespace, verdict)
+    except Exception as exc:
+        raise FederationError(
+            f"联邦审计链写入失败（{type(exc).__name__}），"
+            "决策未执行") from exc
     if args.json:
         _print_json(verdict)
     else:
@@ -134,9 +187,38 @@ def _cmd_share_check(args) -> int:
     return 0 if verdict["allowed"] else 2
 
 
+def _cmd_audit_list(data_dir: Path, args) -> int:
+    path = data_dir / FEDERATION_AUDIT_DB
+    rows = FederationAuditLog(path).list(args.limit) \
+        if path.is_file() else []
+    if args.json:
+        _print_json({"rows": rows})
+    elif not rows:
+        print("联邦审计链暂无记录。")
+    else:
+        for row in rows:
+            print(f"#{row['chain_seq']}\t{row['at'][:19]}\t"
+                  f"{row['event']}\t{row['decision']}\t"
+                  f"{row['peer_instance'] or '-'}\t"
+                  f"{row['detail_preview']}")
+    return 0
+
+
+def _cmd_audit_verify(data_dir: Path, args) -> int:
+    result = _audit_summary(data_dir)
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"联邦审计链 federation_audit：{result['rows']} 行，"
+              + ("哈希链完整" if result["ok"]
+                 else "异常：" + "；".join(result["issues"])))
+    return 0 if result["ok"] else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = argparse.ArgumentParser(description="协作网络联邦骨架（离线）")
+    parser.add_argument("--data-dir", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
@@ -157,17 +239,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--to", required=True)
     p.add_argument("--namespace", default="shared")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("audit-list")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("audit-verify")
+    p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    data_dir = Path(args.data_dir) if args.data_dir else DEFAULT_DATA_DIR
     try:
         if args.command == "status":
-            return _cmd_status(args.json)
+            return _cmd_status(data_dir, args.json)
         if args.command == "identity":
-            return _cmd_identity(args)
+            return _cmd_identity(data_dir, args)
         if args.command == "advertise":
-            return _cmd_advertise(args.json)
+            return _cmd_advertise(data_dir, args.json)
         if args.command == "delegate":
-            return _cmd_delegate(args)
-        return _cmd_share_check(args)
+            return _cmd_delegate(data_dir, args)
+        if args.command == "share-check":
+            return _cmd_share_check(data_dir, args)
+        if args.command == "audit-list":
+            return _cmd_audit_list(data_dir, args)
+        return _cmd_audit_verify(data_dir, args)
     except FederationError as exc:
         print(f"拒绝：{exc}", file=sys.stderr)
         return 2

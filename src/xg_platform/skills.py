@@ -8,9 +8,14 @@
 
 技能市场雏形（本地）：skills/catalog.json 索引（分类/版本/评分，
 与已装技能严格交叉校验）；tools/skills.py catalog|search|
-install-local 本地包校验后入库。启用门：内置技能默认启用，
-install-local 新装技能默认禁用，须显式 enable 才可匹配/执行
-（状态持久化 data/skill_state.json，损坏 fail-closed 全禁用）。
+install-local 本地包校验后入库。启用门（v0.5，R3 残余收尾）：
+风险分级由步骤工具确定性派生（技能包不可自报降级）——含内容
+读取工具（read_text/grep/doc.parse/data.analyze/read_test_result，
+产出文件内容并可能沉淀记忆）为 elevated 高风险，默认禁用，
+须显式 enable 才可匹配/执行；仅元数据工具（list/search/git/
+system）的 standard 内置技能默认启用。install-local 新装技能
+一律默认禁用。状态持久化 data/skill_state.json，损坏
+fail-closed 全禁用；显式禁用优先于显式启用。
 """
 from __future__ import annotations
 
@@ -46,6 +51,15 @@ MAX_CATALOG_ENTRIES = 256
 MAX_STATE_ENTRIES = 256
 _VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
+# 内容读取工具：产出文件内容（可能含敏感文本并沉淀记忆），
+# 含此类步骤的技能定级 elevated，默认禁用须显式启用。
+CONTENT_READING_TOOLS = frozenset({
+    "project.read_text", "project.read_test_result",
+    "project.grep_files", "doc.parse", "data.analyze",
+})
+RISK_STANDARD = "standard"
+RISK_ELEVATED = "elevated"
+
 # 技能可声明的能力白名单：只读与规划类，写/交易/电脑操作一律拒绝。
 ALLOWED_CAPABILITIES = frozenset({
     "project.read", "memory.read", "task.summarize", "task.review",
@@ -80,6 +94,19 @@ class Skill:
     version: str = "1.0.0"
     rating: float = 0.0
 
+    @property
+    def risk_level(self) -> str:
+        """风险分级（派生，不可自报）：含内容读取步骤=elevated。"""
+        if any(step.tool_id in CONTENT_READING_TOOLS
+               for step in self.steps):
+            return RISK_ELEVATED
+        return RISK_STANDARD
+
+    @property
+    def default_enabled(self) -> bool:
+        """无显式状态时的默认启用口径：高风险默认关。"""
+        return self.risk_level == RISK_STANDARD
+
     def to_dict(self) -> dict:
         return {
             "name": self.name, "title": self.title,
@@ -95,6 +122,8 @@ class Skill:
             "category": self.category,
             "version": self.version,
             "rating": self.rating,
+            "risk_level": self.risk_level,
+            "default_enabled": self.default_enabled,
         }
 
 
@@ -393,6 +422,7 @@ class CatalogEntry:
     description: str
     triggers: tuple[str, ...]
     builtin: bool = True
+    risk_level: str = RISK_STANDARD
 
     def to_dict(self) -> dict:
         return {"name": self.name, "title": self.title,
@@ -400,13 +430,15 @@ class CatalogEntry:
                 "rating": self.rating,
                 "description": self.description,
                 "triggers": list(self.triggers),
-                "builtin": self.builtin}
+                "builtin": self.builtin,
+                "risk_level": self.risk_level,
+                "default_enabled": self.risk_level == RISK_STANDARD}
 
 
 def _entry_from_skill(skill: Skill, *, builtin: bool) -> CatalogEntry:
     return CatalogEntry(skill.name, skill.title, skill.category,
                         skill.version, skill.rating, skill.description,
-                        skill.triggers, builtin)
+                        skill.triggers, builtin, skill.risk_level)
 
 
 def load_catalog(skills_dir: Path | None = None) -> tuple[CatalogEntry, ...]:
@@ -473,7 +505,7 @@ def load_catalog(skills_dir: Path | None = None) -> tuple[CatalogEntry, ...]:
         entries[name] = CatalogEntry(
             entry.name, entry.title, entry.category, entry.version,
             float(entry.rating), entry.description, entry.triggers,
-            entry.builtin)
+            entry.builtin, skill.risk_level)
     missing = sorted(set(skills) - set(entries))
     if missing:
         raise SkillError(
@@ -503,10 +535,17 @@ def _write_catalog(directory: Path, skills: dict[str, Skill],
                    installed: frozenset[str],
                    old_entries: tuple[CatalogEntry, ...] = ()) -> None:
     builtin_flags = {e.name: e.builtin for e in old_entries}
-    entries = [_entry_from_skill(
-        skills[name],
-        builtin=builtin_flags.get(name, name not in installed)).to_dict()
-        for name in sorted(skills)]
+    entries = []
+    for name in sorted(skills):
+        entry = _entry_from_skill(
+            skills[name],
+            builtin=builtin_flags.get(name, name not in installed)
+        ).to_dict()
+        # risk_level/default_enabled 为派生字段，不落索引
+        # （load_catalog 以已装技能为准派生，防索引谎报降级）。
+        entry.pop("risk_level", None)
+        entry.pop("default_enabled", None)
+        entries.append(entry)
     payload = {"catalog_version": 1, "skills": entries}
     path = directory / CATALOG_FILENAME
     tmp = directory / f".catalog.json.{os.getpid()}.tmp"
@@ -563,13 +602,23 @@ def _save_skill_state(data_dir: Path,
     os.replace(tmp, path)
 
 
-def skill_enabled(name: str, state: dict[str, frozenset[str]]) -> bool:
-    """启用判定：显式禁用 > 显式启用 > 新装默认禁用 > 内置默认启用。"""
+def skill_enabled(name: str, state: dict[str, frozenset[str]],
+                  skill: Skill | None = None) -> bool:
+    """启用判定：显式禁用 > 显式启用 > 新装默认禁用 >
+    高风险（elevated）默认禁用 > standard 内置默认启用。
+
+    skill 须由调用方传入已校验技能对象以判定风险分级；
+    未传时按旧口径（仅新装默认禁用），内部调用方一律传 skill。
+    """
     if name in state["disabled"]:
         return False
     if name in state["enabled"]:
         return True
-    return name not in state["installed"]
+    if name in state["installed"]:
+        return False
+    if skill is not None and not skill.default_enabled:
+        return False
+    return True
 
 
 def enabled_skills(skills_dir: Path | None = None, *,
@@ -578,7 +627,7 @@ def enabled_skills(skills_dir: Path | None = None, *,
     skills = load_skills(skills_dir)
     state = load_skill_state(data_dir)
     return {name: skill for name, skill in skills.items()
-            if skill_enabled(name, state)}
+            if skill_enabled(name, state, skill)}
 
 
 def collect_skill_rows(skills_dir: Path | None = None, *,
@@ -592,7 +641,7 @@ def collect_skill_rows(skills_dir: Path | None = None, *,
     rows = []
     for name in sorted(skills):
         row = skills[name].to_dict()
-        row["enabled"] = skill_enabled(name, state)
+        row["enabled"] = skill_enabled(name, state, skills[name])
         row["builtin"] = name not in state["installed"]
         rows.append(row)
     return {"skills": rows,

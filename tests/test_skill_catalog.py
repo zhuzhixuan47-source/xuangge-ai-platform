@@ -115,8 +115,13 @@ class NewBuiltinSkillTests(unittest.TestCase):
 
     def test_new_skills_execute_via_chat(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # 五个新技能均含内容读取步骤（elevated），默认禁用，
+            # 显式启用后才可经对话执行（v0.5 技能门）。
+            data_dir = Path(tmp) / "data"
+            for name in NEW_SKILLS:
+                set_skill_enabled(name, True, data_dir=data_dir)
             service = AgentChatService(
-                root=ROOT, data_dir=Path(tmp) / "data",
+                root=ROOT, data_dir=data_dir,
                 registry_path=ROOT / "config" / "agents.json")
             for text, name in (
                     ("帮我做日志排查", "log_troubleshooting"),
