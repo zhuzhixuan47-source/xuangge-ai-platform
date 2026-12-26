@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""协作网络（联邦）骨架 CLI（离线、零成本、默认不信任）。
+
+用法（仓库根目录）：
+  py tools\\federation.py status [--json]
+  py tools\\federation.py identity [--init] [--name 名称] [--json]
+  py tools\\federation.py advertise [--json]
+  py tools\\federation.py delegate --to xg-... --task "巡检" \\
+      --accept src --capability project.read [--json]
+  py tools\\federation.py share-check --to xg-... \\
+      --namespace shared [--json]
+
+不启动网络服务、不发请求：identity 在 data/federation/ 生成本机
+身份（密钥只存本机，切勿外发）；advertise/delegate 只生成本地
+签名清单/信封 JSON；外部实例默认不信任，记忆默认不共享。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from xg_platform.federation import (  # noqa: E402
+    FederationError, MemorySharePolicy, build_capability_advertisement,
+    build_delegation_envelope, create_identity, federation_status,
+    load_identity, save_identity)
+
+IDENTITY_PATH = ROOT / "data" / "federation" / "identity.json"
+
+
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _print_json(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _load_or_none():
+    if IDENTITY_PATH.is_file():
+        return load_identity(IDENTITY_PATH)
+    return None
+
+
+def _cmd_status(as_json: bool) -> int:
+    status = federation_status(_load_or_none())
+    if as_json:
+        _print_json(status)
+    else:
+        print("协作网络（联邦）骨架状态（离线准备层，零成本）：")
+        print(f"- 网络服务：未启动（{status['network_service']}）")
+        print(f"- 本机实例：{status['instance_id'] or '未初始化'}")
+        print(f"- 可委托能力（只读）："
+              f"{', '.join(status['delegable_capabilities'])}")
+        print("- 信任默认：untrusted（外部实例默认不信任）")
+        print("- 记忆共享默认：deny（显式白名单才共享）")
+        print(f"- 安全：{status['note']}")
+    return 0
+
+
+def _cmd_identity(args) -> int:
+    identity = _load_or_none()
+    if identity is None:
+        if not args.init:
+            print("本机实例未初始化。运行 identity --init 生成"
+                  "（密钥只存 data/federation/，切勿外发）。")
+            return 2
+        identity = create_identity(args.name)
+        save_identity(identity, IDENTITY_PATH)
+    payload = {"instance_id": identity.instance_id,
+               "display_name": identity.display_name,
+               "created_at": identity.created_at,
+               "key_fingerprint": identity.key_fingerprint,
+               "identity_file": str(IDENTITY_PATH)}
+    if args.json:
+        _print_json(payload)
+    else:
+        print(f"实例 ID：{payload['instance_id']}")
+        print(f"名称：{payload['display_name']}，"
+              f"密钥指纹：{payload['key_fingerprint']}")
+        print("密钥只存本机 data/federation/identity.json，切勿外发。")
+    return 0
+
+
+def _require_identity():
+    identity = _load_or_none()
+    if identity is None:
+        raise FederationError("先运行 identity --init 初始化本机实例")
+    return identity
+
+
+def _cmd_advertise(as_json: bool) -> int:
+    manifest = build_capability_advertisement(_require_identity())
+    _print_json(manifest)
+    if not as_json:
+        print("（本地签名能力广告，未发送；对端默认不信任本实例）")
+    return 0
+
+
+def _cmd_delegate(args) -> int:
+    envelope = build_delegation_envelope(
+        _require_identity(), to_instance=args.to, task=args.task,
+        acceptance_criteria=args.accept, capability=args.capability,
+        budget_usd=args.budget)
+    _print_json(envelope)
+    if not args.json:
+        print("（委托信封已本地签名，未发送；对端默认不信任，"
+              "受理仍走其本地安全门）")
+    return 0
+
+
+def _cmd_share_check(args) -> int:
+    verdict = MemorySharePolicy().evaluate(args.to, args.namespace)
+    if args.json:
+        _print_json(verdict)
+    else:
+        print(f"记忆共享判定：{'允许' if verdict['allowed'] else '拒绝'}"
+              f"——{verdict['reason']}")
+    return 0 if verdict["allowed"] else 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
+    parser = argparse.ArgumentParser(description="协作网络联邦骨架（离线）")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("identity")
+    p.add_argument("--init", action="store_true")
+    p.add_argument("--name", default="轩哥AI智能体平台")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("advertise")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("delegate")
+    p.add_argument("--to", required=True)
+    p.add_argument("--task", required=True)
+    p.add_argument("--accept", action="append", required=True)
+    p.add_argument("--capability", default="project.read")
+    p.add_argument("--budget", type=float, default=0.0)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("share-check")
+    p.add_argument("--to", required=True)
+    p.add_argument("--namespace", default="shared")
+    p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "status":
+            return _cmd_status(args.json)
+        if args.command == "identity":
+            return _cmd_identity(args)
+        if args.command == "advertise":
+            return _cmd_advertise(args.json)
+        if args.command == "delegate":
+            return _cmd_delegate(args)
+        return _cmd_share_check(args)
+    except FederationError as exc:
+        print(f"拒绝：{exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

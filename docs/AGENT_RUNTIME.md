@@ -290,3 +290,9 @@
 - 图片/截图理解准备：纯标准库元数据解析 `parse_image_metadata/parse_image_file`（PNG/JPEG/GIF/WebP/BMP 魔数判定、尺寸/位深/色彩/动图/透明，PNG 文本块只报键名不回显值，EXIF 只标记存在不解析 GPS 等隐私字段；10MB/20000px 上限，截断/畸形拒绝；文件版项目路径围栏+符号链接拒绝+扩展名与魔数一致）。不解码像素。
 - 本地 OCR 骨架：`OcrConfig` **默认禁用**（disabled 时引擎零调用），启用须显式配置且注入本地引擎 callable（`extract_image_text`），无引擎报 unavailable、引擎故障降级 failed、输出有界截断；本模块不启动子进程、不联网、不下载模型。Mock 引擎仅供测试/演示。
 - 多模态路由 `route_multimodal` 统一 text/voice/image 安全口径：图片 OCR 未启用只报 `metadata_only` 不臆测内容；OCR 文本（不可信输入）再经 `route_task` 判定，截图写「删除文件」同样命中写拦截。CLI `py tools\multimodal.py status|voice|speak|image [--ocr|--enable-mock-ocr]`（UTF-8，拒绝退出码 2）；手册/quickstart/验收工具清单已同步。不启动 Listener/SCM、不发真实请求。
+
+## v0.3 第三轮：协作网络准备（多实例/联邦骨架，2026-12-26，零成本、离线）
+- 新增 `federation` 模块（协议与策略骨架，不启动网络服务、不联网、不监听）：实例身份 `create_identity/save_identity/load_identity`（实例 ID 由本机密钥派生，密钥只存 `data/federation/identity.json`、永不进清单/外发，篡改 ID 与密钥不匹配即拒绝）；能力广告 `build_capability_advertisement/verify_advertisement` 本地 HMAC 签名清单，只声明可委托只读能力（project.read/memory.read/task.summarize/task.review/research.*/text.process），写/交易/代码/电脑控制等永不委托能力出现在广告即拒绝，安全门声明（写需本地审批、交易/代码不可委托、记忆默认不共享、不受理不信任委托）强制校验，过期/摘要篡改拒绝；无对端公钥体系时签名核验如实标注 `signature_verified=False`，清单完整不等于可信。
+- 任务委托协议：委托信封 `build_delegation_envelope`（任务/验收标准必填/能力白名单/预算上限 5 USD/过期/nonce/本地签名）与验收回执 `build_acceptance_receipt/verify_receipt`（绑定委托 ID+信封摘要+结果摘要哈希，completed 必须带审计 PASS）；信任分级 `TrustRegistry` 默认 untrusted——外部委托一律拒绝，known 仅 task.summarize/task.review 且需本地人工确认，trusted 也只限只读白名单，acceptable 仅表示可进入本地安全门、委托永不构成授权；冒充本实例/收件人不符/过期/摘要篡改一律拒绝或报错。
+- 跨实例记忆共享 `MemorySharePolicy`：默认不共享（整包拒绝零条目），显式白名单（实例+命名空间+可选分类+过期）精确命中才导出，角色私有命名空间未白名单不共享，含疑似密钥（api_key/secret/token/私钥等）条目剔除，导出包带摘要+本地签名与剔除计数。
+- CLI `py tools\federation.py status|identity [--init]|advertise|delegate|share-check`（UTF-8，拒绝退出码 2）；手册/quickstart/验收工具清单已同步。真实互联（非对称签名/传输认证/对端核验）须 Cameron 单独批准；不启动 Listener/SCM、不发真实请求。

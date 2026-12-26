@@ -364,6 +364,9 @@ py tools\multimodal.py status     # 语音/多模态状态（OCR 默认禁用）
 py tools\multimodal.py voice "轩哥，巡检一下项目"  # 语音转写解析
 py tools\multimodal.py speak --status completed --summary "巡检完成"
 py tools\multimodal.py image data\imports\shot.png  # 图片元数据
+py tools\federation.py status     # 协作网络骨架状态（离线、默认不信任）
+py tools\federation.py identity --init  # 生成本机实例身份（密钥只存本机）
+py tools\federation.py advertise  # 本地签名能力广告（不发送）
 ```
 
 - 真实模型接入已备好多 provider 配置、任务路由、故障切换、成本预估与
@@ -383,6 +386,13 @@ py tools\multimodal.py image data\imports\shot.png  # 图片元数据
   不回显 EXIF 隐私与文本块值）；本地 OCR 仅骨架且**默认禁用**，
   启用须注入本地引擎（不联网、不下载模型），截图文字经同一
   安全门判定，永不构成授权。
+- 协作网络（多实例/联邦骨架，离线）：实例身份与本地签名能力广告
+  （只声明可委托只读能力，密钥只存本机 `data/federation/`、切勿外发）；
+  任务委托信封/验收回执协议骨架，外部实例**默认不信任**（委托一律
+  拒绝，known 仅只读摘要且需本地确认，trusted 也只限只读白名单，
+  写/交易/代码永不委托）；跨实例记忆**默认不共享**，显式白名单
+  （实例+命名空间+分类+过期）才导出，疑似密钥条目剔除。不启动
+  网络服务、不发请求，真实互联须你单独批准。
 - OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
   策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
   风险限额、熔断开关，永不开启提币权限）。
@@ -425,6 +435,7 @@ py tools\multimodal.py image data\imports\shot.png  # 图片元数据
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
 | 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan` |
 | 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image` |
+| 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
 | 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
