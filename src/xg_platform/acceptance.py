@@ -269,12 +269,16 @@ def run_acceptance(root: Path | None = None,
                 create_backup, restore_drill, verify_backup)
             backup = create_backup(work_root, keep=3)
             path = Path(backup["path"])
-            _expect(verify_backup(path)["ok"], "备份校验失败")
+            verified = verify_backup(path, root=work_root)
+            _expect(verified["ok"] and verified["signature_verified"],
+                    "备份签名校验失败")
             drill_dir = work_data / "acceptance-drill"
-            drill = restore_drill(path, drill_dir)
-            _expect(drill["ok"], f"恢复演练 {drill['issues']}")
+            drill = restore_drill(path, drill_dir, root=work_root)
+            _expect(drill["ok"] and drill["signature_verified"],
+                    f"恢复演练 {drill['issues']}")
             shutil.rmtree(drill_dir, ignore_errors=True)
-            return f"备份 {backup['manifest']['file_count']} 文件校验+恢复演练通过"
+            return (f"备份 {backup['manifest']['file_count']} 文件"
+                    "签名校验+恢复演练通过")
         steps.run("备份与恢复演练", backup_step)
 
         def health_step():

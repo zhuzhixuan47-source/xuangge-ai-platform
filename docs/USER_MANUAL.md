@@ -320,9 +320,10 @@ py tools\scheduler_setup.py rule-pack    # 显式添加默认巡检规则包（�
 ## 13. 备份与恢复（backup）
 
 ```powershell
-py tools\backup.py create         # 一键备份到 data\backups\（保留最近 7 份）
+py tools\backup.py create         # 一键备份到 data\backups\（HMAC 签名，保留最近 7 份）
+py tools\backup.py create --encrypt  # 口令加密导出（默认关，显式开启）
 py tools\backup.py list
-py tools\backup.py verify <zip>   # 清单哈希校验
+py tools\backup.py verify <zip>   # 清单哈希 + 强制验签
 py tools\backup.py drill <zip>    # 恢复演练：解压校验，不碰现网数据
 py tools\backup.py restore <zip>             # 恢复预览清单（未执行）
 py tools\backup.py restore <zip> --force --confirm <确认码>  # 真实恢复
@@ -330,8 +331,16 @@ py tools\backup.py cleanup        # 数据清理计划（dry-run，只看不删�
 ```
 
 - 备份含关键数据库、配置、技能、插件清单；`.env`/密钥/token 硬排除，
-  绝不入包。包内清单逐文件记 sha256，篡改可检出。
-- 真实恢复先预览覆盖/新增/敏感文件清单，再 `--force --confirm <确认码>` 执行；备份无签名未加密，按明文保管。恢复前自动备份当前数据可回滚；
+  绝不入包。包内清单逐文件记 sha256 且带 HMAC-SHA256 签名，篡改
+  （含重算清单哈希）恢复前强制验签拒绝。签名密钥只存本机
+  `data\.backup-signing-key.json`、绝不入包；换机恢复须一并保管该
+  文件，丢失则旧签名备份不可验。旧版无签名备份恢复须显式加
+  `--allow-unsigned-legacy` 知情放行。
+- 加密导出默认关：`create --encrypt` 后口令经环境变量
+  `XG_BACKUP_PASSPHRASE` 或交互输入（绝不走命令行参数），生成
+  `.zip.enc`；校验/演练/恢复同样给口令，错误口令直接拒绝。
+  口令丢失不可恢复，请另行保管。
+- 真实恢复先预览覆盖/新增/敏感文件清单，再 `--force --confirm <确认码>` 执行；未加密备份按明文保管。恢复前自动备份当前数据可回滚；
   恢复前先停平台进程，避免运行中换库。
 - 清理默认只出计划；旧审计只导出归档不删行（删行会断哈希链）。
 

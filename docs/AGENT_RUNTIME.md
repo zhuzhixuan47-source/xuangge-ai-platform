@@ -317,3 +317,8 @@
 - 聊天接入：`AgentChatService(enable_local_model=..., local_model=..., local_model_transport=...)`（transport 注入仅供测试）；执行完成且启用时自动总结产出并标注 `[模型总结]` 与来源，失败降级 Mock 抽取式总结任务照常完成；`ChatReply` 新增 `model_source/model_label`（render/to_dict 同步）；命令 `/model` 当前来源、`/ask <问题>` 对话、`/review <文本>` 审查建议；`/status` 增模型来源行。CLI `py tools\agent_chat.py --enable-local [--local-model 名]`。
 - 控制台接入：`LocalConsoleServer(enable_local_model=...)`/`py tools\console.py --enable-local`，总览 `model` 段（配置口径不连接）、「我的」页模型来源行、对话卡片模型标签（全转义）；安全口径不变。
 - CLI `py tools\model.py ollama-chat|ollama-summarize|ollama-review --text ... [--goal ...] [--enable-local] [--json]`（UTF-8，降级退出码 3、参数非法 2，同 ollama-status 口径）；手册同步。不启动 Listener/SCM、不连远程付费模型、测试假 transport 绝不发真实请求。
+
+## v0.4 第二轮：备份签名与加密（2026-12-26，零成本、离线）
+- 备份 HMAC-SHA256 清单签名：新备份一律签名，密钥只存本机 `data/.backup-signing-key.json`（O_EXCL/0600/fsync、符号链接与弱密钥/损坏 fail-closed、绝不入包）；带 root 的 verify/drill/plan/restore 强制验签，篡改（含重算清单哈希）/密钥缺失一律拒绝；旧版无签名备份须显式 `allow_unsigned_legacy`/`--allow-unsigned-legacy` 知情放行。不给 root 的 verify 只验哈希且 `signature_verified=None` 明示未核验。HMAC 防本机篡改、不等于跨机来源认证，换机须一并保管密钥文件。
+- 可选口令加密导出（默认关，显式 `encrypt=True`/`create --encrypt`）：PBKDF2-HMAC-SHA256 600k 迭代派生双密钥，HMAC-CTR 加密 + Encrypt-then-MAC，容器 `.zip.enc` 魔数判定，错误口令/密文篡改在 MAC 阶段拒绝且不留明文；口令经环境变量 `XG_BACKUP_PASSPHRASE` 或交互 getpass，绝不走命令行参数；只给口令不显式加密会被拒绝。list/轮转/仪表盘清单含加密包并标注。
+- 验收备份步升级为签名校验+演练；手册/quickstart 同步。R3 残留「备份无签名/未加密」关闭。不启动 Listener/SCM、不发真实请求。

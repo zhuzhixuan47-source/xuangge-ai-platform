@@ -62,7 +62,7 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\health.py verify-chains", "审计哈希链校验（防篡改）"),
         ("py tools\\approvals.py list", "待审批写请求（批准/拒绝）"),
         ("py tools\\approvals.py policy show", "始终允许写策略查看"),
-        ("py tools\\backup.py create", "一键备份（密钥硬排除）"),
+        ("py tools\\backup.py create", "一键备份（HMAC 签名，密钥硬排除；--encrypt 口令加密）"),
         ("py tools\\backup.py list", "备份清单"),
         ("py tools\\platform_status.py", "平台状态自检"),
         ("py tools\\model.py status", "模型 provider/路由/预算状态（不发请求）"),

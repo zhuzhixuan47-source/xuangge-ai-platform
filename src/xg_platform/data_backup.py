@@ -9,6 +9,16 @@ skills/*.json + plugins/*.json + pipelines/*.json 打包 zip，
 绝不入包。SQLite 用 backup API 取一致性快照并 integrity_check；
 各组件分别一致，非跨库原子事务（与 runtime_backup 同口径）。
 
+签名与加密（v0.4）：新备份一律带 HMAC-SHA256 清单签名，
+签名密钥只存本机 ``data/.backup-signing-key.json``（0600、
+绝不入包）；带 root 的校验/演练/恢复强制验签，篡改或密钥
+缺失/不符一律拒绝。旧版无签名备份恢复须显式
+allow_unsigned_legacy=True（知情放行）。可选口令加密导出
+（默认关，显式 encrypt=True）：PBKDF2-HMAC-SHA256 派生密钥，
+HMAC-CTR 加密 + Encrypt-then-MAC，错误口令在解压前拒绝。
+HMAC 签名防本机篡改，不等于跨机来源认证；换机恢复须同时
+保管好签名密钥文件，或用口令加密包 + 密钥文件一并迁移。
+
 恢复演练：校验清单哈希后解压到全新临时目录，逐库
 integrity_check + 三条审计哈希链校验 + config/skills JSON 解析，
 不触碰现网数据。真实恢复必须显式 force=True，且恢复前先自动
@@ -23,10 +33,13 @@ integrity_check + 三条审计哈希链校验 + config/skills JSON 解析，
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import stat as _stat
@@ -46,6 +59,15 @@ MAX_BACKUP_ENTRIES = 1_000
 MAX_BACKUP_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 _ALLOWED_TOP = ("data", "config", "skills", "plugins", "pipelines")
+SIGNING_KEY_NAME = ".backup-signing-key.json"
+ENCRYPTED_SUFFIX = ".zip.enc"
+ENCRYPTED_MAGIC = b"XG-BACKUP-ENC-1\n"
+PASSPHRASE_ENV = "XG_BACKUP_PASSPHRASE"
+_PBKDF2_ITERATIONS = 600_000
+_PBKDF2_MIN_ITERATIONS = 100_000
+_PBKDF2_MAX_ITERATIONS = 2_000_000
+_MIN_PASSPHRASE_CHARS = 8
+_MAX_PASSPHRASE_CHARS = 1024
 
 _SECRET_NAME = re.compile(
     r"(\.env($|\.)|secret|token|credential|passwd|password|"
@@ -105,6 +127,281 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+# ------------------------------------------------------------ 签名密钥
+def signing_key_path(root: Path) -> Path:
+    return Path(root) / "data" / SIGNING_KEY_NAME
+
+
+def _key_id(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:16]
+
+
+def _load_signing_key(root: Path, *, create: bool = False) -> bytes | None:
+    """本机签名密钥；缺失返回 None（create 时安全生成）。
+
+    密钥文件损坏/弱密钥/符号链接一律 fail-closed 报错，绝不
+    静默重生（重生会让旧签名备份全部不可验且掩盖篡改）。
+    """
+    path = signing_key_path(root)
+    if path.is_symlink():
+        raise BackupError("备份签名密钥文件是符号链接，拒绝使用")
+    if not path.is_file():
+        if not create:
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.is_symlink():
+            raise BackupError("data 目录是符号链接，拒绝生成签名密钥")
+        key = secrets.token_bytes(32)
+        payload = json.dumps({
+            "version": 1, "key_hex": key.hex(),
+            "created_at": _now().isoformat(),
+            "warning": "备份签名密钥：绝不入包/外发，丢失则旧签名备份不可验",
+        }, ensure_ascii=False, indent=2) + "\n"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileExistsError:
+            return _load_signing_key(root)
+        except OSError as exc:
+            raise BackupError(
+                f"生成备份签名密钥失败：{type(exc).__name__}") from exc
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise BackupError(
+                f"生成备份签名密钥失败：{type(exc).__name__}") from exc
+        return key
+    if os.name != "nt":
+        mode = _stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            raise BackupError(
+                "备份签名密钥文件权限过宽（应为 0600），拒绝使用")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        key = bytes.fromhex(str(data["key_hex"]))
+    except (OSError, ValueError, KeyError, TypeError,
+            RecursionError) as exc:
+        raise BackupError("备份签名密钥文件损坏，拒绝使用") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 \
+            or len(key) < 32:
+        raise BackupError("备份签名密钥文件不合法或密钥过弱，拒绝使用")
+    return key
+
+
+def backup_signing_status(root: Path) -> dict:
+    """只报密钥是否存在与指纹，永不回显密钥值。"""
+    try:
+        key = _load_signing_key(Path(root))
+    except BackupError as exc:
+        return {"key_present": False, "key_id": None,
+                "error": str(exc)}
+    return {"key_present": key is not None,
+            "key_id": _key_id(key) if key else None, "error": None}
+
+
+def _canonical_json(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def _sign_manifest(manifest: dict, key: bytes) -> dict:
+    body = {k: v for k, v in manifest.items() if k != "signature"}
+    signature = hmac.new(
+        key, b"xg-backup-manifest-v1\n" + _canonical_json(body),
+        hashlib.sha256).hexdigest()
+    return {"algorithm": "HMAC-SHA256", "key_id": _key_id(key),
+            "signature": signature}
+
+
+def _signature_state(manifest: dict, key: bytes | None) -> dict:
+    """signed / verified（None=未核验）/ key_id；畸形签名按未验处理。"""
+    block = manifest.get("signature")
+    if block is None:
+        return {"signed": False, "signature_verified": False,
+                "key_id": None}
+    if not isinstance(block, dict) \
+            or block.get("algorithm") != "HMAC-SHA256" \
+            or not isinstance(block.get("key_id"), str) \
+            or not isinstance(block.get("signature"), str) \
+            or not re.fullmatch(r"[0-9a-f]{64}", block["signature"]):
+        return {"signed": True, "signature_verified": False,
+                "key_id": None, "malformed": True}
+    if key is None:
+        return {"signed": True, "signature_verified": None,
+                "key_id": block["key_id"]}
+    expected = _sign_manifest(manifest, key)
+    verified = block["key_id"] == expected["key_id"] and \
+        hmac.compare_digest(block["signature"], expected["signature"])
+    return {"signed": True, "signature_verified": verified,
+            "key_id": block["key_id"]}
+
+
+# ------------------------------------------------------------ 口令加密
+def _validate_passphrase(passphrase) -> str:
+    if not isinstance(passphrase, str) \
+            or not _MIN_PASSPHRASE_CHARS <= len(passphrase) \
+            <= _MAX_PASSPHRASE_CHARS:
+        raise BackupError(
+            f"备份口令须为 {_MIN_PASSPHRASE_CHARS}.."
+            f"{_MAX_PASSPHRASE_CHARS} 字符")
+    return passphrase
+
+
+def is_encrypted_backup(path: Path) -> bool:
+    """按魔数判定加密容器（不信扩展名）。"""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as handle:
+            return handle.read(len(ENCRYPTED_MAGIC)) == ENCRYPTED_MAGIC
+    except OSError:
+        return False
+
+
+def _derive_keys(passphrase: str, salt: bytes,
+                 iterations: int) -> tuple[bytes, bytes]:
+    material = hashlib.pbkdf2_hmac(
+        "sha256", passphrase.encode("utf-8"), salt, iterations,
+        dklen=64)
+    return material[:32], material[32:]
+
+
+def _xor_keystream(enc_key: bytes, nonce: bytes, data: bytes,
+                   offset: int) -> bytes:
+    out = bytearray(len(data))
+    pos = 0
+    while pos < len(data):
+        block_index = (offset + pos) // 32
+        block = hmac.new(
+            enc_key, nonce + block_index.to_bytes(8, "big"),
+            hashlib.sha256).digest()
+        start = (offset + pos) % 32
+        take = min(32 - start, len(data) - pos)
+        for i in range(take):
+            out[pos + i] = data[pos + i] ^ block[start + i]
+        pos += take
+    return bytes(out)
+
+
+def _encrypt_file(source: Path, destination: Path,
+                  passphrase: str) -> None:
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(16)
+    enc_key, mac_key = _derive_keys(
+        passphrase, salt, _PBKDF2_ITERATIONS)
+    header = {
+        "version": 1, "kdf": "PBKDF2-HMAC-SHA256",
+        "iterations": _PBKDF2_ITERATIONS,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "cipher": "HMAC-CTR", "mac": "HMAC-SHA256-encrypt-then-mac",
+        "plaintext_size": source.stat().st_size,
+        "plaintext_sha256": _sha256_file(source),
+    }
+    mac = hmac.new(mac_key, _canonical_json(header), hashlib.sha256)
+    offset = 0
+    tmp = destination.with_name(destination.name + ".tmp")
+    with source.open("rb") as src, tmp.open("wb") as dst:
+        dst.write(ENCRYPTED_MAGIC)
+        # 先占位写头部行，MAC 算完后回填（头部长度须固定）
+        header_line_len = len(_canonical_json(
+            {**header, "mac_hex": "0" * 64})) + 1
+        dst.write(b" " * header_line_len)
+        while True:
+            chunk = src.read(1024 * 1024)
+            if not chunk:
+                break
+            cipher = _xor_keystream(enc_key, nonce, chunk, offset)
+            offset += len(chunk)
+            mac.update(cipher)
+            dst.write(cipher)
+        dst.seek(len(ENCRYPTED_MAGIC))
+        line = _canonical_json({**header, "mac_hex": mac.hexdigest()})
+        if len(line) + 1 != header_line_len:
+            raise BackupError("加密备份头部长度不一致")
+        dst.write(line + b"\n")
+        dst.flush()
+        os.fsync(dst.fileno())
+    os.replace(tmp, destination)
+
+
+def _decrypt_file(source: Path, destination: Path,
+                  passphrase: str) -> None:
+    """验 MAC 后才产出明文；错误口令/篡改一律拒绝且不留明文。"""
+    _validate_passphrase(passphrase)
+    if source.stat().st_size > MAX_BACKUP_TOTAL_BYTES + 1024 * 1024:
+        raise BackupError("加密备份文件超大小上限")
+    with source.open("rb") as handle:
+        if handle.read(len(ENCRYPTED_MAGIC)) != ENCRYPTED_MAGIC:
+            raise BackupError("不是加密备份容器")
+        header_line = handle.readline(8192)
+        if len(header_line) >= 8192 or not header_line.endswith(b"\n"):
+            raise BackupError("加密备份头部损坏")
+        try:
+            header = json.loads(header_line.decode("utf-8"))
+            salt = base64.b64decode(header["salt"], validate=True)
+            nonce = base64.b64decode(header["nonce"], validate=True)
+            iterations = header["iterations"]
+            mac_hex = header["mac_hex"]
+        except (ValueError, KeyError, TypeError,
+                RecursionError) as exc:
+            raise BackupError("加密备份头部损坏") from exc
+        if header.get("version") != 1 \
+                or header.get("kdf") != "PBKDF2-HMAC-SHA256" \
+                or type(iterations) is not int \
+                or not _PBKDF2_MIN_ITERATIONS <= iterations \
+                <= _PBKDF2_MAX_ITERATIONS \
+                or len(salt) != 16 or len(nonce) != 16 \
+                or not isinstance(mac_hex, str) \
+                or not re.fullmatch(r"[0-9a-f]{64}", mac_hex) \
+                or type(header.get("plaintext_size")) is not int \
+                or not 0 <= header["plaintext_size"] \
+                <= MAX_BACKUP_TOTAL_BYTES:
+            raise BackupError("加密备份头部参数不合法")
+        enc_key, mac_key = _derive_keys(passphrase, salt, iterations)
+        body = {k: v for k, v in header.items() if k != "mac_hex"}
+        mac = hmac.new(mac_key, _canonical_json(body), hashlib.sha256)
+        cipher_start = handle.tell()
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            mac.update(chunk)
+        if not hmac.compare_digest(mac.hexdigest(), mac_hex):
+            raise BackupError(
+                "加密备份 MAC 校验失败（口令错误或文件被篡改），拒绝")
+        handle.seek(cipher_start)
+        offset = 0
+        digest = hashlib.sha256()
+        tmp = destination.with_name(destination.name + ".tmp")
+        try:
+            with tmp.open("wb") as dst:
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    plain = _xor_keystream(
+                        enc_key, nonce, chunk, offset)
+                    offset += len(chunk)
+                    digest.update(plain)
+                    dst.write(plain)
+                dst.flush()
+                os.fsync(dst.fileno())
+            if offset != header["plaintext_size"] \
+                    or digest.hexdigest() != header.get(
+                        "plaintext_sha256"):
+                raise BackupError("加密备份明文校验失败，拒绝")
+            os.replace(tmp, destination)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _sqlite_snapshot(source: Path, target: Path) -> None:
@@ -175,8 +472,10 @@ def list_backups(backup_dir: Path) -> list[Path]:
     if not backup_dir.is_dir():
         return []
     return sorted(
-        p for p in backup_dir.glob(f"{BACKUP_PREFIX}*.zip")
-        if p.is_file() and not p.is_symlink())
+        p for p in backup_dir.glob(f"{BACKUP_PREFIX}*")
+        if p.is_file() and not p.is_symlink()
+        and (p.name.endswith(".zip")
+             or p.name.endswith(ENCRYPTED_SUFFIX)))
 
 
 def _rotate(backup_dir: Path, keep: int) -> list[str]:
@@ -190,20 +489,33 @@ def _rotate(backup_dir: Path, keep: int) -> list[str]:
 
 def create_backup(root: Path, backup_dir: Path | None = None, *,
                   keep: int = DEFAULT_KEEP,
-                  now: datetime | None = None) -> dict:
-    """一键备份到 zip 并轮转；返回路径/清单/轮转结果。"""
+                  now: datetime | None = None,
+                  encrypt: bool = False,
+                  passphrase: str | None = None) -> dict:
+    """一键备份（HMAC 签名；可选口令加密）并轮转。
+
+    加密默认关：encrypt=True 必须同时给 passphrase；只给
+    passphrase 不加密会被拒绝，避免误以为已加密。
+    """
     root = Path(root)
     if not root.is_dir():
         raise BackupError("平台根目录不存在")
     if type(keep) is not int or not 1 <= keep <= MAX_KEEP:
         raise BackupError(f"keep 须在 1..{MAX_KEEP}")
+    if encrypt:
+        _validate_passphrase(passphrase)
+    elif passphrase is not None:
+        raise BackupError(
+            "给了口令但未显式 encrypt=True，拒绝（避免误以为已加密）")
+    signing_key = _load_signing_key(root, create=True)
     backup_dir = Path(backup_dir) if backup_dir else root / "data" / "backups"
     if backup_dir.is_symlink():
         raise BackupError("备份目录不能是符号链接")
     backup_dir.mkdir(parents=True, exist_ok=True)
     moment = now or _now()
     stamp = moment.strftime("%Y%m%d-%H%M%S-%f")
-    name = f"{BACKUP_PREFIX}{stamp}-{uuid.uuid4().hex[:6]}.zip"
+    name = f"{BACKUP_PREFIX}{stamp}-{uuid.uuid4().hex[:6]}" \
+        + (ENCRYPTED_SUFFIX if encrypt else ".zip")
     destination = backup_dir / name
     sources = collect_backup_sources(root)
     folded = [arcname.casefold() for _src, arcname, _kind in sources]
@@ -229,12 +541,15 @@ def create_backup(root: Path, backup_dir: Path | None = None, *,
             "created_at": moment.isoformat(),
             "consistency": "component_consistent_not_cross_store_atomic",
             "secrets_included": False,
-            "encryption": "none",
-            "warning": "明文备份（含记忆/审批内容），请按明文保管",
+            "encryption": "passphrase-hmac-ctr" if encrypt else "none",
+            "warning": ("口令加密备份，口令丢失不可恢复"
+                        if encrypt else
+                        "明文备份（含记忆/审批内容），请按明文保管"),
             "files": entries,
             "file_count": len(entries),
             "total_bytes": sum(e["size_bytes"] for e in entries),
         }
+        manifest["signature"] = _sign_manifest(manifest, signing_key)
         tmp_zip = staging / "backup.zip.tmp"
         with zipfile.ZipFile(tmp_zip, "w",
                              zipfile.ZIP_DEFLATED) as archive:
@@ -244,13 +559,18 @@ def create_backup(root: Path, backup_dir: Path | None = None, *,
             for entry in entries:
                 archive.write(staging / entry["arcname"],
                               entry["arcname"])
-        os.replace(tmp_zip, destination)
+        if encrypt:
+            _encrypt_file(tmp_zip, destination, passphrase)
+        else:
+            os.replace(tmp_zip, destination)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     removed = _rotate(backup_dir, int(keep))
     return {"path": str(destination), "name": name,
             "manifest": manifest, "rotated_removed": removed,
-            "backup_dir": str(backup_dir), "keep": int(keep)}
+            "backup_dir": str(backup_dir), "keep": int(keep),
+            "signed": True, "key_id": _key_id(signing_key),
+            "encrypted": bool(encrypt)}
 
 
 def _validate_arcname(arcname: str) -> None:
@@ -380,15 +700,41 @@ def _read_manifest(archive: zipfile.ZipFile) -> dict:
     return manifest
 
 
-def verify_backup(zip_path: Path) -> dict:
-    """校验 zip 清单哈希/大小/密钥排除；不解压到现网。"""
+def verify_backup(zip_path: Path, *, root: Path | None = None,
+                  passphrase: str | None = None,
+                  allow_unsigned_legacy: bool = False) -> dict:
+    """校验清单哈希/大小/密钥排除；不解压到现网。
+
+    给 root 时强制验签：签名不符、签名密钥缺失、或旧版无签名
+    （未显式 allow_unsigned_legacy）一律 ok=False。不给 root
+    只验哈希，signature_verified=None 表示签名未核验，调用方
+    不得据此宣称来源可信。加密包须给 passphrase，错误口令
+    在 MAC 阶段拒绝。
+    """
     zip_path = Path(zip_path)
     issues: list[str] = []
+    encrypted = is_encrypted_backup(zip_path)
+    base = {"path": str(zip_path), "files": [], "encrypted": encrypted,
+            "signed": False, "signature_verified": False,
+            "key_id": None}
     if zip_path.is_symlink() or not zip_path.is_file():
-        return {"ok": False, "path": str(zip_path), "files": [],
+        return {**base, "ok": False,
                 "issues": ["备份文件不存在或为符号链接"]}
+    plain_path = zip_path
+    tmp_dir = None
+    if encrypted:
+        if passphrase is None:
+            return {**base, "ok": False,
+                    "issues": ["加密备份需要口令才能校验"]}
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".xg-backup-verify-"))
+        plain_path = tmp_dir / "backup.zip"
+        try:
+            _decrypt_file(zip_path, plain_path, passphrase)
+        except BackupError as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {**base, "ok": False, "issues": [str(exc)]}
     try:
-        with zipfile.ZipFile(zip_path) as archive:
+        with zipfile.ZipFile(plain_path) as archive:
             # Caps first: testzip/read must never inflate a zip bomb.
             manifest = _read_manifest(archive)
             bad = archive.testzip()
@@ -417,20 +763,66 @@ def verify_backup(zip_path: Path) -> dict:
                     issues.append(f"{entry['arcname']} sha256 不匹配")
     except (zipfile.BadZipFile, BackupError, OSError,
             RuntimeError) as exc:
-        return {"ok": False, "path": str(zip_path), "files": [],
-                "issues": [str(exc)]}
-    return {"ok": not issues, "path": str(zip_path),
+        return {**base, "ok": False, "issues": [str(exc)]}
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    key = None
+    if root is not None:
+        try:
+            key = _load_signing_key(Path(root))
+        except BackupError as exc:
+            issues.append(str(exc))
+    state = _signature_state(manifest, key)
+    if root is not None:
+        if state.get("malformed"):
+            issues.append("备份签名块畸形，拒绝")
+        elif not state["signed"]:
+            if not allow_unsigned_legacy:
+                issues.append(
+                    "备份无签名（旧版备份），拒绝；确认来源后显式"
+                    " allow_unsigned_legacy 放行")
+        elif key is None:
+            issues.append(
+                "本机签名密钥缺失，无法验签，拒绝；"
+                "请恢复 data/.backup-signing-key.json")
+        elif not state["signature_verified"]:
+            issues.append("备份签名校验失败（被篡改或密钥不符），拒绝")
+    return {**base, "ok": not issues,
             "manifest": manifest, "files": manifest["files"],
+            "signed": state["signed"],
+            "signature_verified": state["signature_verified"],
+            "key_id": state["key_id"],
             "issues": issues}
 
 
-def _extract_verified(zip_path: Path, target: Path) -> dict:
-    """校验后安全解压到 target（逐条目防穿越），返回清单。"""
-    report = verify_backup(zip_path)
+def _extract_verified(zip_path: Path, target: Path, *,
+                      root: Path | None = None,
+                      passphrase: str | None = None,
+                      allow_unsigned_legacy: bool = False) -> dict:
+    """校验（含验签/解密）后安全解压到 target，返回清单。"""
+    report = verify_backup(
+        zip_path, root=root, passphrase=passphrase,
+        allow_unsigned_legacy=allow_unsigned_legacy)
     if not report["ok"]:
         raise BackupError(
             "备份校验未通过，拒绝解压：" + "；".join(report["issues"]))
     target = Path(target)
+    plain_path = Path(zip_path)
+    tmp_dir = None
+    if report["encrypted"]:
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".xg-backup-extract-"))
+        plain_path = tmp_dir / "backup.zip"
+        _decrypt_file(Path(zip_path), plain_path, passphrase)
+    try:
+        return _extract_zip_entries(plain_path, target, report)
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _extract_zip_entries(zip_path: Path, target: Path,
+                         report: dict) -> dict:
     with zipfile.ZipFile(zip_path) as archive:
         for entry in report["manifest"]["files"]:
             _validate_arcname(entry["arcname"])
@@ -487,8 +879,14 @@ def _check_extracted(target: Path, manifest: dict) -> dict:
 
 
 def restore_drill(zip_path: Path,
-                  target_dir: Path | None = None) -> dict:
-    """恢复演练：解压到全新目录并全量校验，绝不触碰现网。"""
+                  target_dir: Path | None = None, *,
+                  root: Path | None = None,
+                  passphrase: str | None = None,
+                  allow_unsigned_legacy: bool = False) -> dict:
+    """恢复演练：解压到全新目录并全量校验，绝不触碰现网。
+
+    给 root 时强制验签（CLI 恒给）；加密包须给 passphrase。
+    """
     if target_dir is None:
         target = Path(tempfile.mkdtemp(prefix="xg-restore-drill-"))
         # mkdtemp 已建目录；演练要求空目录即可
@@ -499,20 +897,32 @@ def restore_drill(zip_path: Path,
         if target.exists() and any(target.iterdir()):
             raise BackupError("演练目录必须不存在或为空目录")
         target.mkdir(parents=True, exist_ok=True)
-    manifest = _extract_verified(Path(zip_path), target)
+    manifest = _extract_verified(
+        Path(zip_path), target, root=root, passphrase=passphrase,
+        allow_unsigned_legacy=allow_unsigned_legacy)
     checks = _check_extracted(target, manifest)
+    state = _signature_state(
+        manifest,
+        _load_signing_key(Path(root)) if root is not None else None)
     return {"ok": not checks["issues"], "drill_dir": str(target),
-            "manifest": manifest, **checks}
+            "manifest": manifest, "signed": state["signed"],
+            "signature_verified": state["signature_verified"],
+            "encrypted": is_encrypted_backup(Path(zip_path)),
+            **checks}
 
 
-def plan_restore(zip_path: Path, root: Path) -> dict:
+def plan_restore(zip_path: Path, root: Path, *,
+                 passphrase: str | None = None,
+                 allow_unsigned_legacy: bool = False) -> dict:
     """Preview a restore: classify overwrite/new/unchanged and
     flag sensitive files; returns manifest digest for confirmation.
-    A forged-but-valid zip passes hash checks (no signature), so
-    this preview + digest confirmation is the informed-consent
-    gate; it does not authenticate the source."""
+    Signature is verified against the local key first (forged
+    manifest hashes fail); preview + digest confirmation remains
+    the informed-consent gate on top."""
     root = Path(root)
-    verify = verify_backup(Path(zip_path))
+    verify = verify_backup(
+        Path(zip_path), root=root, passphrase=passphrase,
+        allow_unsigned_legacy=allow_unsigned_legacy)
     if not verify["ok"]:
         raise BackupError(
             "备份校验未通过：" + "；".join(verify["issues"]))
@@ -536,6 +946,9 @@ def plan_restore(zip_path: Path, root: Path) -> dict:
             "confirm_code": digest[:12],
             "overwrite": overwrite, "new": new,
             "unchanged": unchanged, "sensitive": sensitive,
+            "signed": verify["signed"],
+            "signature_verified": verify["signature_verified"],
+            "encrypted": verify["encrypted"],
             "file_count": manifest.get("file_count")}
 
 
@@ -543,8 +956,12 @@ def restore_backup(zip_path: Path, root: Path, *,
                    force: bool = False,
                    confirm_digest: str | None = None,
                    backup_dir: Path | None = None,
-                   keep: int = DEFAULT_KEEP) -> dict:
-    """真实恢复：须 force=True，先自动备份当前，再逐文件原子覆盖。"""
+                   keep: int = DEFAULT_KEEP,
+                   passphrase: str | None = None,
+                   allow_unsigned_legacy: bool = False) -> dict:
+    """真实恢复：须 force=True，强制验签（旧无签名包须显式
+    allow_unsigned_legacy），先自动备份当前，再逐文件原子覆盖。
+    加密包须给 passphrase，错误口令在覆盖前拒绝。"""
     if not force:
         raise BackupError(
             "真实恢复须显式 force=True（CLI --force）；"
@@ -552,12 +969,16 @@ def restore_backup(zip_path: Path, root: Path, *,
     root = Path(root)
     if not root.is_dir():
         raise BackupError("平台根目录不存在")
-    verify = verify_backup(Path(zip_path))
+    verify = verify_backup(
+        Path(zip_path), root=root, passphrase=passphrase,
+        allow_unsigned_legacy=allow_unsigned_legacy)
     if not verify["ok"]:
         raise BackupError(
             "备份校验未通过，拒绝恢复：" + "；".join(verify["issues"]))
     if confirm_digest is not None:
-        plan = plan_restore(Path(zip_path), root)
+        plan = plan_restore(
+            Path(zip_path), root, passphrase=passphrase,
+            allow_unsigned_legacy=allow_unsigned_legacy)
         if confirm_digest not in (plan["manifest_digest"],
                                   plan["confirm_code"]):
             raise BackupError(
@@ -566,7 +987,10 @@ def restore_backup(zip_path: Path, root: Path, *,
     pre = create_backup(root, backup_dir, keep=keep)
     staging = Path(tempfile.mkdtemp(prefix=".xg-restore-", dir=root))
     try:
-        manifest = _extract_verified(Path(zip_path), staging)
+        manifest = _extract_verified(
+            Path(zip_path), staging, root=root,
+            passphrase=passphrase,
+            allow_unsigned_legacy=allow_unsigned_legacy)
         checks = _check_extracted(staging, manifest)
         if checks["issues"]:
             raise BackupError(
@@ -823,6 +1247,7 @@ def collect_backups(data_dir: Path) -> dict:
             stat = path.stat()
             items.append({
                 "name": path.name, "size_bytes": stat.st_size,
+                "encrypted": path.name.endswith(ENCRYPTED_SUFFIX),
                 "modified": datetime.fromtimestamp(
                     stat.st_mtime).astimezone().strftime(
                         "%Y-%m-%d %H:%M:%S")})

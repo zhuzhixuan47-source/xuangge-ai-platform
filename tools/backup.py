@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """平台数据备份 / 恢复演练 / 数据清理 CLI（离线、零成本）。
 
-    py tools\\backup.py create [--keep 7]     一键备份 zip + 轮转
+    py tools\\backup.py create [--keep 7]     一键备份（HMAC 签名）+ 轮转
+    py tools\\backup.py create --encrypt      口令加密导出（默认关）
     py tools\\backup.py list                  备份清单
-    py tools\\backup.py verify <zip>          清单哈希校验
+    py tools\\backup.py verify <zip>          清单哈希 + 强制验签
     py tools\\backup.py drill <zip> [--to 目录]  恢复演练（不碰现网）
     py tools\\backup.py restore <zip> --force 真实恢复（先自动备份当前）
     py tools\\backup.py cleanup               清理计划（dry-run 默认）
     py tools\\backup.py cleanup --apply       执行清理
 
 备份含 data/ 关键库 + config + skills，排除 .env/密钥/token。
-不启动 Listener/SCM，不发网络请求，不读凭据值。
+签名密钥只存本机 data/.backup-signing-key.json，绝不入包；
+旧版无签名备份恢复须显式 --allow-unsigned-legacy。
+加密口令经环境变量 XG_BACKUP_PASSPHRASE 或交互输入，
+绝不走命令行参数（会进进程列表/历史）。口令丢失不可恢复。
+不启动 Listener/SCM，不发网络请求。
 真实恢复前请停平台进程，避免运行中换库。
 """
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -24,8 +31,24 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from xg_platform.data_backup import (  # noqa: E402
-    BackupError, apply_cleanup, create_backup, list_backups,
-    plan_restore, restore_backup, restore_drill, verify_backup)
+    PASSPHRASE_ENV, BackupError, apply_cleanup, create_backup,
+    is_encrypted_backup, list_backups, plan_restore, restore_backup,
+    restore_drill, verify_backup)
+
+
+def _passphrase_for(path: Path | None, *, confirm: bool = False):
+    """口令来源：环境变量优先，否则交互输入；永不回显/落盘。"""
+    env_value = os.environ.get(PASSPHRASE_ENV)
+    if env_value:
+        return env_value
+    if path is not None and not is_encrypted_backup(path):
+        return None
+    if not sys.stdin.isatty():
+        return None
+    value = getpass.getpass("备份口令：")
+    if confirm and value != getpass.getpass("再次输入备份口令："):
+        raise BackupError("两次口令不一致，拒绝")
+    return value or None
 
 
 def _utf8_stdio() -> None:
@@ -48,21 +71,32 @@ def main(argv: list[str] | None = None) -> int:
                         help="平台根目录（默认仓库根）")
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
-    create = sub.add_parser("create", help="一键备份")
+    create = sub.add_parser("create", help="一键备份（HMAC 签名）")
     create.add_argument("--keep", type=int, default=7)
     create.add_argument("--backup-dir", default=None)
+    create.add_argument("--encrypt", action="store_true",
+                        help="口令加密导出（默认关，口令经环境变量"
+                             " XG_BACKUP_PASSPHRASE 或交互输入）")
     sub.add_parser("list", help="备份清单")
-    verify = sub.add_parser("verify", help="清单哈希校验")
+    verify = sub.add_parser("verify", help="清单哈希 + 强制验签")
     verify.add_argument("zip")
+    verify.add_argument("--allow-unsigned-legacy",
+                        action="store_true",
+                        help="放行旧版无签名备份（知情确认来源后）")
     drill = sub.add_parser("drill", help="恢复演练（不碰现网）")
     drill.add_argument("zip")
     drill.add_argument("--to", default=None)
+    drill.add_argument("--allow-unsigned-legacy",
+                       action="store_true")
     restore = sub.add_parser("restore", help="真实恢复")
     restore.add_argument("zip")
     restore.add_argument("--force", action="store_true",
                          help="显式确认覆盖现网（先自动备份当前）")
     restore.add_argument("--confirm", default=None,
                          help="恢复确认码（先不带 --confirm 运行看清单）")
+    restore.add_argument("--allow-unsigned-legacy",
+                         action="store_true",
+                         help="放行旧版无签名备份（知情确认来源后）")
     cleanup = sub.add_parser("cleanup", help="数据清理（dry-run 默认）")
     cleanup.add_argument("--apply", action="store_true",
                          help="真正执行（默认只出计划）")
@@ -77,15 +111,25 @@ def main(argv: list[str] | None = None) -> int:
         if command == "create":
             keep = getattr(args, "keep", 7)
             backup_dir = getattr(args, "backup_dir", None)
+            encrypt = getattr(args, "encrypt", False)
+            passphrase = _passphrase_for(
+                None, confirm=True) if encrypt else None
+            if encrypt and not passphrase:
+                raise BackupError(
+                    "加密导出需要口令：设置环境变量 "
+                    f"{PASSPHRASE_ENV} 或交互输入")
             result = create_backup(
                 root, Path(backup_dir) if backup_dir else None,
-                keep=keep)
+                keep=keep, encrypt=encrypt, passphrase=passphrase)
             manifest = result["manifest"]
             _print(result, args.json,
                    f"备份完成：{result['path']}\n"
                    f"文件 {manifest['file_count']} 个 / "
                    f"{manifest['total_bytes']} 字节"
-                   f"（密钥未入包）"
+                   f"（HMAC 签名 key_id={result['key_id']}，"
+                   + ("口令加密，口令丢失不可恢复"
+                      if result["encrypted"] else "明文保管")
+                   + "，密钥未入包）"
                    + (f"；轮转删除 {result['rotated_removed']}"
                       if result["rotated_removed"] else ""))
             return 0
@@ -93,24 +137,35 @@ def main(argv: list[str] | None = None) -> int:
             folder = root / "data" / "backups"
             items = [{"name": p.name,
                       "size_bytes": p.stat().st_size,
+                      "encrypted": is_encrypted_backup(p),
                       "path": str(p)} for p in list_backups(folder)]
             _print({"backups": items}, args.json,
-                   "\n".join(f"- {i['name']}（{i['size_bytes']} 字节）"
-                             for i in items)
+                   "\n".join(
+                       f"- {i['name']}（{i['size_bytes']} 字节"
+                       + ("，口令加密" if i["encrypted"] else "")
+                       + "）" for i in items)
                    or "尚无备份（py tools\\backup.py create 生成）。")
             return 0
         if command == "verify":
-            result = verify_backup(Path(args.zip))
+            result = verify_backup(
+                Path(args.zip), root=root,
+                passphrase=_passphrase_for(Path(args.zip)),
+                allow_unsigned_legacy=args.allow_unsigned_legacy)
             _print(result, args.json,
                    ("✅ 校验通过：" if result["ok"] else "❌ 校验失败：")
                    + f"{args.zip}，文件 {len(result['files'])} 个"
+                   + ("，签名已验" if result["signature_verified"]
+                      else "")
                    + ("；" + "；".join(result["issues"])
                       if result["issues"] else "，清单哈希全对"))
             return 0 if result["ok"] else 1
         if command == "drill":
             result = restore_drill(
                 Path(args.zip),
-                Path(args.to) if args.to else None)
+                Path(args.to) if args.to else None,
+                root=root,
+                passphrase=_passphrase_for(Path(args.zip)),
+                allow_unsigned_legacy=args.allow_unsigned_legacy)
             chains = result["audit_chains"]
             _print(result, args.json,
                    ("✅ 恢复演练通过：" if result["ok"]
@@ -123,21 +178,28 @@ def main(argv: list[str] | None = None) -> int:
                       if result["issues"] else ""))
             return 0 if result["ok"] else 1
         if command == "restore":
-            plan = plan_restore(Path(args.zip), root)
+            passphrase = _passphrase_for(Path(args.zip))
+            plan = plan_restore(
+                Path(args.zip), root, passphrase=passphrase,
+                allow_unsigned_legacy=args.allow_unsigned_legacy)
             if not args.confirm:
                 _print(plan, args.json,
                        "恢复预览（未执行）：覆盖 "
                        f"{len(plan['overwrite'])} / 新增 "
                        f"{len(plan['new'])} / 不变 "
                        f"{len(plan['unchanged'])}；敏感文件 "
-                       f"{plan['sensitive']}\n"
-                       "确认无误后加 --force --confirm "
-                       f"{plan['confirm_code']} 执行。注意：备份无签名，"
-                       "确认只保证知情，不认证来源。")
+                       f"{plan['sensitive']}；"
+                       + ("签名已验" if plan["signature_verified"]
+                          else "无签名旧备份（已显式放行）")
+                       + ("，口令加密" if plan["encrypted"] else "")
+                       + "\n确认无误后加 --force --confirm "
+                       f"{plan['confirm_code']} 执行。")
                 return 2  # preview only; nothing restored
-            result = restore_backup(Path(args.zip), root,
-                                    confirm_digest=args.confirm,
-                                    force=args.force)
+            result = restore_backup(
+                Path(args.zip), root,
+                confirm_digest=args.confirm, force=args.force,
+                passphrase=passphrase,
+                allow_unsigned_legacy=args.allow_unsigned_legacy)
             _print(result, args.json,
                    f"✅ 真实恢复完成：覆盖 {len(result['restored'])} "
                    f"个文件；恢复前自动备份 {result['pre_restore_backup']}")
