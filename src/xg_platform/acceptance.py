@@ -1,4 +1,4 @@
-"""全平台整合验收（v0.4 收官）：模拟 Cameron 一天使用，逐项判定。
+"""全平台整合验收（v0.5 收官）：模拟 Cameron 一天使用，逐项判定。
 
 默认隔离模式：在临时目录搭沙箱根（拷贝真实 config/skills/plugins/
 pipelines 与版本文档，data 全新隔离），跑巡检/对话/技能/目标/队列/
@@ -76,6 +76,12 @@ def check_docs(root: Path | None = None) -> dict:
         problems.append(f"CHANGELOG 未记录当前版本 {__version__}")
     if "整合验收" not in changelog:
         problems.append("CHANGELOG 未更新到整合验收基线")
+    # v0.5：安全审计 R4 报告必须存在且记录残余口径
+    audit_r4 = _read(root / "docs" / "SECURITY_AUDIT_R4.md")
+    if not audit_r4:
+        problems.append("docs/SECURITY_AUDIT_R4.md 缺失或不可读")
+    elif "残余" not in audit_r4 or "非对称签名" not in audit_r4:
+        problems.append("SECURITY_AUDIT_R4 未记录残余/非对称签名口径")
     return {"ok": not problems, "problems": problems,
             "tools_checked": len(REQUIRED_TOOLS)}
 
@@ -95,6 +101,10 @@ def _build_sandbox(source: Path, base: Path) -> Path:
     manual = source / "docs" / "USER_MANUAL.md"
     if manual.is_file():
         shutil.copyfile(manual, root / "docs" / "USER_MANUAL.md")
+    audit_r4 = source / "docs" / "SECURITY_AUDIT_R4.md"
+    if audit_r4.is_file():
+        shutil.copyfile(audit_r4,
+                        root / "docs" / "SECURITY_AUDIT_R4.md")
     # doctor 必需路径与巡检结构所需的最小占位（不拷贝真实源码树）
     for name in ("agent_chat.py", "doctor.py", "acceptance.py"):
         (root / "tools" / name).write_text(
@@ -199,6 +209,8 @@ def run_acceptance(root: Path | None = None,
                 description="查看项目结构；查看系统信息",
                 acceptance=["src", "cpu_count"],
                 max_steps=6, max_cost_usd="0.10")
+            ctx["goal_store"] = store
+            ctx["goal_id"] = goal.goal_id
 
             def executor(task, _goal, _index):
                 step = service.handle_text(
@@ -494,6 +506,216 @@ def run_acceptance(root: Path | None = None,
                     f"失效检测 {result['decay']['status']}，"
                     "风险预算只降不升，非投资建议")
         steps.run("量化组合回测（纯模拟）", quant_combo_step)
+
+        def lifetime_budget_step():
+            # v0.5：跨运行累计上限只读复核（用量来自验收目标
+            # 全历史步记录；硬顶/派生/非法值拒绝为纯函数口径）。
+            from decimal import Decimal
+
+            from .agent_goals import (
+                GoalError, LIFETIME_MAX_COST_HARD_CAP,
+                LIFETIME_MAX_STEPS_HARD_CAP, default_lifetime_budget)
+            _expect(LIFETIME_MAX_STEPS_HARD_CAP == 500
+                    and LIFETIME_MAX_COST_HARD_CAP == Decimal("50"),
+                    "终身预算硬顶漂移")
+            steps_cap, cost_cap = default_lifetime_budget(6, "0.10")
+            _expect((steps_cap, cost_cap) == (60, Decimal("1.00")),
+                    f"终身预算默认派生漂移：{steps_cap}/{cost_cap}")
+            capped = default_lifetime_budget(50, "5")
+            _expect(capped == (500, Decimal("50")),
+                    f"终身预算未封顶硬顶：{capped}")
+            for bad in ((0, "0.10"), (6, "NaN"), (6, "Infinity")):
+                try:
+                    default_lifetime_budget(*bad)
+                except GoalError:
+                    continue
+                raise AssertionError(
+                    f"非法预算未拒绝：{bad}")
+            store = ctx.get("goal_store")
+            goal_id = ctx.get("goal_id")
+            _expect(store is not None and goal_id,
+                    "验收目标缺失，无法复核终身用量")
+            usage = store.lifetime_usage(goal_id)
+            _expect(usage["lifetime_max_steps"] == 60
+                    and Decimal(usage["lifetime_max_cost_usd"])
+                    == Decimal("1.00"),
+                    f"验收目标终身上限漂移：{usage}")
+            _expect(usage["lifetime_steps_used"] >= 1
+                    and usage["lifetime_steps_remaining"]
+                    == 60 - usage["lifetime_steps_used"]
+                    and usage["exhausted"] is False,
+                    f"终身用量口径异常：{usage}")
+            return ("目标终身预算默认单次×10、硬顶 500 步/50 USD，"
+                    f"验收目标已用 {usage['lifetime_steps_used']} 步、"
+                    "剩余口径一致，非法预算拒绝")
+        steps.run("目标终身预算（跨运行上限）", lifetime_budget_step)
+
+        def skill_gate_step():
+            # v0.5：风险分级派生口径 + 空状态默认门（显式启用
+            # 状态不影响本检查；未传技能对象恒 False）。
+            from .skills import (
+                RISK_ELEVATED, RISK_STANDARD, collect_skill_rows,
+                load_skills, skill_enabled)
+            skills = load_skills(work_root / "skills")
+            _expect(len(skills) >= 8, f"技能仅 {len(skills)} 个")
+            elevated = [s for s in skills.values()
+                        if s.risk_level == RISK_ELEVATED]
+            standard = [s for s in skills.values()
+                        if s.risk_level == RISK_STANDARD]
+            _expect(len(elevated) >= 7 and standard,
+                    f"技能风险分级漂移：高风险 {len(elevated)}、"
+                    f"标准 {len(standard)}")
+            empty_state: dict = {}
+            for skill in elevated:
+                _expect(skill.default_enabled is False
+                        and not skill_enabled(
+                            skill.name, empty_state, skill),
+                        f"高风险技能 {skill.name} 非默认禁用")
+            for skill in standard:
+                _expect(skill.default_enabled is True
+                        and skill_enabled(
+                            skill.name, empty_state, skill),
+                        f"标准技能 {skill.name} 非默认启用")
+            _expect(skill_enabled("project_inspection",
+                                  empty_state) is False,
+                    "未传技能对象应 fail-closed")
+            rows = collect_skill_rows(work_root / "skills",
+                                      data_dir=work_data)
+            _expect(rows["error"] is None
+                    and len(rows["skills"]) == len(skills),
+                    f"技能聚合异常：{rows['error']}")
+            return (f"高风险技能 {len(elevated)} 个默认禁用、"
+                    f"标准技能 {len(standard)} 个默认启用，"
+                    "启用绑定内容哈希，未传技能 fail-closed")
+        steps.run("技能风险门（高风险默认禁用）", skill_gate_step)
+
+        def federation_audit_step():
+            # v0.5：临时目录内记录一条拒绝判定，校验哈希链+
+            # DB 外检查点锚点；不碰真实 data/，不联网。
+            from .federation import FederationAuditLog
+            with tempfile.TemporaryDirectory(
+                    prefix="xg-fed-audit-") as tmp:
+                log = FederationAuditLog.for_data_dir(Path(tmp))
+                _expect(log.verify()["ok"]
+                        and log.verify()["rows"] == 0,
+                        "未初始化审计链应真只读 ok")
+                log.record_share_evaluation(
+                    "xg-aaaaaaaaaaaaaaaa", "shared",
+                    {"allowed": False})
+                verified = log.verify()
+                _expect(verified["ok"] and verified["rows"] == 1,
+                        f"联邦审计链校验失败：{verified}")
+                rows = log.list(limit=5)
+                _expect(len(rows) == 1
+                        and rows[0]["decision"] == "denied"
+                        and "namespace=shared"
+                        in rows[0]["detail_preview"],
+                        f"联邦审计行异常：{rows}")
+                checkpoint = Path(tmp) / \
+                    "federation_audit.checkpoint.json"
+                key = Path(tmp) / "federation_audit.checkpoint.key"
+                _expect(checkpoint.is_file() and key.is_file(),
+                        "联邦审计检查点/密钥缺失")
+            real = FederationAuditLog.for_data_dir(work_data).verify()
+            _expect(real["ok"],
+                    f"验收数据联邦审计链异常：{real['issues']}")
+            return ("联邦审计链哈希+检查点锚点校验通过，"
+                    "拒绝判定结构化留痕，真只读不建库")
+        steps.run("联邦审计链（检查点锚点）", federation_audit_step)
+
+        def knowledge_version_step():
+            # v0.5：临时知识库两版文档，默认只看当前版、
+            # 历史显式包含、版本链与引用溯源完整。
+            from .knowledge_base import KnowledgeBase
+            with tempfile.TemporaryDirectory(
+                    prefix="xg-kb-version-") as tmp:
+                kb = KnowledgeBase(Path(tmp) / "knowledge.sqlite3")
+                first = kb.add(
+                    title="验收文档", source="acceptance/doc",
+                    content="旧版独有词 alphaold 平台说明")
+                second = kb.add(
+                    title="验收文档", source="acceptance/doc",
+                    content="新版独有词 betanew 平台说明")
+                _expect(second != first, "内容变化未生成新版本")
+                _expect(kb.count() == 2 and kb.current_count() == 1,
+                        "知识版本计数异常")
+                chain = kb.history(doc_id=second)
+                _expect([item["version"] for item in chain] == [1, 2]
+                        and chain[-1]["is_current"] is True
+                        and chain[0]["is_current"] is False
+                        and all(item["verified"] for item in chain),
+                        f"版本链异常：{chain}")
+                _expect(not kb.search("alphaold"),
+                        "默认检索不应命中历史版")
+                history_hits = kb.search(
+                    "alphaold", include_history=True)
+                _expect(history_hits
+                        and history_hits[0].version == 1
+                        and history_hits[0].is_current is False,
+                        "显式历史检索未命中旧版")
+                current_hits = kb.search("betanew")
+                _expect(current_hits
+                        and current_hits[0].version == 2
+                        and current_hits[0].is_current is True
+                        and current_hits[0].ref_id
+                        == f"knowledge:{second}"
+                        and current_hits[0].verified is True,
+                        "当前版检索/引用溯源异常")
+            return ("知识文档版本链 v1→v2，默认只看当前版、"
+                    "历史显式包含，引用带版本与哈希复验")
+        steps.run("知识文档版本溯源", knowledge_version_step)
+
+        def retrieval_eval_step():
+            # v0.5：合成基准三模式对比（临时目录、不碰真实
+            # data/）+ 记忆衰减只建议不删除口径。
+            from datetime import datetime, timedelta, timezone
+
+            from .agent_core import effective_importance
+            from .retrieval_eval import evaluate_sample_benchmark
+            report = evaluate_sample_benchmark()
+            modes = report["modes"]
+            _expect(set(modes) == {"keyword", "semantic", "hybrid"},
+                    f"检索评估模式缺失：{sorted(modes)}")
+            _expect(all(not mode["degraded"]
+                        for mode in modes.values()),
+                    "检索评估模式降级")
+            hybrid = modes["hybrid"]["metrics"]
+            _expect(hybrid["recall@10"] == 1.0
+                    and hybrid["mrr"] == 1.0,
+                    f"混合检索基准漂移：{hybrid}")
+            _expect(report["best_mode_by_recall"] == "hybrid",
+                    "混合模式应为召回最佳")
+            now = datetime.now(timezone.utc)
+            fresh = effective_importance(
+                0.8, created_at=now.isoformat(), now=now)
+            old = effective_importance(
+                0.8,
+                created_at=(now - timedelta(days=365)).isoformat(),
+                now=now)
+            _expect(0 <= old < fresh <= 1.0,
+                    f"记忆衰减口径异常：{old}/{fresh}")
+            decay = service.memory.decay_report()
+            _expect(decay["action"]
+                    == "suggestions_only_no_delete",
+                    "记忆整理应只建议不删除")
+            return ("混合检索 Recall@10=1.00、MRR=1.00（三模式"
+                    "无降级），记忆衰减只建议不删除")
+        steps.run("检索评估与记忆衰减", retrieval_eval_step)
+
+        def audit_r4_step():
+            # v0.5：R4 报告与残余口径只读复核（不重跑审计）。
+            report = _read(source / "docs" / "SECURITY_AUDIT_R4.md")
+            _expect(bool(report), "SECURITY_AUDIT_R4.md 缺失")
+            for marker in ("高危 3", "高危 2", "中危", "残余",
+                           "非对称签名", "1898"):
+                _expect(marker in report,
+                        f"R4 报告缺标记 {marker}")
+            _expect("SECURITY_AUDIT_R4" in _read(
+                source / "README.md"),
+                "README 未索引 R4 报告")
+            return ("安全审计 R4 高危 5/中危 28 已修复，"
+                    "残余（非对称签名等）如实记录待批准")
+        steps.run("安全审计 R4 口径", audit_r4_step)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -517,7 +739,8 @@ def format_acceptance(report: dict) -> str:
     lines = [f"轩哥AI智能体平台整合验收 v{report['version']}（{mode}）",
              "模拟 Cameron 一天：巡检→对话→技能→目标→队列→规则→"
              "报告→备份→健康→控制台→doctor→Ollama→多模态→联邦→"
-             "本地模型对话→备份签名→控制台体验→量化组合"]
+             "本地模型对话→备份签名→控制台体验→量化组合→终身预算→"
+             "技能风险门→联邦审计链→知识版本→检索评估→R4"]
     for step in report["steps"]:
         icon = "✅" if step["status"] == "PASS" else "❌"
         lines.append(f"{icon} [{step['status']}] {step['name']}"
@@ -526,6 +749,6 @@ def format_acceptance(report: dict) -> str:
                  f"PASS {report['passed']} / FAIL {report['failed']}"
                  f"（共 {len(report['steps'])} 项）")
     if report["verdict"] == "PASS":
-        lines.append("v0.4 收官验收通过。生产 Listener/SCM、真实远程"
+        lines.append("v0.5 收官验收通过。生产 Listener/SCM、真实远程"
                      "模型、联邦互联、实盘仍未开启，须 Cameron 单独批准。")
     return "\n".join(lines)

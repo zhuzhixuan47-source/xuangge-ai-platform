@@ -486,6 +486,140 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "量化组合模拟", "warn",
             f"模拟检查失败 {type(exc).__name__}",
             "运行 py tools\\quant_research.py combo --sample 复查。"))
+    # v0.5：目标终身预算硬顶/派生（纯函数口径，不打开目标库）
+    try:
+        from decimal import Decimal
+
+        from .agent_goals import (
+            LIFETIME_MAX_COST_HARD_CAP, LIFETIME_MAX_STEPS_HARD_CAP,
+            default_lifetime_budget)
+        derived = default_lifetime_budget(6, "0.10")
+        safe = LIFETIME_MAX_STEPS_HARD_CAP == 500 \
+            and LIFETIME_MAX_COST_HARD_CAP == Decimal("50") \
+            and derived == (60, Decimal("1.00")) \
+            and default_lifetime_budget(50, "5") == (500, Decimal("50"))
+        checks.append(_check(
+            "安全门", "目标终身预算",
+            "ok" if safe else "warn",
+            f"硬顶 {LIFETIME_MAX_STEPS_HARD_CAP} 步/"
+            f"{LIFETIME_MAX_COST_HARD_CAP} USD，默认单次×10，"
+            "克隆家族共享、耗尽零执行拒绝",
+            "恢复 agent_goals 终身预算口径；调高须显式设置"
+            "且不超过硬顶。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "目标终身预算", "warn",
+            f"口径读取失败 {type(exc).__name__}",
+            "运行 py tools\\goals.py list 复查终身用量。"))
+    # v0.5：技能风险门（空状态默认口径；显式启用不算偏离）
+    try:
+        from .skills import (
+            RISK_ELEVATED, RISK_STANDARD, load_skills, skill_enabled)
+        skills = load_skills(root / "skills")
+        elevated = [s for s in skills.values()
+                    if s.risk_level == RISK_ELEVATED]
+        standard = [s for s in skills.values()
+                    if s.risk_level == RISK_STANDARD]
+        safe = all(not s.default_enabled
+                   and not skill_enabled(s.name, {}, s)
+                   for s in elevated) \
+            and all(s.default_enabled
+                    and skill_enabled(s.name, {}, s)
+                    for s in standard) \
+            and skill_enabled("project_inspection", {}) is False
+        checks.append(_check(
+            "安全门", "技能风险门",
+            "ok" if safe else "warn",
+            f"{len(skills)} 个技能（高风险 {len(elevated)} 个"
+            f"默认禁用、标准 {len(standard)} 个默认启用，"
+            "启用绑定内容哈希）" if skills else
+            "未发现技能包（无技能可执行，fail-closed）",
+            "高风险技能须 py tools\\skills.py enable <名称> "
+            "显式启用；内容改动后重新 enable。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "技能风险门", "warn",
+            f"状态读取失败 {type(exc).__name__}（fail-closed）",
+            "运行 py tools\\skills.py list 复查风险与启用状态。"))
+    # v0.5：联邦审计链+检查点锚点（真只读 verify，不建库）
+    try:
+        from .federation import FederationAuditLog
+        audit = FederationAuditLog.for_data_dir(data_dir).verify()
+        checks.append(_check(
+            "安全门", "联邦审计链",
+            "ok" if audit["ok"] else "fail",
+            f"{audit['rows']} 行，"
+            + ("哈希链+检查点完整" if audit["ok"]
+               else "异常：" + "；".join(audit["issues"][:3])),
+            "保留现场人工审计；旧库有行无检查点时下次 record "
+            "迁移建检查点，不要删库/检查点/密钥洗白。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "联邦审计链", "warn",
+            f"校验失败 {type(exc).__name__}",
+            "运行 py tools\\federation.py audit-verify 复查。"))
+    # v0.5：知识文档版本统计（只读统计，不创建知识库）
+    try:
+        from .knowledge_base import knowledge_stats
+        stats = knowledge_stats(data_dir)
+        safe = stats["current_count"] <= stats["count"]
+        checks.append(_check(
+            "安全门", "知识文档版本",
+            "ok" if safe else "warn",
+            f"当前版 {stats['current_count']} / 全部版本 "
+            f"{stats['count']}（默认只检索当前版，历史显式包含，"
+            "引用哈希复验）" if stats["available"] else
+            "知识库未初始化（默认只检索当前版，历史显式包含）",
+            "运行 py tools\\knowledge.py list/history 复查版本链。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "知识文档版本", "warn",
+            f"统计失败 {type(exc).__name__}",
+            "运行 py tools\\knowledge.py list 复查。"))
+    # v0.5：检索评估合成基准 + 记忆衰减（临时语料，不碰真实 data）
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        from .agent_core import effective_importance
+        from .retrieval_eval import evaluate_sample_benchmark
+        benchmark = evaluate_sample_benchmark()
+        hybrid = benchmark["modes"]["hybrid"]["metrics"]
+        now = datetime.now(timezone.utc)
+        decayed = effective_importance(
+            0.8,
+            created_at=(now - timedelta(days=365)).isoformat(),
+            now=now)
+        fresh = effective_importance(
+            0.8, created_at=now.isoformat(), now=now)
+        safe = hybrid["recall@10"] == 1.0 and hybrid["mrr"] == 1.0 \
+            and benchmark["best_mode_by_recall"] == "hybrid" \
+            and all(not mode["degraded"]
+                    for mode in benchmark["modes"].values()) \
+            and 0 <= decayed < fresh <= 1.0
+        checks.append(_check(
+            "安全门", "检索评估与记忆衰减",
+            "ok" if safe else "warn",
+            f"合成基准混合 Recall@10={hybrid['recall@10']}、"
+            f"MRR={hybrid['mrr']}，记忆半衰期衰减、整理只建议不删除",
+            "运行 py tools\\knowledge.py eval --sample 与 "
+            "memory-decay 复查。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "检索评估与记忆衰减", "warn",
+            f"基准失败 {type(exc).__name__}",
+            "运行 py tools\\knowledge.py eval --sample 复查。"))
+    # v0.5：安全审计 R4 报告与残余口径（只读文档）
+    audit_r4 = _read_text(root / "docs" / "SECURITY_AUDIT_R4.md") or ""
+    safe = bool(audit_r4) and "残余" in audit_r4 \
+        and "非对称签名" in audit_r4
+    checks.append(_check(
+        "安全门", "安全审计 R4",
+        "ok" if safe else "warn",
+        "高危 5/中危 28 已修复，残余如实记录"
+        "（接联邦传输前非对称签名+公钥钉住）" if safe else
+        "docs/SECURITY_AUDIT_R4.md 缺失或残余口径不完整",
+        "从可移植包/GitHub 恢复 R4 报告；接真实模型/联邦传输/"
+        "实盘前先处理对应残余。"))
     checks.append(_check(
         "安全门", "生产 Listener/SCM", "ok",
         "未启动（doctor 不启动任何服务；启动须 Cameron 单独批准）"))
