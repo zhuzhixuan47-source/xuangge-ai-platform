@@ -322,3 +322,9 @@
 - 备份 HMAC-SHA256 清单签名：新备份一律签名，密钥只存本机 `data/.backup-signing-key.json`（O_EXCL/0600/fsync、符号链接与弱密钥/损坏 fail-closed、绝不入包）；带 root 的 verify/drill/plan/restore 强制验签，篡改（含重算清单哈希）/密钥缺失一律拒绝；旧版无签名备份须显式 `allow_unsigned_legacy`/`--allow-unsigned-legacy` 知情放行。不给 root 的 verify 只验哈希且 `signature_verified=None` 明示未核验。HMAC 防本机篡改、不等于跨机来源认证，换机须一并保管密钥文件。
 - 可选口令加密导出（默认关，显式 `encrypt=True`/`create --encrypt`）：PBKDF2-HMAC-SHA256 600k 迭代派生双密钥，HMAC-CTR 加密 + Encrypt-then-MAC，容器 `.zip.enc` 魔数判定，错误口令/密文篡改在 MAC 阶段拒绝且不留明文；口令经环境变量 `XG_BACKUP_PASSPHRASE` 或交互 getpass，绝不走命令行参数；只给口令不显式加密会被拒绝。list/轮转/仪表盘清单含加密包并标注。
 - 验收备份步升级为签名校验+演练；手册/quickstart 同步。R3 残留「备份无签名/未加密」关闭。不启动 Listener/SCM、不发真实请求。
+
+## v0.4 第三轮：控制台体验升级（手机端，2026-12-26，零成本、本地）
+- 详情底部抽屉：首页最近任务行、工作台任务/队列「详情」按钮、审批卡「详情」点开深色高科技风格 bottom sheet（遮罩/Esc/✕ 关闭，reduced-motion 无动画，浅色主题适配）；任务详情含路由/执行智能体、工具、审计结论/ID、结果摘要与产出预览（overview 聚合新增 executor_agent/audit_id，summary/output_preview 各 substr 600 有界，旧库缺列回退基础字段）；队列详情含来源/优先级/可执行时间/尝试/结果；审批详情含目标路径、提交/过期时间、content/base 哈希、diff 与截断警告，批准/拒绝仍走既有二次确认 + expected_content_sha256 接口，抽屉不新增写路径，决定成功自动关抽屉。审批聚合 `pending_approvals` 新增 created_at（缺列 NULL 降级）。全部字段 esc() 转义，数据只来自已鉴权 overview。
+- 实时刷新优化：首屏骨架屏（最近任务/趋势/图表/告警/审批 shimmer 占位 + aria-busy，渲染后清除）；轮询节流替代裸 setInterval——30 秒基线、请求在途不重叠、页面隐藏暂停（visibilitychange 回前台立即补刷）、离线/在线事件感知、连续失败指数退避上限 120 秒、成功恢复基线，工作台顶部实时状态点+文案，手动刷新重置退避。
+- 快捷入口：首页常用任务一键宫格（巡检/健康/周报/状态/结构/系统走既有对话安全门并自动切到对话页看结果卡，审批/图表直达对应页）；对话页原 4 个快捷指令保留。
+- 安全口径不变：127.0.0.1 only、token/CSRF/Host/Origin、安全响应头（CSP/no-store/nosniff/no-referrer）零改动，零外部资源；不启动 Listener/SCM、不发真实请求。新增测试 4 例（抽屉/宫格/骨架/节流标记、安全头不变、任务详情字段有界+转义结构、审批 created_at）。

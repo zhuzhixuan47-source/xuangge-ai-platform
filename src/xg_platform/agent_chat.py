@@ -413,6 +413,7 @@ def pending_approvals(data_dir: Path) -> dict:
             rows = db.execute(
                 "SELECT request_id, agent_id, substr(path,1,300) AS path,"
                 " substr(summary,1,500) AS summary, status, expires_at, "
+                + col("created_at", "created_at") + ", "
                 + col("content_sha256", "content_sha256") + ", "
                 + col("base_sha256", "base_sha256") + ", "
                 + col("diff_preview",

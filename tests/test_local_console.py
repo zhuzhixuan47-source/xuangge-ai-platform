@@ -357,6 +357,84 @@ class LocalConsoleTests(unittest.TestCase):
             body={"alert_id": ids[0]})
         self.assertEqual(status, 403)
 
+    # -------------------------------------- v0.4 手机端体验升级
+    def test_detail_sheet_quick_grid_skeleton_polling_markers(self):
+        status, page = self._request(
+            "GET", f"/?token={TOKEN}", token=None)
+        self.assertEqual(status, 200)
+        for marker in ("detail-sheet", "sheet-mask", "sheet-close",
+                       "taskDetail", "queueDetail", "approvalDetail",
+                       "data-task-idx", "data-queue-idx",
+                       "data-approval-idx", "任务 ID", "写请求审批",
+                       "常用任务一键入口", "quick-grid",
+                       'data-quick="查看项目结构"',
+                       'data-quick="查看系统信息"',
+                       "skel", "shimmer", "aria-busy",
+                       "POLL_MS", "refreshInFlight", "visibilitychange",
+                       "已暂停（页面在后台）", "live-state",
+                       "指数退避", "Escape"):
+            self.assertIn(marker, page)
+        # 快捷入口：对话页 4 + 首页 6 个 data-quick
+        self.assertGreaterEqual(page.count("data-quick="), 10)
+        # 旧 setInterval 无节流轮询已移除
+        self.assertNotIn("setInterval(refresh", page)
+        for forbidden in ("http://", "https://", "<link",
+                          "@import", "url(http", "url(//"):
+            self.assertNotIn(forbidden, page)
+
+    def test_security_headers_unchanged(self):
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.server.port, timeout=30)
+        conn.request("GET", f"/?token={TOKEN}")
+        response = conn.getresponse()
+        response.read()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertEqual(headers["referrer-policy"], "no-referrer")
+        csp = headers["content-security-policy"]
+        self.assertIn("default-src 'self'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("form-action 'none'", csp)
+
+    def test_overview_task_detail_fields_bounded_and_raw(self):
+        from xg_platform.agent_chat import AgentTaskStore
+        store = AgentTaskStore(self.data / "agent_state.sqlite3")
+        store.record(
+            task_id="t-xss", source="chat",
+            goal="<script>alert(1)</script>巡检",
+            routed_agent="commander", executor_agent="engineering",
+            tool_id="project.list_directory", status="completed",
+            verdict="PASS", summary="摘" * 900,
+            output="<img src=x onerror=alert(1)>" + "出" * 900,
+            audit_id="audit-1")
+        status, payload = self._request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        task = payload["tasks"][0]
+        self.assertEqual(task["executor_agent"], "engineering")
+        self.assertEqual(task["audit_id"], "audit-1")
+        # 摘要/产出预览有界截断（详情抽屉数据源）
+        self.assertEqual(len(task["summary"]), 600)
+        self.assertEqual(len(task["output_preview"]), 600)
+        # JSON 原样返回，页面渲染统一 esc()（结构断言）
+        self.assertIn("<script>", task["goal"])
+        status, page = self._request(
+            "GET", f"/?token={TOKEN}", token=None)
+        self.assertIn("esc(t.goal||'任务详情')", page)
+        self.assertIn("esc(t.summary)", page)
+        self.assertIn("esc(r.diff_preview||'(无 diff)')", page)
+
+    def test_approval_detail_fields_include_created_at(self):
+        self._submit_pending()
+        status, payload = self._request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        request = payload["approvals"]["requests"][0]
+        self.assertTrue(request["created_at"])
+        self.assertIn("content_sha256", request)
+        self.assertIn("diff_preview", request)
+
     # ----------------------------------------------------------- CLI
     def test_console_cli_help(self):
         result = subprocess.run(

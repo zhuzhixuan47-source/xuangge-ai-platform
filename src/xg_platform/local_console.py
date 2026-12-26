@@ -171,11 +171,21 @@ def collect_overview(root: Path | None = None,
         return collect_skill_rows(root / "skills", data_dir=data_dir)
 
     state_db = data_dir / "agent_state.sqlite3"
+    # 任务详情抽屉字段（摘要/产出预览有界截断）；旧库缺列时
+    # 回退基础字段，不让详情升级拖垮整页聚合。
     tasks = _ro_query(
         state_db,
-        "SELECT task_id, source, goal, routed_agent, tool_id, status,"
-        " verdict, created_at FROM agent_tasks "
+        "SELECT task_id, source, goal, routed_agent, executor_agent,"
+        " tool_id, status, verdict, substr(summary, 1, 600) AS summary,"
+        " substr(output_preview, 1, 600) AS output_preview, audit_id,"
+        " created_at FROM agent_tasks "
         "ORDER BY created_at DESC LIMIT 10")
+    if tasks is None:
+        tasks = _ro_query(
+            state_db,
+            "SELECT task_id, source, goal, routed_agent, tool_id,"
+            " status, verdict, created_at FROM agent_tasks "
+            "ORDER BY created_at DESC LIMIT 10")
     goals = _ro_query(
         state_db,
         "SELECT goal_id, title, status, steps_used, max_steps,"
@@ -472,7 +482,59 @@ html[data-theme="light"] svg.chart{background:rgba(255,255,255,.65)}
 html[data-font="large"] body{font-size:17px}
 html[data-font="large"] .card h2{font-size:18px}
 html[data-font="large"] table{font-size:14.5px}
-@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+.task-row.tappable{cursor:pointer;border-radius:10px;padding-left:6px;
+padding-right:6px;margin:0 -6px}
+.task-row.tappable:active{background:rgba(0,183,255,.14)}
+.task-row .chev{color:var(--dim);font-size:18px;flex:0 0 auto}
+.approval{border:1px solid var(--line);border-radius:14px;padding:12px 14px;
+margin:10px 0;background:rgba(3,10,28,.5)}
+.approval .head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.approval .path{font-weight:700;word-break:break-all}
+.approval pre.diff{margin:10px 0;max-height:300px}
+.sheet-mask{position:fixed;inset:0;background:rgba(1,4,16,.66);
+z-index:40;display:none}
+.sheet-mask.open{display:block}
+.sheet{position:fixed;left:50%;transform:translate(-50%,105%);bottom:0;
+width:min(480px,100%);max-height:86vh;overflow:auto;z-index:41;
+background:linear-gradient(180deg,#0a1f4d,#04102e);
+border:1px solid rgba(0,183,255,.5);border-bottom:0;
+border-radius:22px 22px 0 0;padding:10px 18px calc(20px + env(safe-area-inset-bottom));
+box-shadow:0 -12px 44px rgba(0,120,255,.4);transition:transform .28s ease}
+@media(min-width:760px){.sheet{width:560px}}
+.sheet.open{transform:translate(-50%,0)}
+.sheet .grab{width:44px;height:5px;border-radius:3px;margin:4px auto 12px;
+background:rgba(143,168,200,.55)}
+.sheet h2{margin:0 0 4px;font-size:18px;word-break:break-word}
+.sheet .close-x{float:right;width:36px;height:36px;border-radius:50%;
+border:1px solid var(--line);background:rgba(10,24,52,.85);
+color:var(--ink);font-size:16px;cursor:pointer}
+.kv{display:grid;grid-template-columns:92px 1fr;gap:7px 12px;margin:14px 0;
+font-size:14px}
+.kv .k{color:var(--dim)}
+.kv .v{word-break:break-word}
+.sheet pre{max-height:260px}
+.sheet .actions{display:flex;gap:10px;margin-top:14px}
+.sheet .actions button{flex:1;padding:13px;font-size:15px;border-radius:12px}
+html[data-theme="light"] .sheet{background:linear-gradient(180deg,#ffffff,#e3f1ff)}
+html[data-theme="light"] .approval{background:rgba(255,255,255,.75)}
+.skel{border-radius:10px;min-height:16px;margin:8px 0;
+background:linear-gradient(100deg,rgba(0,183,255,.10) 40%,
+rgba(0,183,255,.28) 50%,rgba(0,183,255,.10) 60%);
+background-size:200% 100%;animation:shimmer 1.3s linear infinite}
+.skel.tall{min-height:64px}.skel.mid{min-height:34px}
+@keyframes shimmer{to{background-position:-200% 0}}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;
+background:var(--green);box-shadow:0 0 8px var(--green);margin-right:5px}
+.live-dot.paused{background:var(--amber);box-shadow:0 0 8px var(--amber)}
+.quick-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;
+margin:0 0 14px}
+.quick{display:flex;flex-direction:column;align-items:center;gap:6px;
+background:var(--card);border:1px solid var(--line);border-radius:16px;
+padding:13px 4px 11px;color:var(--ink);cursor:pointer;font-size:13px}
+.quick:active{transform:scale(.96)}
+.quick .qi{font-size:22px;line-height:1}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}
+.sheet{transition:none}}
 </style></head><body><main>
 
 <!-- 首页 -->
@@ -552,6 +614,25 @@ stroke-linecap="round" opacity=".8"/>
 <span class="chev">›</span></button>
 </div>
 
+<div class="quick-grid" aria-label="常用任务一键入口">
+<button class="quick" type="button" data-quick="项目巡检">
+<span class="qi">🔍</span>巡检</button>
+<button class="quick" type="button" data-quick="/health">
+<span class="qi">💚</span>健康</button>
+<button class="quick" type="button" data-quick="生成周报">
+<span class="qi">📋</span>周报</button>
+<button class="quick" type="button" data-quick="/status">
+<span class="qi">📊</span>状态</button>
+<button class="quick" type="button" data-quick="查看项目结构">
+<span class="qi">🗂</span>结构</button>
+<button class="quick" type="button" data-quick="查看系统信息">
+<span class="qi">🖥</span>系统</button>
+<button class="quick" type="button" data-goto="messages">
+<span class="qi">✅</span>审批</button>
+<button class="quick" type="button" data-goto="workbench" data-anchor="sec-charts">
+<span class="qi">📈</span>图表</button>
+</div>
+
 <section class="card"><h2>💚 运行状态
 <span class="sys-ok" id="sys-state">● 加载中</span></h2>
 <div class="stats">
@@ -561,19 +642,20 @@ stroke-linecap="round" opacity=".8"/>
 <div class="stat"><div class="v" id="st-health">-</div><div class="k">健康分</div></div>
 </div>
 <div class="home-spark"><div class="k" id="home-spark-label">近 14 天每日完成</div>
-<div id="home-sparkline"></div></div></section>
+<div id="home-sparkline"><div class="skel tall"></div></div></div></section>
 
 <section class="card"><h2>🗂 最近任务
 <button class="more" type="button" data-goto="workbench"
 data-anchor="sec-tasks">查看全部 ›</button></h2>
-<div id="recent-tasks"><p class="dim">加载中…</p></div></section>
+<div id="recent-tasks" aria-busy="true"><div class="skel mid"></div><div class="skel mid"></div><div class="skel mid"></div></div></section>
 </section>
 
 <!-- 工作台 -->
 <section class="view" id="view-workbench">
 <div class="view-title">工作台</div>
 <p class="dim">本地控制台 · 仅 127.0.0.1 · token 鉴权 · 手动运行
-（非生产 Listener/SCM）· <span id="generated">加载中…</span>
+（非生产 Listener/SCM）· <span id="generated">加载中…</span><br>
+<span class="live-dot" id="live-dot"></span><span id="live-state">实时刷新中（30 秒）</span>
 <button class="act" id="refresh" type="button">刷新</button></p>
 <div class="wb-tools"><input id="wb-search" type="search"
 placeholder="🔍 搜索工作台区块（标题/内容）" aria-label="搜索工作台区块">
@@ -584,7 +666,7 @@ placeholder="🔍 搜索工作台区块（标题/内容）" aria-label="搜索�
 <section class="card"><h2><span class="dot"></span> 指标趋势 TRENDS</h2>
 <div id="trends"></div></section>
 <section class="card" id="sec-charts"><h2>数据图表 CHARTS</h2>
-<div id="charts"><p class="dim">加载中…</p></div></section>
+<div id="charts" aria-busy="true"><div class="skel tall"></div><div class="skel tall"></div></div></section>
 <section class="card" id="sec-topology"><h2>智能体拓扑 TOPOLOGY</h2>
 <div id="topology"></div></section>
 <section class="card"><h2>健康检查 HEALTH</h2><div id="health"></div></section>
@@ -626,8 +708,8 @@ id="chat-send" type="button">发送</button>
 <div class="alert-flow"><span class="dim" id="alert-summary">加载中…</span>
 <button class="act" id="ack-all" type="button">全部确认</button>
 <button class="act" id="ack-critical" type="button">仅确认 critical</button></div>
-<div id="alerts"></div></section>
-<section class="card"><h2>待审批 APPROVALS</h2><div id="approvals"></div></section>
+<div id="alerts" aria-busy="true"><div class="skel mid"></div></div></section>
+<section class="card"><h2>待审批 APPROVALS</h2><div id="approvals" aria-busy="true"><div class="skel tall"></div></div></section>
 </section>
 
 <!-- 我的 -->
@@ -655,6 +737,14 @@ Listener/SCM、不接真实交易。控制台仅绑定 127.0.0.1 并须 token �
 
 <footer>轩哥AI智能体平台 v__XG_VERSION__ · 本地控制台 · 关闭运行窗口即停止服务</footer>
 </main>
+
+<div class="sheet-mask" id="sheet-mask"></div>
+<div class="sheet" id="detail-sheet" role="dialog" aria-modal="true"
+aria-label="详情" hidden>
+<div class="grab"></div>
+<button class="close-x" type="button" id="sheet-close" aria-label="关闭详情">✕</button>
+<div id="sheet-body"></div>
+</div>
 
 <nav class="bottom-nav" aria-label="底部导航">
 <button class="nav-btn active" type="button" data-goto="home">
@@ -987,6 +1077,81 @@ var today=new Date(),pad=function(n){return (n<10?'0':'')+n;};
 var todayStr=today.getFullYear()+'-'+pad(today.getMonth()+1)+'-'+
 pad(today.getDate());
 return (s.slice(0,10)===todayStr?'今天 ':'')+s.slice(5,16).replace('T',' ');}
+/* 详情底部抽屉：数据只来自已鉴权的 overview 聚合，全部 esc() 转义；
+审批决定仍走既有二次确认 + 哈希校验接口，抽屉不新增写路径。 */
+var lastOverview=null;
+function kvRows(rows){return '<div class="kv">'+rows.map(function(r){
+return '<div class="k">'+esc(r[0])+'</div><div class="v">'+
+(r[2]?r[1]:esc(r[1]==null||r[1]===''?'—':r[1]))+'</div>';}).join('')+'</div>';}
+function openSheet(html){
+var sheet=document.getElementById('detail-sheet');
+document.getElementById('sheet-body').innerHTML=html;
+sheet.hidden=false;
+document.getElementById('sheet-mask').classList.add('open');
+requestAnimationFrame(function(){sheet.classList.add('open');});}
+function closeSheet(){
+var sheet=document.getElementById('detail-sheet');
+sheet.classList.remove('open');
+document.getElementById('sheet-mask').classList.remove('open');
+setTimeout(function(){sheet.hidden=true;},300);}
+document.getElementById('sheet-close').addEventListener('click',closeSheet);
+document.getElementById('sheet-mask').addEventListener('click',closeSheet);
+document.addEventListener('keydown',function(ev){
+if(ev.key==='Escape')closeSheet();});
+function taskDetail(t){
+openSheet('<h2>'+esc(t.goal||'任务详情')+'</h2>'+
+'<div class="meta">'+statusTag(t.status)+
+(t.verdict?' <span class="dim">审计 '+esc(t.verdict)+'</span>':'')+'</div>'+
+kvRows([['任务 ID',t.task_id],['来源',t.source],
+['路由智能体',t.routed_agent],['执行智能体',t.executor_agent],
+['工具',t.tool_id],['审计结论',t.verdict],['审计 ID',t.audit_id],
+['创建时间',whenText(t.created_at)]])+
+(t.summary?'<h3>结果摘要</h3><pre>'+esc(t.summary)+'</pre>':'')+
+(t.output_preview?'<h3>产出预览</h3><pre>'+
+esc(t.output_preview)+'</pre>':'')+
+'<p class="dim">详情为只读聚合（摘要/产出有界截断），不构成授权。</p>');}
+function queueDetail(t){
+openSheet('<h2>'+esc(t.title||t.text||'队列任务')+'</h2>'+
+'<div class="meta">'+statusTag(t.status)+'</div>'+
+kvRows([['队列 ID',t.queue_id],['来源',t.source],
+['优先级',t.priority],['状态',t.status],
+['入队时间',whenText(t.created_at)],
+['可执行时间',t.available_at?whenText(t.available_at):'立即'],
+['尝试次数',t.attempts],['结果状态',t.result_status],
+['审计结论',t.verdict]])+
+(t.payload?'<h3>任务内容</h3><pre>'+esc(t.payload)+'</pre>':'')+
+(t.summary?'<h3>结果摘要</h3><pre>'+esc(t.summary)+'</pre>':'')+
+'<p class="dim">队列管理用 tools/queue.py；详情只读。</p>');}
+function approvalDetail(r){
+var truncated=String(r.diff_preview||'').indexOf('diff truncated')>=0;
+openSheet('<h2>写请求审批</h2>'+
+'<div class="meta"><span class="tag wait">待审批</span> '+
+'<span class="dim">'+esc(r.agent_id)+' 提交</span></div>'+
+kvRows([['目标路径',r.path],['说明',r.summary],
+['提交时间',r.created_at?whenText(r.created_at):'—'],
+['过期时间',r.expires_at],
+['content_sha256',r.content_sha256],
+['base_sha256',r.base_sha256||'（新文件）']])+
+(truncated?'<p class="warn">⚠️ diff 已截断（头尾展示），批准前请核对哈希或用 CLI 复核全文</p>':'')+
+'<h3>变更 diff</h3><pre class="diff">'+
+esc(r.diff_preview||'(无 diff)')+'</pre>'+
+'<p class="dim">批准仅作决定，执行仍由智能体工具一次性完成；决定须二次确认并校验内容哈希。</p>'+
+'<div class="actions">'+
+'<button class="act" type="button" data-approve="'+esc(r.request_id)+
+'" data-hash="'+esc(r.content_sha256||'')+'">✅ 批准</button>'+
+'<button class="act danger" type="button" data-reject="'+
+esc(r.request_id)+'" data-hash="'+esc(r.content_sha256||'')+
+'">⛔ 拒绝</button></div>');}
+document.body.addEventListener('click',function(ev){
+var tr=ev.target.closest('[data-task-idx]');
+if(tr&&lastOverview){var t=(lastOverview.tasks||[])[Number(
+tr.getAttribute('data-task-idx'))];if(t)taskDetail(t);return;}
+var qr=ev.target.closest('[data-queue-idx]');
+if(qr&&lastOverview){var q=((lastOverview.queue||{}).tasks||[])[Number(
+qr.getAttribute('data-queue-idx'))];if(q)queueDetail(q);return;}
+var ap=ev.target.closest('[data-approval-idx]');
+if(ap&&lastOverview){var r=((lastOverview.approvals||{}).requests||[])[Number(
+ap.getAttribute('data-approval-idx'))];if(r)approvalDetail(r);}});
 function initFolding(){
 document.querySelectorAll('#view-workbench .card h2').forEach(function(h){
 if(h.querySelector('.fold'))return;
@@ -1035,13 +1200,14 @@ var unack=home.unacknowledged_alerts||0;
 ['bell-badge','nav-badge'].forEach(function(id){
 var b=document.getElementById(id);
 b.hidden=!unack;b.textContent=unack>99?'99+':unack;});
-var rows=(d.tasks||[]).slice(0,5).map(function(t){
+var rows=(d.tasks||[]).slice(0,5).map(function(t,i){
 var icon=t.status==='completed'?'✅':
 (t.status==='failed'?'⛔':'🔄');
-return '<div class="task-row"><span>'+icon+'</span><span>'+
-esc(String(t.goal||'').slice(0,42))+'</span>'+
+return '<div class="task-row tappable" data-task-idx="'+i+
+'" role="button" tabindex="0" aria-label="查看任务详情"><span>'+icon+
+'</span><span>'+esc(String(t.goal||'').slice(0,42))+'</span>'+
 '<span class="when">'+esc(whenText(t.created_at))+'</span>'+
-statusTag(t.status)+'</div>';});
+statusTag(t.status)+'<span class="chev">›</span></div>';});
 document.getElementById('recent-tasks').innerHTML=rows.length?
 rows.join(''):'<p class="dim">暂无任务，点「开始任务」派第一单。</p>';
 document.getElementById('mine-status').innerHTML=table(['项','值'],[
@@ -1055,6 +1221,10 @@ document.getElementById('mine-status').innerHTML=table(['项','值'],[
 ['数据生成时间',d.generated_at||'-']].map(function(r){
 return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}));}
 function render(d){
+lastOverview=d;
+['recent-tasks','charts','alerts','approvals'].forEach(function(id){
+var el=document.getElementById(id);
+if(el)el.setAttribute('aria-busy','false');});
 renderHome(d);
 renderCharts(d);
 document.getElementById('generated').textContent='生成时间 '+d.generated_at;
@@ -1087,11 +1257,13 @@ var queue=d.queue||{},qc=queue.counts||{};
 document.getElementById('queue').innerHTML=
 '<p class="dim">排队 '+esc(qc.queued||0)+' · 执行中 '+esc(qc.running||0)+
 ' · 已完成 '+esc(qc.done||0)+' · 失败 '+esc(qc.failed||0)+
-'（管理用 tools/queue.py）</p>'+table(['任务','优先级','状态','入队'],
-(queue.tasks||[]).map(function(t){
-return '<tr><td>'+esc(String(t.title||t.text||'').slice(0,42))+
+'（管理用 tools/queue.py）</p>'+table(['任务','优先级','状态','入队',''],
+(queue.tasks||[]).map(function(t,i){
+return '<tr><td>'+esc(String(t.title||'').slice(0,42))+
 '</td><td>'+esc(t.priority)+'</td><td>'+statusTag(t.status)+
-'</td><td>'+esc(whenText(t.created_at))+'</td></tr>';}));
+'</td><td>'+esc(whenText(t.created_at))+
+'</td><td><button class="act" type="button" data-queue-idx="'+i+
+'">详情</button></td></tr>';}));
 var sched=d.scheduler||{};
 document.getElementById('scheduler').innerHTML=
 (!sched.last_tick_at?
@@ -1139,26 +1311,34 @@ esc(a.category)+'</td><td>'+esc(a.message)+'</td><td>'+
 esc(a.occurrences||1)+'</td><td>'+act+'</td></tr>';}));
 document.getElementById('approvals').innerHTML=
 ((d.approvals||{}).requests||[]).length?
-d.approvals.requests.map(function(r){
+d.approvals.requests.map(function(r,i){
 var truncated=String(r.diff_preview||'').indexOf('diff truncated')>=0;
-return '<div class="approval"><p>'+esc(r.agent_id)+' · '+esc(r.path)+
-' · '+esc(r.summary)+' · 过期 '+esc(r.expires_at)+'</p>'+
+return '<div class="approval"><div class="head">'+
+'<span class="tag wait">待审批</span><span class="path">'+esc(r.path)+
+'</span></div><p class="dim">'+esc(r.agent_id)+' · '+esc(r.summary)+
+(r.created_at?' · 提交 '+esc(whenText(r.created_at)):'')+
+' · 过期 '+esc(r.expires_at)+'</p>'+
 '<p class="dim">content_sha256 '+esc(String(r.content_sha256||'').slice(0,16))+
 '…</p>'+(truncated?'<p class="warn">⚠️ diff 已截断（头尾展示），批准前请核对哈希或用 CLI 复核全文</p>':'')+
 '<pre class="diff">'+esc(r.diff_preview||'(无 diff)')+'</pre>'+
+'<div class="row"><button class="act" type="button" data-approval-idx="'+i+
+'">🔍 详情</button>'+
 '<button class="act" type="button" data-approve="'+esc(r.request_id)+
-'" data-hash="'+esc(r.content_sha256||'')+'">批准</button> '+
+'" data-hash="'+esc(r.content_sha256||'')+'">✅ 批准</button>'+
 '<button class="act danger" type="button" data-reject="'+
 esc(r.request_id)+'" data-hash="'+esc(r.content_sha256||'')+
-'">拒绝</button></div>';}).join('')
+'">⛔ 拒绝</button></div></div>';}).join('')
 :'<p class="dim">审批队列为空（批准仅作决定，执行仍由智能体工具一次性完成）</p>';
 document.getElementById('tasks').innerHTML=table(
-['目标','路由','工具','状态','审计','时间'],
-(d.tasks||[]).map(function(t){
-return '<tr><td>'+esc(t.goal)+'</td><td>'+esc(t.routed_agent)+
-'</td><td>'+esc(t.tool_id||'-')+'</td><td>'+esc(t.status)+
-'</td><td>'+esc(t.verdict||'-')+'</td><td>'+esc(t.created_at)+
-'</td></tr>';}));
+['目标','路由','工具','状态','审计','时间',''],
+(d.tasks||[]).map(function(t,i){
+return '<tr><td>'+esc(String(t.goal||'').slice(0,60))+
+'</td><td>'+esc(t.routed_agent)+
+'</td><td>'+esc(t.tool_id||'-')+'</td><td>'+statusTag(t.status)+
+'</td><td>'+esc(t.verdict||'-')+'</td><td>'+
+esc(whenText(t.created_at))+
+'</td><td><button class="act" type="button" data-task-idx="'+i+
+'">详情</button></td></tr>';}));
 document.getElementById('goals').innerHTML=table(
 ['目标','状态','步数','审计','更新'],
 (d.goals||[]).map(function(g){
@@ -1186,9 +1366,40 @@ return t.tool_id||t;}).join('、'))+'</td><td>'+esc(((p.dependencies||[]).map(
 function(dep){return dep.name||dep;}).join('、'))||'无')+'</td><td>'+
 esc(((p.usage_today||{}).calls)||0)+'</td></tr>';}));
 }
-function refresh(){return api('/api/overview').then(render).catch(function(e){
-document.getElementById('generated').textContent='加载失败：'+e.message;});}
-document.getElementById('refresh').addEventListener('click',refresh);
+/* 轮询节流：30 秒基线；请求在途不重叠；页面隐藏/离线暂停，
+回前台立即补刷；连续失败指数退避（上限 120 秒），成功恢复基线。 */
+var POLL_MS=30000,refreshInFlight=false,refreshFailures=0,pollTimer=null;
+function setLiveState(text,paused){
+var el=document.getElementById('live-state');
+if(el)el.textContent=text;
+var dot=document.getElementById('live-dot');
+if(dot)dot.classList.toggle('paused',!!paused);}
+function schedulePoll(delay){
+if(pollTimer)clearTimeout(pollTimer);
+pollTimer=setTimeout(function(){refresh();},delay);}
+function refresh(){
+if(refreshInFlight)return Promise.resolve();
+if(document.hidden){setLiveState('已暂停（页面在后台）',true);
+schedulePoll(POLL_MS);return Promise.resolve();}
+refreshInFlight=true;
+return api('/api/overview').then(function(d){
+refreshFailures=0;render(d);
+setLiveState('实时刷新中（30 秒）',false);
+schedulePoll(POLL_MS);}).catch(function(e){
+refreshFailures++;
+var backoff=Math.min(120000,POLL_MS*Math.pow(2,refreshFailures-1));
+document.getElementById('generated').textContent='加载失败：'+e.message;
+setLiveState('刷新失败，'+Math.round(backoff/1000)+' 秒后重试',true);
+schedulePoll(backoff);}).then(function(){refreshInFlight=false;});}
+document.getElementById('refresh').addEventListener('click',function(){
+refreshFailures=0;refresh();});
+document.addEventListener('visibilitychange',function(){
+if(document.hidden){setLiveState('已暂停（页面在后台）',true);}
+else{refreshFailures=0;refresh();}});
+window.addEventListener('offline',function(){
+setLiveState('离线，等待网络恢复',true);});
+window.addEventListener('online',function(){
+refreshFailures=0;refresh();});
 document.body.addEventListener('click',function(ev){
 var ack=ev.target.getAttribute('data-ack');
 var approve=ev.target.getAttribute('data-approve');
@@ -1201,7 +1412,8 @@ if(!confirm(ok?'确认批准该写请求？批准后由智能体工具一次性�
 :'确认拒绝该写请求？'))return;
 api('/api/approvals/decide',{method:'POST',
 body:{request_id:id,approve:ok,confirm:true,expected_content_sha256:hash}})
-.then(refresh).catch(function(e){alert(e.message);});}});
+.then(function(){closeSheet();refresh();})
+.catch(function(e){alert(e.message);});}});
 function ackMany(ids){
 if(!ids.length)return;
 var chain=Promise.resolve(),done=0;
@@ -1271,11 +1483,12 @@ document.getElementById('chat-send').addEventListener('click',function(){
 sendChat(document.getElementById('chat-text').value.trim());});
 document.body.addEventListener('click',function(ev){
 var chip=ev.target.closest('[data-quick]');
-if(chip){document.getElementById('chat-text').value=
+if(chip){showView('publish');
+document.getElementById('chat-text').value=
 chip.getAttribute('data-quick');
 sendChat(chip.getAttribute('data-quick'));}});
 initFolding();syncAppearance();
-refresh();setInterval(refresh,30000);
+refresh();
 })();
 </script></body></html>
 """
