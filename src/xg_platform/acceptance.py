@@ -1,4 +1,4 @@
-"""全平台整合验收（v0.2 收官）：模拟 Cameron 一天使用，逐项判定。
+"""全平台整合验收（v0.3 收官）：模拟 Cameron 一天使用，逐项判定。
 
 默认隔离模式：在临时目录搭沙箱根（拷贝真实 config/skills/plugins/
 pipelines 与版本文档，data 全新隔离），跑巡检/对话/技能/目标/队列/
@@ -325,6 +325,56 @@ def run_acceptance(root: Path | None = None,
                     f"✅{counts['ok']} ⚠️{counts['warn']} "
                     f"❌{counts['fail']}")
         steps.run("doctor 自检", doctor_step)
+
+        def ollama_step():
+            # 只读状态：默认禁用，连回环也不连，绝不发真实请求
+            from .ollama_local import ollama_status_report
+            report = ollama_status_report()
+            _expect(report["transport_enabled"] is False,
+                    "Ollama 传输默认未禁用")
+            _expect(report["endpoint"] == "http://127.0.0.1:11434/v1",
+                    f"Ollama 端点非回环 {report['endpoint']}")
+            probe = report["probe"]
+            _expect(probe["reachable"] is None
+                    and probe["degraded_to_mock"] is True,
+                    f"默认探测不应连接：{probe}")
+            _expect(report["identity_verified"] is False,
+                    "回环身份未验证标注缺失")
+            return ("Ollama 默认禁用未连接回环，降级 Mock，"
+                    f"模型 {report['model']}，零 API 费用")
+        steps.run("Ollama 本地模型（默认禁用）", ollama_step)
+
+        def multimodal_step():
+            from .multimodal import multimodal_status, parse_voice_command
+            status = multimodal_status()
+            _expect(status["ocr"] == "disabled_by_default",
+                    f"OCR 非默认禁用 {status['ocr']}")
+            _expect(status["voice_input"] == "transcript_only"
+                    and status["tts"] == "script_only",
+                    "语音/TTS 口径漂移")
+            voice = parse_voice_command("轩哥把文件删掉")
+            _expect(voice.needs_confirmation
+                    and voice.routed.action == "blocked_write",
+                    "语音写意图未拦截")
+            return "OCR 默认禁用，语音写意图拦截需确认，输入不构成授权"
+        steps.run("多模态（语音/OCR 安全口径）", multimodal_step)
+
+        def federation_step():
+            from .federation import federation_status
+            status = federation_status()
+            _expect(status["enabled"] is False
+                    and status["network_service"] == "not_started",
+                    "联邦网络服务不应启动")
+            _expect(status["trust_default"] == "untrusted"
+                    and status["memory_sharing_default"] == "deny",
+                    "联邦默认信任/共享口径漂移")
+            _expect(status["evaluate_never_acceptable"] is True,
+                    "委托受理上限口径漂移")
+            _expect(status["platform_version"] == __version__,
+                    "联邦状态版本不一致")
+            return ("联邦离线未启动，外部默认 untrusted，"
+                    "记忆默认 deny，委托永不 acceptable")
+        steps.run("联邦骨架（默认不信任）", federation_step)
     finally:
         if tmp is not None:
             tmp.cleanup()
@@ -347,7 +397,7 @@ def format_acceptance(report: dict) -> str:
         else "真实根（留下正常运行痕迹）"
     lines = [f"轩哥AI智能体平台整合验收 v{report['version']}（{mode}）",
              "模拟 Cameron 一天：巡检→对话→技能→目标→队列→规则→"
-             "报告→备份→健康→控制台→doctor"]
+             "报告→备份→健康→控制台→doctor→Ollama→多模态→联邦"]
     for step in report["steps"]:
         icon = "✅" if step["status"] == "PASS" else "❌"
         lines.append(f"{icon} [{step['status']}] {step['name']}"
@@ -356,6 +406,6 @@ def format_acceptance(report: dict) -> str:
                  f"PASS {report['passed']} / FAIL {report['failed']}"
                  f"（共 {len(report['steps'])} 项）")
     if report["verdict"] == "PASS":
-        lines.append("v0.2 收官验收通过。生产 Listener/SCM、真实模型、"
-                     "实盘仍未开启，须 Cameron 单独批准。")
+        lines.append("v0.3 收官验收通过。生产 Listener/SCM、真实远程"
+                     "模型、联邦互联、实盘仍未开启，须 Cameron 单独批准。")
     return "\n".join(lines)

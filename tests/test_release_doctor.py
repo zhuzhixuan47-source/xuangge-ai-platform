@@ -75,6 +75,7 @@ class VersionConsistencyTests(unittest.TestCase):
     def test_version_unified_everywhere(self):
         version = xg_platform.__version__
         self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(version, "0.3.0")  # v0.3 收官
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn(f'version = "{version}"', pyproject)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -108,12 +109,18 @@ class DoctorTests(unittest.TestCase):
         names = {c["name"] for c in report["checks"]}
         for expected in ("版本号一致", "模型路由配置", "审计哈希链",
                          "始终允许写策略", "网页抓取 web.fetch",
-                         "代码沙箱 code.run", "生产 Listener/SCM"):
+                         "代码沙箱 code.run", "生产 Listener/SCM",
+                         "Ollama 本地模型", "多模态语音/OCR",
+                         "协作网络联邦骨架"):
             self.assertIn(expected, names)
         # 非 ok 项必须带修复建议
         for check in report["checks"]:
             if check["status"] != "ok":
                 self.assertTrue(check["fix"], check)
+        by_name = {c["name"]: c for c in report["checks"]}
+        for name in ("Ollama 本地模型", "多模态语音/OCR",
+                     "协作网络联邦骨架"):
+            self.assertEqual(by_name[name]["status"], "ok", by_name[name])
         text = format_doctor(report)
         self.assertIn("doctor 自检", text)
         self.assertIn("【安全门】", text)

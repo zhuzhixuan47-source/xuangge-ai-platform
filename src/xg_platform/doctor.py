@@ -325,6 +325,66 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "插件", "warn",
             f"状态读取失败 {type(exc).__name__}（fail-closed 全禁用）",
             "运行 py tools\\plugins.py list 复查清单。"))
+    # v0.3：Ollama 本地模型默认禁用（只读状态，不连接回环）
+    try:
+        from .ollama_local import ollama_status_report
+        ollama = ollama_status_report()
+        disabled = ollama["transport_enabled"] is False \
+            and ollama["probe"]["reachable"] is None
+        checks.append(_check(
+            "安全门", "Ollama 本地模型",
+            "ok" if disabled else "warn",
+            f"transport_enabled={ollama['transport_enabled']}，"
+            f"端点 {ollama['endpoint']}（仅回环），"
+            f"模型 {ollama['model']}，身份未验证恒标注，零 API 费用",
+            "默认应禁用；显式 --enable-local 仅连本机回环，"
+            "远程付费模型须 Cameron 单独批准。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "Ollama 本地模型", "warn",
+            f"状态读取失败 {type(exc).__name__}（按禁用处理）",
+            "运行 py tools\\model.py ollama-status 复查。"))
+    # v0.3：多模态 OCR 默认禁用、语音/TTS 只做文本层
+    try:
+        from .multimodal import multimodal_status
+        multi = multimodal_status()
+        safe = multi["ocr"] == "disabled_by_default" \
+            and multi["voice_input"] == "transcript_only" \
+            and multi["tts"] == "script_only"
+        checks.append(_check(
+            "安全门", "多模态语音/OCR",
+            "ok" if safe else "warn",
+            f"OCR={multi['ocr']}，语音={multi['voice_input']}，"
+            f"TTS={multi['tts']}，图片元数据={multi['image_metadata']}"
+            "（输入永不构成授权）",
+            "OCR 启用须显式注入本地引擎；语音/OCR 触发执行须二次确认。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "多模态语音/OCR", "warn",
+            f"状态读取失败 {type(exc).__name__}（按禁用处理）",
+            "运行 py tools\\multimodal.py status 复查。"))
+    # v0.3：联邦骨架离线、默认不信任/不共享（不读身份密钥）
+    try:
+        from .federation import federation_status
+        fed = federation_status()
+        safe = fed["enabled"] is False \
+            and fed["network_service"] == "not_started" \
+            and fed["trust_default"] == "untrusted" \
+            and fed["memory_sharing_default"] == "deny" \
+            and fed["evaluate_never_acceptable"] is True
+        checks.append(_check(
+            "安全门", "协作网络联邦骨架",
+            "ok" if safe else "warn",
+            f"网络服务={fed['network_service']}，"
+            f"信任默认={fed['trust_default']}，"
+            f"记忆共享默认={fed['memory_sharing_default']}，"
+            "委托受理永不 acceptable",
+            "接任何传输前须非对称签名+公钥钉住并经 Cameron 单独批准。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "协作网络联邦骨架", "warn",
+            f"状态读取失败 {type(exc).__name__}（按离线禁用处理）",
+            "运行 py tools\\federation.py status 复查。"))
     checks.append(_check(
         "安全门", "生产 Listener/SCM", "ok",
         "未启动（doctor 不启动任何服务；启动须 Cameron 单独批准）"))

@@ -1,4 +1,4 @@
-"""全平台整合验收测试（v0.2 收官，离线零成本）。
+"""全平台整合验收测试（v0.3 收官，离线零成本）。
 
 验收默认隔离沙箱：不污染真实 data/，不启动 Listener/SCM，
 不发网络请求。CLI 子进程 encoding=utf-8。
@@ -23,6 +23,8 @@ EXPECTED_STEPS = (
     "安全门（写意图拦截）", "技能目录", "自主目标", "任务队列",
     "自动化规则", "报告生成（审批门）", "备份与恢复演练",
     "健康与审计链", "控制台聚合（不启动服务）", "doctor 自检",
+    "Ollama 本地模型（默认禁用）", "多模态（语音/OCR 安全口径）",
+    "联邦骨架（默认不信任）",
 )
 
 
@@ -65,7 +67,8 @@ class AcceptanceTests(unittest.TestCase):
             self.assertTrue(step["detail"], step)
         text = format_acceptance(report)
         self.assertIn("整合验收", text)
-        self.assertIn("PASS 13 / FAIL 0", text)
+        self.assertIn("PASS 16 / FAIL 0", text)
+        self.assertIn("v0.3 收官验收通过", text)
         # 隔离模式不污染真实 data/
         after = sorted(p.name for p in (ROOT / "data").glob("*")) \
             if (ROOT / "data").is_dir() else []

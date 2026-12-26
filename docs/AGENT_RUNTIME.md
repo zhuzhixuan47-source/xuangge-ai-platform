@@ -304,3 +304,9 @@
 - ollama：总截止时限防慢滴漏，模型文本净化防二阶注入，回包白名单防终端注入，回环身份未验证恒标注，CLI 降级退出码 3。
 - ollama deadline guard Windows 修复：Winsock shutdown(SD_RECEIVE) 不保证唤醒另一线程阻塞 recv，守卫改为同步+周期把 socket 超时压到真实剩余时间（下限 1ms），到期 shutdown 仅兜底，总截止在 Windows 同样有界。
 - 残留：非对称签名（接网前必做）、federation 审计链、备份签名/加密等 Cameron 决策项同 R2。
+
+## v0.3 收官（版本 0.3.0 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 0.3.0：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README 测试基线更新为 Windows 1767/1767（安全审计 R3 + deadline guard Windows 修复后基线）；CHANGELOG 新增 0.3.0 条目（Ollama/多模态/联邦/R3/验收升级 + 未开启与残余）。
+- 整合验收升级 13→16 项：新增只读检查「Ollama 本地模型（默认禁用）」（transport_enabled=False、端点仅回环、probe reachable=None 降级 Mock、身份未验证标注，不连接）、「多模态（语音/OCR 安全口径）」（OCR disabled_by_default、语音 transcript_only/TTS script_only、语音写意图 blocked_write 需确认）、「联邦骨架（默认不信任）」（enabled=False、network_service=not_started、trust_default=untrusted、memory_sharing_default=deny、evaluate_never_acceptable、版本一致）；结论行更新 v0.3。隔离沙箱口径不变，不污染真实 data/。
+- doctor 同步：安全门新增 Ollama 本地模型/多模态语音/OCR/协作网络联邦骨架三项只读检查（状态函数默认口径，不连接回环、不读联邦身份密钥），偏离默认 warn+修复建议；手册同步。
+- 发布包导出验证：`tools/export_package.py` 导出 0.3.0 可移植包并 verify 清单哈希/排除口径（不含 data/密钥），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。
