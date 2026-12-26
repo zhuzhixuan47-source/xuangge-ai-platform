@@ -162,6 +162,7 @@ def collect_overview(root: Path | None = None,
     from .scheduler_setup import collect_scheduler_health
     from .skills import load_skills
     from .task_queue import collect_queue
+    from .visualization import collect_visualization
 
     def _skills():
         skills = load_skills(root / "skills")
@@ -265,6 +266,13 @@ def collect_overview(root: Path | None = None,
         "trends": _safe(lambda: collect_trends(data_dir),
                         {"available": False, "points": [],
                          "count": 0, "latest": None}),
+        "visualization": _safe(
+            lambda: collect_visualization(data_dir),
+            {"available": False, "days": 14, "daily_tasks": [],
+             "success": None, "tool_distribution": None,
+             "activity": None, "memory_growth": None,
+             "home_sparkline": {"label": "", "dates": [],
+                                "daily_completed": []}}),
         "topology": _safe(lambda: collect_topology(root),
                           {"available": False, "nodes": [],
                            "edges": [], "error": None}),
@@ -343,6 +351,13 @@ background:rgba(0,214,143,.14);border-radius:999px;padding:4px 10px}
 .stat+.stat{border-left:1px solid rgba(143,168,200,.22)}
 .stat .v{font-size:23px;font-weight:800}
 .stat .k{color:var(--dim);font-size:11.5px;margin-top:3px}
+.home-spark{margin-top:12px;border-top:1px solid rgba(143,168,200,.16);
+padding-top:8px}
+.home-spark .k{color:var(--dim);font-size:11.5px}
+.home-spark svg{width:100%;height:44px;display:block}
+.viz-donut{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.viz-legend{font-size:13px;color:var(--dim);line-height:1.9}
+.card h3{font-size:13.5px;color:var(--cyan);margin:16px 0 4px}
 .task-row{display:flex;align-items:center;gap:10px;padding:9px 0;
 border-top:1px solid rgba(143,168,200,.16);font-size:14px}
 .task-row:first-of-type{border-top:0}
@@ -495,7 +510,9 @@ stroke-linecap="round" opacity=".8"/>
 <div class="stat"><div class="v" id="st-running">-</div><div class="k">进行中任务</div></div>
 <div class="stat"><div class="v" id="st-rate">-</div><div class="k">成功率</div></div>
 <div class="stat"><div class="v" id="st-health">-</div><div class="k">健康分</div></div>
-</div></section>
+</div>
+<div class="home-spark"><div class="k" id="home-spark-label">近 14 天每日完成</div>
+<div id="home-sparkline"></div></div></section>
 
 <section class="card"><h2>🗂 最近任务
 <button class="more" type="button" data-goto="workbench"
@@ -512,6 +529,8 @@ data-anchor="sec-tasks">查看全部 ›</button></h2>
 <section class="kpis" id="kpis"></section>
 <section class="card"><h2><span class="dot"></span> 指标趋势 TRENDS</h2>
 <div id="trends"></div></section>
+<section class="card" id="sec-charts"><h2>数据图表 CHARTS</h2>
+<div id="charts"><p class="dim">加载中…</p></div></section>
 <section class="card" id="sec-topology"><h2>智能体拓扑 TOPOLOGY</h2>
 <div id="topology"></div></section>
 <section class="card"><h2>健康检查 HEALTH</h2><div id="health"></div></section>
@@ -613,6 +632,167 @@ if(go)showView(go.getAttribute('data-goto'),
 go.getAttribute('data-anchor'));});
 document.getElementById('start-task').addEventListener('click',
 function(){showView('publish');});
+
+function cnt(v){var n=num(v);return n==null?0:Math.max(0,Math.floor(n));}
+function sparkSvg(values){
+var vals=(values||[]).map(cnt);
+if(vals.length<2)return '<p class="dim">暂无任务记录，趋势待积累。</p>';
+var W=720,H=88,pad=6,peak=Math.max.apply(null,vals.concat([1]));
+var coords=vals.map(function(v,i){
+return [pad+(W-2*pad)*i/(vals.length-1),
+8+(peak-v)/peak*(H-24)];});
+var pts=coords.map(function(c){
+return c[0].toFixed(1)+','+c[1].toFixed(1);}).join(' ');
+var last=coords[coords.length-1];
+return '<svg viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="每日完成迷你趋势">'+
+'<polygon points="'+pad+','+(H-8)+' '+pts+' '+(W-pad)+','+(H-8)+
+'" fill="#00d68f" fill-opacity=".16"/>'+
+'<polyline fill="none" stroke="#00d68f" stroke-opacity=".3" '+
+'stroke-width="6" points="'+pts+'"/>'+
+'<polyline fill="none" stroke="#00d68f" stroke-width="2.4" points="'+
+pts+'"/><circle cx="'+last[0]+'" cy="'+last[1]+'" r="4" fill="#00d68f">'+
+'<title>今日完成 '+vals[vals.length-1]+'</title></circle></svg>';}
+function dailyBarSvg(daily){
+if(!daily.length)return '<p class="dim">暂无任务记录。</p>';
+var W=720,H=200,pad=34,bottom=30,top=16;
+var peak=Math.max.apply(null,daily.map(function(d){
+return cnt(d.total);}).concat([1]));
+var slot=(W-pad-14)/daily.length,barW=Math.max(4,slot*.62),out='';
+for(var i=0;i<5;i++){var y=top+i*(H-top-bottom)/4;
+out+='<line x1="'+pad+'" x2="'+(W-14)+'" y1="'+y+'" y2="'+y+
+'" class="gridline"/><text x="4" y="'+(y+4)+'" class="svg-label">'+
+Math.round(peak*(4-i)/4)+'</text>';}
+daily.forEach(function(d,i){
+var done=cnt(d.completed),other=Math.max(0,cnt(d.total)-done);
+var x=pad+i*slot+(slot-barW)/2,base=H-bottom;
+var scale=(H-top-bottom)/peak,dh=done*scale,oh=other*scale;
+var date=esc(String(d.date||'').slice(5));
+out+='<rect x="'+x+'" y="'+(base-dh)+'" width="'+barW+'" height="'+dh+
+'" fill="#00d68f" fill-opacity=".85"><title>'+date+' 完成 '+done+
+'</title></rect>';
+if(oh>0)out+='<rect x="'+x+'" y="'+(base-dh-oh)+'" width="'+barW+
+'" height="'+oh+'" fill="#ffb020" fill-opacity=".85"><title>'+date+
+' 其他 '+other+'</title></rect>';
+if(i%2===0||i===daily.length-1)
+out+='<text x="'+(x+barW/2)+'" y="'+(H-12)+
+'" text-anchor="middle" class="svg-label">'+date+'</text>';});
+out+='<text x="'+pad+'" y="'+(H-1)+'" class="svg-label" fill="#00d68f">'+
+'■ 已完成</text><text x="'+(pad+76)+'" y="'+(H-1)+
+'" class="svg-label" fill="#ffb020">■ 其他状态</text>';
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="按日完成量柱状图">'+out+'</svg>';}
+function successDonutSvg(success){
+var rate=success?num(success.rate):null;
+if(rate==null)return '<p class="dim">暂无任务记录，成功率待积累。</p>';
+rate=Math.min(1,Math.max(0,rate));
+var size=170,r=66,circ=2*Math.PI*r,c=size/2;
+return '<div class="viz-donut"><svg width="'+size+'" height="'+size+
+'" viewBox="0 0 '+size+' '+size+'" role="img" aria-label="成功率环形图">'+
+'<circle cx="'+c+'" cy="'+c+'" r="'+r+'" fill="none" '+
+'stroke="rgba(255,176,32,.28)" stroke-width="18"/>'+
+'<circle cx="'+c+'" cy="'+c+'" r="'+r+'" fill="none" stroke="#00d68f" '+
+'stroke-width="18" stroke-linecap="round" stroke-dasharray="'+
+(circ*rate).toFixed(1)+' '+circ.toFixed(1)+
+'" transform="rotate(-90 '+c+' '+c+')"/>'+
+'<text x="'+c+'" y="'+(c+2)+'" text-anchor="middle" fill="#fff" '+
+'font-size="30" font-weight="700">'+Math.round(rate*100)+'%</text>'+
+'<text x="'+c+'" y="'+(c+24)+'" text-anchor="middle" '+
+'class="svg-label">成功率</text></svg>'+
+'<div class="viz-legend">■ <span class="ok">已完成 '+
+cnt(success.completed)+'</span><br>■ <span class="bad">失败 '+
+cnt(success.failed)+'</span><br>■ 其他 '+cnt(success.other)+
+'<br>共 '+cnt(success.total)+' 个任务（全部历史）</div></div>';}
+function toolBarsSvg(dist){
+var tools=(dist&&dist.tools)||[];
+if(!tools.length)return '<p class="dim">暂无工具调用记录。</p>';
+var W=720,rowH=26,labelW=210,H=rowH*tools.length+8;
+var peak=Math.max.apply(null,tools.map(function(t){
+return cnt(t.count);}).concat([1]));
+var colors=['#00b7ff','#8b5cff','#00d68f','#ffb020','#ff4d6d',
+'#4da3ff','#c792ff','#7df3ff','#8fa8c8'],out='';
+tools.forEach(function(t,i){
+var count=cnt(t.count),share=num(t.share)||0,y=6+i*rowH;
+var bw=(W-labelW-110)*count/peak;
+out+='<text x="4" y="'+(y+14)+'" class="svg-label">'+
+esc(String(t.tool_id||'').slice(0,30))+'</text>'+
+'<rect x="'+labelW+'" y="'+(y+3)+'" width="'+Math.max(2,bw)+
+'" height="13" rx="3" fill="'+colors[i%colors.length]+
+'" fill-opacity=".85"><title>'+esc(t.tool_id)+' '+count+
+' 次</title></rect><text x="'+(labelW+bw+8)+'" y="'+(y+14)+
+'" class="svg-label">'+count+' · '+Math.round(share*100)+'%</text>';});
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="工具调用分布">'+out+'</svg>';}
+function heatmapSvg(activity){
+var grid=(activity&&activity.grid)||[],dates=(activity&&activity.dates)||[];
+if(!grid.length)return '<p class="dim">暂无活动记录。</p>';
+var W=720,labelW=64,top=20,cellH=22,cellW=(W-labelW-10)/24;
+var H=top+cellH*grid.length+18,peak=1,out='';
+grid.forEach(function(row){row.forEach(function(v){
+peak=Math.max(peak,cnt(v));});});
+[0,6,12,18,23].forEach(function(h){
+out+='<text x="'+(labelW+h*cellW+cellW/2)+'" y="13" '+
+'text-anchor="middle" class="svg-label">'+h+'时</text>';});
+grid.forEach(function(row,r){
+var date=esc(String(dates[r]||'').slice(5)),y=top+r*cellH;
+out+='<text x="4" y="'+(y+15)+'" class="svg-label">'+date+'</text>';
+for(var h=0;h<24;h++){var v=cnt(row[h]);
+var op=v?(0.07+0.93*v/peak):0.07;
+out+='<rect x="'+(labelW+h*cellW+1)+'" y="'+(y+1)+'" width="'+
+(cellW-2)+'" height="'+(cellH-2)+'" rx="3" fill="#00b7ff" '+
+'fill-opacity="'+op.toFixed(2)+'"><title>'+date+' '+h+'时 活动 '+v+
+'</title></rect>';}});
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="智能体活动热力图">'+out+'</svg>';}
+function memoryGrowthSvg(memory){
+var points=(memory&&memory.points)||[];
+if(!points.length)return '<p class="dim">暂无长期记忆数据。</p>';
+var W=720,H=190,pad=40,bottom=26,top=14;
+var vals=points.map(function(p){return cnt(p.cumulative);});
+var peak=Math.max.apply(null,vals.concat([1])),n=points.length;
+var coords=vals.map(function(v,i){
+return [pad+(W-pad-14)*(n>1?i/(n-1):0.5),
+top+(peak-v)/peak*(H-top-bottom)];});
+var pts=coords.map(function(c){
+return c[0].toFixed(1)+','+c[1].toFixed(1);}).join(' ');
+var last=coords[coords.length-1];
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="记忆增长曲线"><polygon points="'+coords[0][0]+','+
+(H-bottom)+' '+pts+' '+last[0]+','+(H-bottom)+
+'" fill="#8b5cff" fill-opacity=".22"/>'+
+'<polyline fill="none" stroke="#8b5cff" stroke-opacity=".3" '+
+'stroke-width="5" points="'+pts+'"/>'+
+'<polyline class="trend-line" fill="none" stroke="#8b5cff" '+
+'stroke-width="2" points="'+pts+'"/>'+
+'<circle cx="'+last[0]+'" cy="'+last[1]+'" r="3.5" fill="#8b5cff">'+
+'<title>累计记忆 '+vals[vals.length-1]+' 条</title></circle>'+
+'<text x="4" y="'+(top+4)+'" class="svg-label">'+peak+'</text>'+
+'<text x="'+pad+'" y="'+(H-6)+'" class="svg-label">'+
+esc(String(points[0].date||'').slice(5))+'</text>'+
+'<text x="'+(W-14)+'" y="'+(H-6)+'" text-anchor="end" '+
+'class="svg-label">'+esc(String(points[n-1].date||'').slice(5))+
+' · 累计 '+vals[vals.length-1]+' 条</text></svg>';}
+function renderCharts(d){
+var viz=d.visualization||{},days=cnt(viz.days)||14;
+var spark=viz.home_sparkline||{};
+document.getElementById('home-spark-label').textContent=
+spark.label||('近 '+days+' 天每日完成');
+document.getElementById('home-sparkline').innerHTML=
+sparkSvg(spark.daily_completed||[]);
+var dist=viz.tool_distribution||{},activity=viz.activity||{};
+document.getElementById('charts').innerHTML=
+'<p class="dim">真实聚合 · 近 '+days+' 天 · 缺失数据源对应图表自动降级</p>'+
+'<h3>按日完成量（近 '+days+' 天）</h3>'+
+dailyBarSvg(viz.daily_tasks||[])+
+'<h3>任务成功率</h3>'+successDonutSvg(viz.success)+
+'<h3>工具调用分布</h3>'+
+(dist.total?'<p class="dim">共 '+cnt(dist.total)+' 次调用（来源 '+
+esc(dist.source)+'）</p>':'')+toolBarsSvg(dist)+
+'<h3>智能体活动热力（近 7 天 × 24 小时）</h3>'+
+(activity.total?'<p class="dim">活动总量 '+cnt(activity.total)+
+'（任务+工具调用）</p>':'')+heatmapSvg(activity)+
+'<h3>记忆增长曲线（近 '+days+' 天）</h3>'+
+memoryGrowthSvg(viz.memory_growth);}
 function trendSvg(points){
 var series=[['健康分','#00b7ff',points.map(function(p){
 return num(p.health_score);})],
@@ -747,6 +927,7 @@ document.getElementById('mine-status').innerHTML=table(['项','值'],[
 return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}));}
 function render(d){
 renderHome(d);
+renderCharts(d);
 document.getElementById('generated').textContent='生成时间 '+d.generated_at;
 var health=d.health||{},alerts=d.alerts||{},ev=d.evaluation||{},
 tasks=(ev.tasks||{}),rate=tasks.success_rate;

@@ -418,6 +418,18 @@ def collect_trends_section(data_dir: Path) -> dict:
                 "latest": None, "error": type(exc).__name__}
 
 
+def collect_visualization_section(data_dir: Path) -> dict:
+    """任务/工具/活动/记忆图表聚合; missing/corrupt degrades."""
+    try:
+        from xg_platform.visualization import collect_visualization
+        return collect_visualization(data_dir)
+    except Exception as exc:  # never crash the dashboard
+        return {"available": False, "days": 14, "daily_tasks": [],
+                "success": None, "tool_distribution": None,
+                "activity": None, "memory_growth": None,
+                "error": type(exc).__name__}
+
+
 def collect_topology_section(
         registry_path: Path | None = None) -> dict:
     """Agent role topology; corrupt registry degrades gracefully."""
@@ -455,6 +467,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "knowledge": collect_knowledge(data_dir),
         "evaluation": evaluation,
         "trends": collect_trends_section(data_dir),
+        "visualization": collect_visualization_section(data_dir),
         "topology": collect_topology_section(registry_path),
         "reports": collect_reports(data_dir),
         "backups": collect_backups_section(data_dir),
@@ -640,6 +653,10 @@ footer{color:var(--dim);font-size:12px;text-align:center;margin-top:26px;
 .kpi:nth-child(2n){animation-delay:.06s}.kpi:nth-child(3n){animation-delay:.12s}
 @keyframes rise{from{opacity:0;transform:translateY(10px)}
  to{opacity:1;transform:none}}
+.viz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));
+ gap:6px 22px}
+.viz-donut{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.viz-legend{font-size:13px;color:var(--dim);line-height:1.9}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 @media(max-width:640px){main{padding:14px 10px 36px}.card{padding:14px}
  header{padding:14px}.clock{text-align:left}}
@@ -1462,6 +1479,224 @@ def _trends_section(trends: dict) -> str:
             + trend_chart_svg(points) + "</section>")
 
 
+def _viz_count(value) -> int:
+    number = _finite_float(value)
+    return max(0, int(number)) if number is not None else 0
+
+
+def daily_bar_svg(daily: list, width: int = 720,
+                  height: int = 200) -> str:
+    """按日完成量柱状（完成绿 + 其他琥珀堆叠，纯 SVG）。"""
+    if not daily:
+        return ""
+    pad, bottom, top = 34, 30, 16
+    peak = max([_viz_count(d.get("total")) for d in daily] + [1])
+    slot = (width - pad - 14) / len(daily)
+    bar_w = max(4.0, slot * 0.62)
+    parts = []
+    for i in range(5):
+        y = top + i * (height - top - bottom) / 4
+        parts.append(
+            f'<line x1="{pad}" x2="{width-14}" y1="{y:.1f}" y2="{y:.1f}" '
+            f'class="gridline"/><text x="4" y="{y+4:.1f}" '
+            f'class="svg-label">{peak * (4 - i) / 4:.0f}</text>')
+    for i, entry in enumerate(daily):
+        completed = _viz_count(entry.get("completed"))
+        other = _viz_count(entry.get("total")) - completed
+        x = pad + i * slot + (slot - bar_w) / 2
+        base = height - bottom
+        scale = (height - top - bottom) / peak
+        done_h, other_h = completed * scale, max(0, other) * scale
+        date = _esc(str(entry.get("date") or "")[5:])
+        parts.append(
+            f'<rect x="{x:.1f}" y="{base-done_h:.1f}" width="{bar_w:.1f}" '
+            f'height="{done_h:.1f}" fill="#00ffa3" fill-opacity=".85">'
+            f'<title>{date} 完成 {completed}</title></rect>')
+        if other_h > 0:
+            parts.append(
+                f'<rect x="{x:.1f}" y="{base-done_h-other_h:.1f}" '
+                f'width="{bar_w:.1f}" height="{other_h:.1f}" '
+                f'fill="#ffb020" fill-opacity=".85">'
+                f'<title>{date} 其他 {max(0, other)}</title></rect>')
+        if i % 2 == 0 or i == len(daily) - 1:
+            parts.append(
+                f'<text x="{x+bar_w/2:.1f}" y="{height-12}" '
+                f'text-anchor="middle" class="svg-label">{date}</text>')
+    parts.append(
+        f'<text x="{pad}" y="{height-1}" class="svg-label" '
+        f'fill="#00ffa3">■ 已完成</text>'
+        f'<text x="{pad+76}" y="{height-1}" class="svg-label" '
+        f'fill="#ffb020">■ 其他状态</text>')
+    return (f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="按日完成量柱状图">{"".join(parts)}</svg>')
+
+
+def success_donut_svg(success: dict, size: int = 170) -> str:
+    """成功率环形图（纯 SVG stroke-dasharray）。"""
+    rate = _finite_float((success or {}).get("rate"))
+    if rate is None:
+        return '<p class="empty">暂无任务记录，成功率待积累。</p>'
+    rate = min(1.0, max(0.0, rate))
+    radius, stroke = 66, 18
+    circ = 2 * 3.141592653589793 * radius
+    center = size / 2
+    return (
+        f'<div class="viz-donut"><svg width="{size}" height="{size}" '
+        f'viewBox="0 0 {size} {size}" role="img" aria-label="成功率环形图">'
+        f'<circle cx="{center}" cy="{center}" r="{radius}" fill="none" '
+        f'stroke="rgba(255,176,32,.28)" stroke-width="{stroke}"/>'
+        f'<circle cx="{center}" cy="{center}" r="{radius}" fill="none" '
+        f'stroke="#00ffa3" stroke-width="{stroke}" stroke-linecap="round" '
+        f'stroke-dasharray="{circ*rate:.1f} {circ:.1f}" '
+        f'transform="rotate(-90 {center} {center})"/>'
+        f'<text x="{center}" y="{center+2}" text-anchor="middle" '
+        f'fill="#fff" font-size="30" font-weight="700">'
+        f'{rate*100:.0f}%</text>'
+        f'<text x="{center}" y="{center+24}" text-anchor="middle" '
+        f'class="svg-label">成功率</text></svg>'
+        f'<div class="viz-legend">'
+        f'■ <span class="pos">已完成 '
+        f'{_count(success.get("completed"))}</span><br>'
+        f'■ <span class="neg">失败 '
+        f'{_count(success.get("failed"))}</span><br>'
+        f'■ 其他 {_count(success.get("other"))}<br>'
+        f'共 {_count(success.get("total"))} 个任务（全部历史）</div></div>')
+
+
+def tool_bars_svg(distribution: dict, width: int = 720) -> str:
+    """工具调用分布横向条（纯 SVG，标签转义）。"""
+    tools = (distribution or {}).get("tools") or []
+    if not tools:
+        return '<p class="empty">暂无工具调用记录。</p>'
+    row_h, label_w = 26, 210
+    height = row_h * len(tools) + 8
+    peak = max([_viz_count(t.get("count")) for t in tools] + [1])
+    colors = ["#00e5ff", "#8b5cff", "#00ffa3", "#ffb020",
+              "#ff4d6d", "#4da3ff", "#c792ff", "#7df3ff", "#7d93ad"]
+    parts = []
+    for i, tool in enumerate(tools):
+        count = _viz_count(tool.get("count"))
+        share = _finite_float(tool.get("share")) or 0.0
+        y = 6 + i * row_h
+        bar_w = (width - label_w - 110) * count / peak
+        color = colors[i % len(colors)]
+        parts.append(
+            f'<text x="4" y="{y+14}" class="svg-label">'
+            f'{_esc(str(tool.get("tool_id") or "")[:30])}</text>'
+            f'<rect x="{label_w}" y="{y+3}" width="{max(2.0, bar_w):.1f}" '
+            f'height="13" rx="3" fill="{color}" fill-opacity=".85">'
+            f'<title>{_esc(tool.get("tool_id"))} {count} 次</title></rect>'
+            f'<text x="{label_w+bar_w+8:.1f}" y="{y+14}" '
+            f'class="svg-label">{count} · {share*100:.0f}%</text>')
+    return (f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="工具调用分布">{"".join(parts)}</svg>')
+
+
+def activity_heatmap_svg(activity: dict, width: int = 720) -> str:
+    """近 7 天 × 24 小时活动热力（任务+工具调用，纯 SVG）。"""
+    grid = (activity or {}).get("grid") or []
+    dates = (activity or {}).get("dates") or []
+    if not grid:
+        return '<p class="empty">暂无活动记录。</p>'
+    label_w, top, cell_h = 64, 20, 22
+    cell_w = (width - label_w - 10) / 24
+    height = top + cell_h * len(grid) + 18
+    peak = max([_viz_count(v) for row in grid for v in row] + [1])
+    parts = []
+    for hour in (0, 6, 12, 18, 23):
+        parts.append(
+            f'<text x="{label_w+hour*cell_w+cell_w/2:.1f}" y="13" '
+            f'text-anchor="middle" class="svg-label">{hour}时</text>')
+    for r, row in enumerate(grid):
+        date = _esc(str(dates[r] if r < len(dates) else "")[5:])
+        y = top + r * cell_h
+        parts.append(
+            f'<text x="4" y="{y+15}" class="svg-label">{date}</text>')
+        for hour in range(24):
+            value = _viz_count(row[hour]) if hour < len(row) else 0
+            opacity = 0.07 + 0.93 * value / peak if value else 0.07
+            parts.append(
+                f'<rect x="{label_w+hour*cell_w+1:.1f}" y="{y+1}" '
+                f'width="{cell_w-2:.1f}" height="{cell_h-2}" rx="3" '
+                f'fill="#00e5ff" fill-opacity="{opacity:.2f}">'
+                f'<title>{date} {hour}时 活动 {value}</title></rect>')
+    return (f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="智能体活动热力图">{"".join(parts)}</svg>')
+
+
+def memory_growth_svg(memory: dict, width: int = 720,
+                      height: int = 190) -> str:
+    """记忆增长曲线（累计条数面积图，纯 SVG）。"""
+    points = (memory or {}).get("points") or []
+    if not points:
+        return '<p class="empty">暂无长期记忆数据。</p>'
+    pad, bottom, top = 40, 26, 14
+    values = [_viz_count(p.get("cumulative")) for p in points]
+    peak = max(values + [1])
+    n = len(points)
+    coords = []
+    for i, value in enumerate(values):
+        x = pad + (width - pad - 14) * (i / (n - 1) if n > 1 else 0.5)
+        y = top + (peak - value) / peak * (height - top - bottom)
+        coords.append((x, y))
+    pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    area = (f"{coords[0][0]:.1f},{height-bottom} " + pts +
+            f" {coords[-1][0]:.1f},{height-bottom}")
+    first = _esc(str(points[0].get("date") or "")[5:])
+    last = _esc(str(points[-1].get("date") or "")[5:])
+    lx, ly = coords[-1]
+    return (
+        f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="记忆增长曲线">'
+        f'<polygon points="{area}" fill="#8b5cff" fill-opacity=".22"/>'
+        f'<polyline fill="none" stroke="#8b5cff" stroke-opacity=".3" '
+        f'stroke-width="5" points="{pts}"/>'
+        f'<polyline class="trend-line" fill="none" stroke="#8b5cff" '
+        f'stroke-width="2" points="{pts}"/>'
+        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3.5" fill="#8b5cff">'
+        f'<title>累计记忆 {values[-1]} 条</title></circle>'
+        f'<circle class="halo" cx="{lx:.1f}" cy="{ly:.1f}" r="8" '
+        f'fill="none" stroke="#8b5cff" stroke-opacity=".55"/>'
+        f'<text x="4" y="{top+4}" class="svg-label">{peak}</text>'
+        f'<text x="{pad}" y="{height-6}" class="svg-label">{first}</text>'
+        f'<text x="{width-14}" y="{height-6}" text-anchor="end" '
+        f'class="svg-label">{last} · 累计 {values[-1]} 条</text></svg>')
+
+
+def _visualization_section(viz: dict) -> str:
+    head = '<section class="card"><h2>数据图表 CHARTS</h2>'
+    viz = viz or {}
+    if viz.get("error"):
+        return (head + '<p class="note">图表数据读取失败'
+                f'（{_esc(viz["error"])}）。</p></section>')
+    days = _viz_count(viz.get("days")) or 14
+    distribution = viz.get("tool_distribution") or {}
+    activity = viz.get("activity") or {}
+    return (head
+            + f'<p class="empty">真实聚合 · 近 {days} 天 · '
+              '缺失数据源对应图表自动降级，不编造</p>'
+            + '<div class="viz-grid"><div>'
+            + f'<h3>按日完成量（近 {days} 天）</h3>'
+            + (daily_bar_svg(viz.get("daily_tasks") or [])
+               or '<p class="empty">暂无任务记录。</p>')
+            + '</div><div><h3>任务成功率</h3>'
+            + success_donut_svg(viz.get("success") or {})
+            + '</div></div>'
+            + '<h3>工具调用分布</h3>'
+            + (f'<p class="empty">共 {_count(distribution.get("total"))} '
+               f'次调用（来源 {_esc(distribution.get("source"))}）</p>'
+               if distribution else "")
+            + tool_bars_svg(distribution)
+            + '<h3>智能体活动热力（近 7 天 × 24 小时）</h3>'
+            + (f'<p class="empty">活动总量 '
+               f'{_count(activity.get("total"))}（任务+工具调用）</p>'
+               if activity else "")
+            + activity_heatmap_svg(activity)
+            + f'<h3>记忆增长曲线（近 {days} 天）</h3>'
+            + memory_growth_svg(viz.get("memory_growth") or {})
+            + "</section>")
+
+
 def _topology_section(topology: dict) -> str:
     head = '<section class="card"><h2>智能体拓扑 TOPOLOGY</h2>'
     topology = topology or {}
@@ -1733,6 +1968,7 @@ def render_html(dashboard: dict) -> str:
         + _kpi_section(dashboard)
         + _status_section(dashboard["status"])
         + _trends_section(dashboard.get("trends") or {})
+        + _visualization_section(dashboard.get("visualization") or {})
         + _topology_section(dashboard.get("topology") or {})
         + _health_section(dashboard.get("health") or {})
         + _queue_section(dashboard.get("queue") or {})

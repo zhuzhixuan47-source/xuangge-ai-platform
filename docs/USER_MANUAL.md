@@ -62,6 +62,8 @@ py tools\console.py               # 随机端口；也可 --port 8766 指定
 
 ## 4. 仪表盘（dashboard）
 
+「数据图表 CHARTS」区看近 14 天按日完成量柱状、任务成功率环形、工具调用分布、近 7 天×24 小时活动热力、记忆增长曲线；控制台工作台有同样的图表卡，手机端首页运行状态下有近 14 天每日完成迷你趋势。数据全部真实聚合，某个数据源缺失时对应图表自动降级为空。
+
 ```powershell
 py tools\dashboard.py             # 生成 data\dashboard.html
 ```
