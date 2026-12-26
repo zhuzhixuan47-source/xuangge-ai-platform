@@ -329,9 +329,21 @@ py tools\knowledge.py add-file docs\AGENT_RUNTIME.md
 py tools\documents.py parse docs\AGENT_RUNTIME.md   # 文档大纲/结构
 py tools\documents.py analyze <csv> --column <列>   # CSV 统计/趋势/异常
 py tools\agent_chat.py 生成报告                      # 汇总报告经审批门落盘
+py tools\data_pipeline.py quality data\imports\input.csv   # 清洗+质量评分（不写入）
+py tools\data_pipeline.py run data\imports\input.csv --load-knowledge --report
+py tools\data_pipeline.py templates --install        # 定时只读检查规则
 ```
 
 对话里问「根据知识库，……」会带引用回答（本地检索，不联网）。
+
+数据管道（ETL）：项目内 CSV/JSON 校验→清洗（空值归一、类型推断
+或 `--schema-json` 强制转换、去重、必填剔除）→转换
+（`--select/--rename/--sort-by/--limit`）→质量评分
+（完整性 40% + 一致性 35% + 异常率 25%，默认门槛 70，
+`--min-quality` 可调）。低于门槛整批拒绝、不落知识库不写报告；
+通过后 `--load-knowledge` 落知识库、`--report` 报告经写审批门
+落 `data/reports/`。`templates --install` 只装每日只读解析检查+
+队列空闲提醒规则，自动加载仍需人工运行 `run`。
 网页抓取默认禁用：`py tools\knowledge.py fetch <URL> --enable` 需显式
 启用且只允许白名单域名（HTTPS、SSRF 防护）。
 
@@ -381,6 +393,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 调度挂载 | `py tools\scheduler_setup.py scripts\|status\|check-stale\|rule-pack` |
 | 知识库 | `py tools\knowledge.py list\|search\|add-file\|fetch` |
 | 文档/数据 | `py tools\documents.py parse\|analyze\|report` |
+| 数据管道 | `py tools\data_pipeline.py quality\|run\|templates` |
 | 评估/复盘 | `py tools\evaluate.py [--reviews]` |
 | 平台状态 | `py tools\platform_status.py` |
 | 一键自检 | `py tools\doctor.py [--json\|--strict]` |

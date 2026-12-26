@@ -264,3 +264,9 @@
 - 插件目录与评分：清单新增可选 `category`/`rating`（0..5）/`dependencies`（名称+最低版本）；`plugins/catalog.json` 为保留名目录，与清单严格交叉校验（漏登/漂移报错），`tools/plugins.py catalog|search <词>` 检索。
 - 依赖校验：加载时查存在性/最低版本/无环/自依赖；启用时依赖必须先启用，被已启用插件依赖者不能先禁用；状态被篡改时依赖未启用的插件不算启用。
 - 沙箱资源配额：`PluginUsageStore` 记 `data/plugin_usage.json`（原子写、保留 31 天、只记聚合计数、损坏 fail-closed），单插件每日默认 200 次 / 100 万输出字符；闭环发票据前预检超限 `blocked_plugin_quota` 不执行，执行后记调用/输出/失败。`tools/plugins.py usage` 查看；仪表盘/控制台/`/plugins` 显示分类/评分/依赖/今日调用；备份范围新增 `data/plugin_usage.json`。
+
+## 数据管道与 ETL（2026-12-26，零成本、本地）
+- 新增 `data_pipeline` 模块：项目内 CSV/JSON（复用只读文档路径/符号链接/大小边界，行列有界）校验→清洗（空值 token 归一、空白修剪、类型推断 ≥80% 或 schema 强制 int/float/bool/date/string、必填缺失剔除、整行或按 key 去重）→转换（select/rename/sort 数值序/limit）。
+- 数据质量评分：完整性 40% + 一致性 35%（类型错误权重 2，扣重复/参差行）+ 异常 25%（数值列 IQR 离群，计分放大 3 倍），0..100 与 A–E 等级；质量门默认 70（`min_quality` 可调），未过整批 `rejected_quality` 零写入。
+- 加载：通过后可选落知识库（报告 Markdown 含质量表/列统计/20 行预览，来源 `pipeline:<路径>`）与报告落盘（限 `data/reports/*.md`，走 WriteApprovalGate 含限定始终允许，范围外 pending）。
+- 定时模板 `data_pipeline_templates/install_data_pipeline_templates`：每日只读解析检查（schedule→enqueue_task→对话只读路由）+ 队列空闲提醒，显式安装、幂等不覆盖；自动 ETL 加载不走自动化，人工运行 CLI。CLI `py tools\data_pipeline.py quality|run|templates`（UTF-8，拒绝退出码 2）；手册/quickstart 已同步。不启动 Listener/SCM、不发真实请求。
