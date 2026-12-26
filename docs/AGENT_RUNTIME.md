@@ -276,3 +276,17 @@
 - 文档一致性校验 `check_docs`：手册覆盖的 24 个工具命令必须真实存在、手册引用的所有 `tools\*.py` 无漂移、pyproject/README 版本与 `__version__` 一致、CHANGELOG 更新到整合验收基线。README/CHANGELOG 基线更新为整合验收前 Windows 1657/1657；手册/quickstart 命令目录同步 acceptance。过期 TODO/FIXME 盘点：src/tools/docs 无残留。
 - 清理残留：staging `data/` 生成物（tasks.json/memory.sqlite3/approvals.sqlite3 等测试痕迹）已清理，验收默认隔离不再产生此类残留。
 - 安全边界不变：不启动 Listener/SCM、不发真实请求、不读凭据值、写走审批门；生产服务/真实模型/实盘仍须 Cameron 单独批准。
+
+## v0.3 第一轮：Ollama 本地大模型接入准备（2026-12-26，零成本）
+- 新增 `ollama_local` 模块：本地模型传输层仅回环硬校验 `http://127.0.0.1:11434/v1`（拒绝 localhost/::1/0.0.0.0/局域网/公网/其他端口/带凭据 URL），真实传输禁环境代理、拒重定向、响应字节/超时/输入字符/输出 token 与字符全部有界，畸形响应 fail-closed 不回显原文。OpenAI 兼容 `/chat/completions` 形态，usage 映射 input/output token。
+- **默认禁用**：`transport_enabled=False` 时 generate/probe 不连接（回环也不连）；只有显式构造/CLI `--enable-local` 才连本机 Ollama。配置层 transport 硬禁用口径不变（config 改 true 仍被 model_routing 拒绝），远程付费模型仍须 Cameron 单独批准。
+- 能力探测与降级：`OllamaLocalProvider.probe()` 未启用返回 reachable=None+降级 Mock；启用后 GET 回环 `/models` 判可达/模型是否已拉取（llama3.1 匹配 :latest 等标签），不可达/未拉取/列表畸形一律优雅降级 Mock 并如实报告原因。`ollama_status_report` 状态报告零 API 费用标注。
+- 规划器可选接入：`LocalModelPlanner` 与 MockPlanner 同签名可注入 CompositeAgentService；模型只建议步骤/验收文本，经 PLAN_SCHEMA+数量/长度上限校验与有界修复重试后仅标注到既有 DAG（执行节点验收、汇总标题），DAG 结构/执行工具/能力/审计节点平台固定，模型输出永不构成授权、永不换工具；未启用/不可达/输出不合格自动回退 MockPlanner 并记录 `last_source/last_reason`。
+- CLI `py tools\model.py ollama-status|ollama-plan [--enable-local] [--model 名] [--json]`（UTF-8）；手册同步。测试 Mock transport 全覆盖，绝不发真实请求；不启动 Listener/SCM。
+
+## v0.3 第二轮：语音与多模态准备（2026-12-26，零成本、本地）
+- 新增 `multimodal` 模块（只做理解与呈现准备，不接真实语音/OCR 服务）：语音指令解析 `parse_voice_command` 把外部 ASR 转写文本清洗唤醒词（轩哥/小轩）/语气词/常见同音误识（巡监→巡检等，引号内字面量不改写）后复用 NLU+`route_task` 路由，启发式置信度透明标注；写/交易（plan-only）/报告意图在语音通道一律 `needs_confirmation`，听不清/太短反问澄清不执行，语音永不构成授权。
+- TTS 播报稿 `build_speech_script`：任务结果/健康状态改写为朗读稿（去 Markdown/代码块/表格/链接/文件路径/审计 ID/长哈希，百分比口语化，分段+停顿毫秒提示，超长截断并提示看屏幕）；只生成文本，不合成语音、不调用 TTS 服务。
+- 图片/截图理解准备：纯标准库元数据解析 `parse_image_metadata/parse_image_file`（PNG/JPEG/GIF/WebP/BMP 魔数判定、尺寸/位深/色彩/动图/透明，PNG 文本块只报键名不回显值，EXIF 只标记存在不解析 GPS 等隐私字段；10MB/20000px 上限，截断/畸形拒绝；文件版项目路径围栏+符号链接拒绝+扩展名与魔数一致）。不解码像素。
+- 本地 OCR 骨架：`OcrConfig` **默认禁用**（disabled 时引擎零调用），启用须显式配置且注入本地引擎 callable（`extract_image_text`），无引擎报 unavailable、引擎故障降级 failed、输出有界截断；本模块不启动子进程、不联网、不下载模型。Mock 引擎仅供测试/演示。
+- 多模态路由 `route_multimodal` 统一 text/voice/image 安全口径：图片 OCR 未启用只报 `metadata_only` 不臆测内容；OCR 文本（不可信输入）再经 `route_task` 判定，截图写「删除文件」同样命中写拦截。CLI `py tools\multimodal.py status|voice|speak|image [--ocr|--enable-mock-ocr]`（UTF-8，拒绝退出码 2）；手册/quickstart/验收工具清单已同步。不启动 Listener/SCM、不发真实请求。

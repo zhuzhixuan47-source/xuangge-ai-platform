@@ -358,11 +358,31 @@ py tools\data_pipeline.py templates --install        # 定时只读检查规则
 py tools\model.py status          # provider/路由/预算/key 存在性（不发请求）
 py tools\model.py estimate --task-type planning --text "巡检项目"
 py tools\model.py route-test      # Mock 故障注入验证路由切换
+py tools\model.py ollama-status   # 本地模型状态（默认不连接，降级 Mock）
+py tools\model.py ollama-plan --goal "巡检项目"  # 本地模型规划（默认 Mock）
+py tools\multimodal.py status     # 语音/多模态状态（OCR 默认禁用）
+py tools\multimodal.py voice "轩哥，巡检一下项目"  # 语音转写解析
+py tools\multimodal.py speak --status completed --summary "巡检完成"
+py tools\multimodal.py image data\imports\shot.png  # 图片元数据
 ```
 
 - 真实模型接入已备好多 provider 配置、任务路由、故障切换、成本预估与
-  预算门、Prompt 模板、结构化输出校验；但**传输层硬禁用**，开启需要
+  预算门、Prompt 模板、结构化输出校验；但**远程传输层硬禁用**，开启需要
   你单独批准 + 设置环境变量 key（永不在聊天里发 key）。
+- 本地大模型（Ollama，零 API 费用）：传输层仅允许本机
+  `127.0.0.1:11434` 回环，**默认禁用、连回环也不连**，规划自动降级
+  Mock；显式加 `--enable-local` 才连接你电脑上的 Ollama 探测/规划
+  （需先自行安装 Ollama 并拉取模型，如 `ollama pull llama3.1`）。
+  本地模型只建议计划步骤，输出经结构校验后仅作标注，永不构成授权、
+  不能换工具或绕过审批门；无 Ollama 时优雅降级 Mock。
+- 语音与多模态（本地准备层）：语音只解析外部 ASR 转写文本
+  （唤醒词/语气词/同音误识清洗后走同一路由，写/交易/报告需
+  二次确认，不录音、不接语音服务）；`speak` 只生成 TTS 播报稿
+  （去代码/链接/路径/审计 ID，分段停顿，不合成语音）；图片只
+  解析元数据（PNG/JPEG/GIF/WebP/BMP 格式尺寸，不解码像素、
+  不回显 EXIF 隐私与文本块值）；本地 OCR 仅骨架且**默认禁用**，
+  启用须注入本地引擎（不联网、不下载模型），截图文字经同一
+  安全门判定，永不构成授权。
 - OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
   策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
   风险限额、熔断开关，永不开启提币权限）。
@@ -403,7 +423,8 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 平台状态 | `py tools\platform_status.py` |
 | 一键自检 | `py tools\doctor.py [--json\|--strict]` |
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
-| 模型状态 | `py tools\model.py status\|estimate\|route-test` |
+| 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan` |
+| 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
 | 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |

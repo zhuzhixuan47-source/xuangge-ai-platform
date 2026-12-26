@@ -6,10 +6,14 @@
   py tools\\model.py estimate --task-type planning --text "任务文本"
   py tools\\model.py estimate --input-tokens 8000 --max-output-tokens 1024
   py tools\\model.py route-test --task-type review --fail meta
+  py tools\\model.py ollama-status [--enable-local] [--json]
+  py tools\\model.py ollama-plan --goal "巡检项目" [--enable-local] [--json]
 
-transport 在配置层硬禁用：本 CLI 不发任何真实请求，route-test 用
+transport 在配置层硬禁用：本 CLI 不发外部真实请求，route-test 用
 Mock caller 验证故障切换；estimate 做调用前 token 估算与预算检查，
 超限/价格未知退出码 2。API key 只报环境变量存在性，绝不打印值。
+Ollama 本地模型默认禁用（连回环也不连、规划降级 Mock）；只有显式
+--enable-local 才连接本机 127.0.0.1:11434，零 API 费用。
 """
 from __future__ import annotations
 
@@ -27,6 +31,8 @@ from xg_platform.model_provider import ModelResponse  # noqa: E402
 from xg_platform.model_routing import (  # noqa: E402
     ModelConfigError, ModelRouter, NoRouteError, check_budget,
     estimate_cost, estimate_tokens, load_model_config)
+from xg_platform.ollama_local import (  # noqa: E402
+    build_local_planner, ollama_status_report)
 from xg_platform.openai_compatible_provider import (  # noqa: E402
     ProviderCallError)
 
@@ -179,6 +185,54 @@ def _cmd_route_test(router: ModelRouter, args) -> int:
     return 0
 
 
+def _cmd_ollama_status(args) -> int:
+    report = ollama_status_report(
+        transport_enabled=args.enable_local, model=args.model)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    probe = report["probe"]
+    print(f"Ollama 本地模型：{report['model']} @ {report['endpoint']}"
+          f"（本地运行，零 API 费用）")
+    print(f"传输启用={report['transport_enabled']}"
+          f"（默认禁用，连回环也不连）")
+    if probe["reachable"] is None:
+        print("探测：未连接（未显式 --enable-local）")
+    else:
+        print(f"探测：可达={probe['reachable']} "
+              f"模型可用={probe['model_available']} "
+              f"本地模型={','.join(probe['models']) or '无'}")
+    print(f"降级 Mock={probe['degraded_to_mock']}"
+          + (f"；{probe['reason']}" if probe["reason"] else ""))
+    return 0
+
+
+def _cmd_ollama_plan(args) -> int:
+    planner = build_local_planner(
+        transport_enabled=args.enable_local, model=args.model)
+    nodes = planner.decompose(
+        goal=args.goal, tool_id="project.list_directory", arguments={})
+    payload = {
+        "goal": args.goal,
+        "planner_source": planner.last_source,
+        "reason": planner.last_reason,
+        "plan": planner.last_plan,
+        "nodes": [{"id": n.node_id, "title": n.title,
+                   "agent": n.agent_id, "capability": n.capability,
+                   "tool": n.tool_id,
+                   "acceptance": list(n.acceptance)} for n in nodes],
+        "note": "模型输出仅为建议，永不构成授权；执行工具由平台固定",
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"规划来源：{payload['planner_source']}（{payload['reason']}）")
+    for node in payload["nodes"]:
+        print(f"- {node['id']}: {node['title']}")
+    print(payload["note"])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -209,6 +263,23 @@ def main(argv: list[str] | None = None) -> int:
                               help="注入 Mock 故障的 provider id，可重复")
     route_parser.add_argument("--max-output-tokens", type=int, default=256)
     route_parser.add_argument("--json", action="store_true")
+    ollama_status_parser = sub.add_parser(
+        "ollama-status",
+        help="Ollama 本地模型状态（默认不连接，--enable-local 才探测回环）")
+    ollama_status_parser.add_argument(
+        "--enable-local", action="store_true",
+        help="显式启用：仅连接本机 127.0.0.1:11434 探测")
+    ollama_status_parser.add_argument("--model", default="llama3.1")
+    ollama_status_parser.add_argument("--json", action="store_true")
+    ollama_plan_parser = sub.add_parser(
+        "ollama-plan",
+        help="本地模型规划（默认降级 Mock，--enable-local 才用本地模型）")
+    ollama_plan_parser.add_argument("--goal", default="巡检项目")
+    ollama_plan_parser.add_argument(
+        "--enable-local", action="store_true",
+        help="显式启用：仅连接本机 127.0.0.1:11434")
+    ollama_plan_parser.add_argument("--model", default="llama3.1")
+    ollama_plan_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         config = load_model_config(args.config)
@@ -220,6 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(router, args.json)
     if args.command == "estimate":
         return _cmd_estimate(router, args)
+    if args.command == "ollama-status":
+        return _cmd_ollama_status(args)
+    if args.command == "ollama-plan":
+        return _cmd_ollama_plan(args)
     return _cmd_route_test(router, args)
 
 
