@@ -1,0 +1,54 @@
+{
+  "name": "log_troubleshooting",
+  "title": "日志排查",
+  "category": "运维巡检",
+  "version": "1.0.0",
+  "rating": 4.7,
+  "description": "只读定位日志文件并搜索错误关键词，汇总排查线索，结论经审计员复核，不改任何文件。",
+  "triggers": [
+    "日志排查",
+    "排查日志",
+    "查日志",
+    "日志分析"
+  ],
+  "capabilities": [
+    "project.read",
+    "memory.read",
+    "task.summarize",
+    "task.review"
+  ],
+  "parameters": {
+    "path": "docs",
+    "query": "ERROR"
+  },
+  "steps": [
+    {
+      "title": "定位日志文件",
+      "tool_id": "project.search_files",
+      "arguments": {
+        "pattern": "*.log",
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "搜索错误关键词",
+      "tool_id": "project.grep_files",
+      "arguments": {
+        "query": "{query}",
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "查看 Git 状态",
+      "tool_id": "project.git_status",
+      "arguments": {
+        "path": ""
+      }
+    }
+  ],
+  "acceptance": [
+    "日志文件清单与错误搜索产出齐全",
+    "只读排查不改文件",
+    "审计员复核 PASS"
+  ]
+}

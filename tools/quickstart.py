@@ -41,7 +41,7 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     )),
     ("日常使用", (
         ("py tools\\agent_chat.py 查看项目结构", "一次性自然语言任务"),
-        ("py tools\\skills.py list", "技能列表（巡检/代码审查/文档摘要）"),
+        ("py tools\\skills.py catalog", "技能目录（八个内置，分类/版本/评分）"),
         ("py tools\\goals.py list", "自主目标列表"),
         ("py tools\\queue.py list", "任务队列（排队/优先级/结果）"),
         ("py tools\\rules.py list", "自动化规则（事件→受控动作）"),

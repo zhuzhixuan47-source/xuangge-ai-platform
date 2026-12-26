@@ -272,15 +272,17 @@ def collect_goals(data_dir: Path) -> dict:
     return {"goals": rows, "available": True, "counts": counts}
 
 
-def collect_skills(skills_dir: Path | None = None) -> dict:
-    """Skill packages for the dashboard; invalid packs degrade to note."""
+def collect_skills(skills_dir: Path | None = None,
+                   data_dir: Path | None = None) -> dict:
+    """Skill packages + enable state; invalid packs degrade to note."""
     try:
-        from xg_platform.skills import load_skills
-        skills = load_skills(skills_dir)
+        from xg_platform.skills import collect_skill_rows
+        return collect_skill_rows(
+            skills_dir, data_dir=Path(data_dir) if data_dir
+            else ROOT / "data")
     except Exception as exc:  # invalid pack: show, never crash
-        return {"skills": [], "error": type(exc).__name__}
-    return {"skills": [s.to_dict() for s in sorted(
-        skills.values(), key=lambda item: item.name)], "error": None}
+        return {"skills": [], "enabled_count": 0,
+                "error": type(exc).__name__}
 
 
 def collect_plugins_section(data_dir: Path) -> dict:
@@ -472,7 +474,7 @@ def collect_dashboard(data_dir: Path | None = None,
         "reports": collect_reports(data_dir),
         "backups": collect_backups_section(data_dir),
         "benchmark": collect_benchmark_section(data_dir),
-        "skills": collect_skills(),
+        "skills": collect_skills(data_dir=data_dir),
         "plugins": collect_plugins_section(data_dir),
         "queue": collect_queue_section(data_dir),
         "rules": collect_rules_section(data_dir),
@@ -1011,13 +1013,21 @@ def _skills_section(skills_data: dict) -> str:
     rows = "".join(
         "<tr>"
         f"<td>{_esc(s['title'])}<br><code>{_esc(s['name'])}</code></td>"
+        f"<td>{_esc(s.get('category') or '通用')}</td>"
+        f"<td>v{_esc(s.get('version') or '1.0.0')}</td>"
+        f"<td>{_esc(s.get('rating') if s.get('rating') is not None else '-')}</td>"
+        f"<td>{'已启用' if s.get('enabled') else '未启用'}</td>"
         f"<td>{_esc(s['description'])}</td>"
         f"<td>{_esc('/'.join(s['triggers']))}</td>"
-        f"<td>{_len(s['steps'])} 步</td>"
-        f"<td>{_esc(', '.join(s['capabilities']))}</td></tr>"
+        f"<td>{_len(s['steps'])} 步</td></tr>"
         for s in skills)
-    return (head + '<div class="tablewrap"><table><tr><th>技能</th>'
-            "<th>描述</th><th>触发词</th><th>步骤</th><th>能力</th></tr>"
+    intro = ('<p class="empty">本地技能目录 skills/catalog.json'
+             '（分类/版本/评分）；内置默认启用，'
+             '<code>py tools\\skills.py install-local &lt;包&gt;</code> '
+             '新装默认禁用，<code>enable</code> 显式启用后才执行。</p>')
+    return (head + intro + '<div class="tablewrap"><table><tr><th>技能</th>'
+            "<th>分类</th><th>版本</th><th>评分</th><th>状态</th>"
+            "<th>描述</th><th>触发词</th><th>步骤</th></tr>"
             + rows + "</table></div></section>")
 
 

@@ -38,7 +38,10 @@ class SkillValidationTests(unittest.TestCase):
         skills = load_skills()
         self.assertEqual(
             set(skills),
-            {"project_inspection", "code_review", "document_summary"})
+            {"project_inspection", "code_review", "document_summary",
+             "log_troubleshooting", "config_audit",
+             "data_quality_check", "weekly_report",
+             "dependency_health_check"})
         for skill in skills.values():
             self.assertTrue(skill.acceptance)
             self.assertIn("project.read", skill.capabilities)

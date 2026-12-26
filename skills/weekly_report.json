@@ -1,0 +1,52 @@
+{
+  "name": "weekly_report",
+  "title": "周报生成",
+  "category": "文档处理",
+  "version": "1.0.0",
+  "rating": 4.6,
+  "description": "只读汇总进度文档、Git 状态与项目说明，生成周报要点（不写文件），经审计员复核后沉淀记忆。",
+  "triggers": [
+    "周报",
+    "生成周报",
+    "本周总结",
+    "周总结"
+  ],
+  "capabilities": [
+    "project.read",
+    "memory.read",
+    "task.summarize",
+    "task.review"
+  ],
+  "parameters": {
+    "path": "docs"
+  },
+  "steps": [
+    {
+      "title": "列出进度文档",
+      "tool_id": "project.search_files",
+      "arguments": {
+        "pattern": "*PROGRESS*.md",
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "查看 Git 状态",
+      "tool_id": "project.git_status",
+      "arguments": {
+        "path": ""
+      }
+    },
+    {
+      "title": "读取项目说明",
+      "tool_id": "project.read_text",
+      "arguments": {
+        "path": "README.md"
+      }
+    }
+  ],
+  "acceptance": [
+    "进度文档清单与 Git 状态产出齐全",
+    "周报要点基于真实产出不编造",
+    "审计员复核 PASS"
+  ]
+}

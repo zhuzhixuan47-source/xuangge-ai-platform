@@ -1,0 +1,53 @@
+{
+  "name": "data_quality_check",
+  "title": "数据质量检查",
+  "category": "数据分析",
+  "version": "1.0.0",
+  "rating": 4.4,
+  "description": "只读检查数据文件清单并解析目标文档结构（类型/缺失/异常线索），结论经审计员复核。",
+  "triggers": [
+    "数据质量",
+    "质量检查",
+    "检查数据",
+    "数据检查"
+  ],
+  "capabilities": [
+    "project.read",
+    "memory.read",
+    "task.summarize",
+    "task.review"
+  ],
+  "parameters": {
+    "path": "docs/PLATFORM_FIXTURE.md",
+    "dir": "docs"
+  },
+  "steps": [
+    {
+      "title": "列出数据文件",
+      "tool_id": "project.search_files",
+      "arguments": {
+        "pattern": "*.csv",
+        "path": "{dir}"
+      }
+    },
+    {
+      "title": "解析目标文档结构",
+      "tool_id": "doc.parse",
+      "arguments": {
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "查看 Git 状态",
+      "tool_id": "project.git_status",
+      "arguments": {
+        "path": ""
+      }
+    }
+  ],
+  "acceptance": [
+    "数据文件清单与文档结构产出齐全",
+    "只读检查不改数据",
+    "审计员复核 PASS"
+  ]
+}

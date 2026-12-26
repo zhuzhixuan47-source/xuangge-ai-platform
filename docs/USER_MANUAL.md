@@ -78,14 +78,26 @@ py tools\dashboard.py             # 生成 data\dashboard.html
 技能是预置的多步只读流程，触发词命中自动执行：
 
 ```powershell
-py tools\skills.py list                       # 看有哪些技能
+py tools\skills.py list                       # 看有哪些技能+启用状态
 py tools\skills.py show project_inspection    # 看技能详情
 py tools\skills.py run project_inspection     # 直接跑项目巡检
+py tools\skills.py catalog                    # 技能目录（分类/版本/评分）
+py tools\skills.py search 巡检                 # 目录检索
+py tools\skills.py install-local <包.json>     # 本地包校验后入库
+py tools\skills.py enable <名称>               # 显式启用新装技能
+py tools\skills.py disable <名称>              # 禁用技能
 ```
 
-内置三个：`project_inspection` 项目巡检报告、`code_review` 代码审查（只读）、
-`document_summary` 文档摘要。对话里说「做一次项目巡检」也会触发。
-技能只能声明只读能力，写/交易能力在加载时就被拒绝。
+内置八个：`project_inspection` 项目巡检报告、`code_review` 代码审查（只读）、
+`document_summary` 文档摘要、`log_troubleshooting` 日志排查、
+`config_audit` 配置审计、`data_quality_check` 数据质量检查、
+`weekly_report` 周报生成、`dependency_health_check` 依赖健康检查。
+对话里说「做一次项目巡检」「生成周报」也会触发。
+技能目录在 `skills/catalog.json`（分类/版本/评分索引，与已装技能
+严格交叉校验，漂移报错）。技能只能声明只读能力，写/交易能力在
+加载与安装时就被拒绝。**启用门**：内置技能默认启用；
+`install-local` 新装技能默认禁用，`enable` 显式启用后才可触发/执行，
+未启用时对话会拦截并提示启用命令；状态存 `data/skill_state.json`。
 
 ### 多智能体协作（collaboration）
 
@@ -297,7 +309,7 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 对话下任务 | `py tools\agent_chat.py [任务]` |
 | Web 控制台 | `py tools\console.py` |
 | 仪表盘 | `py tools\dashboard.py` → 打开 `data\dashboard.html` |
-| 技能 | `py tools\skills.py list\|show\|run` |
+| 技能 | `py tools\skills.py list\|show\|run\|catalog\|search\|install-local\|enable\|disable` |
 | 多智能体协作 | `py tools\collaboration.py roles\|route\|pipeline\|memory` |
 | 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover` |
 | 任务队列 | `py tools\queue.py submit\|list\|status\|cancel\|tick` |

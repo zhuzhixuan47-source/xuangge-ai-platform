@@ -1,7 +1,7 @@
 """平台数据备份 / 恢复演练 / 数据清理（零成本、离线）。
 
 一键备份：data/ 关键库（*.sqlite3 一致性快照、tasks.json、
-paper_trading/*.json、plugin_state.json）+ config/*.json +
+paper_trading/*.json、plugin_state.json、skill_state.json）+ config/*.json +
 skills/*.json + plugins/*.json + pipelines/*.json 打包 zip，
 带清单（manifest.json：逐文件 sha256/大小/类型）与哈希校验，
 保留最近 N 份轮转。密钥类文件（.env*、*secret*、*token*、*.key、
@@ -153,6 +153,8 @@ def collect_backup_sources(root: Path) -> list[tuple[Path, str, str]]:
         consider(data_dir / "tasks.json", "data/tasks.json", "json")
         consider(data_dir / "plugin_state.json",
                  "data/plugin_state.json", "json")
+        consider(data_dir / "skill_state.json",
+                 "data/skill_state.json", "json")
         paper = data_dir / "paper_trading"
         if paper.is_dir():
             for path in sorted(paper.glob("*.json")):

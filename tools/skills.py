@@ -1,11 +1,17 @@
-"""技能管理 CLI：list / show / run（本地只读执行，零成本）。
+"""技能管理 CLI：list/show/run + 本地技能市场雏形（零成本）。
 
 用法：
-  py tools/skills.py list
+  py tools/skills.py list                     # 技能+启用状态
   py tools/skills.py show project_inspection
   py tools/skills.py run document_summary --param path=README.md
-run 走 AgentChatService 复合任务服务（分解/审计/记忆），不启动
-Listener/SCM，不发真实请求。
+  py tools/skills.py catalog                  # 目录（分类/版本/评分）
+  py tools/skills.py search 巡检               # 目录检索
+  py tools/skills.py install-local <包.json>   # 校验后入库（默认禁用）
+  py tools/skills.py enable <名称>             # 显式启用新装技能
+  py tools/skills.py disable <名称>
+内置技能默认启用；install-local 新装技能默认禁用，enable 后才可
+匹配/执行。run 走 AgentChatService 复合任务服务（分解/审计/记忆），
+不启动 Listener/SCM，不发真实请求。
 """
 from __future__ import annotations
 
@@ -18,7 +24,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from xg_platform.skills import SkillError, load_skills  # noqa: E402
+from xg_platform.skills import (  # noqa: E402
+    SkillError, install_local_skill, load_catalog, load_skill_state,
+    load_skills, search_catalog, set_skill_enabled, skill_enabled,
+)
 
 
 def _parse_params(items: list[str]) -> dict[str, str]:
@@ -52,10 +61,60 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("name")
     run.add_argument("--param", action="append", default=[])
     run.add_argument("--goal", default="")
+    sub.add_parser("catalog")
+    search = sub.add_parser("search")
+    search.add_argument("query")
+    install = sub.add_parser("install-local")
+    install.add_argument("package")
+    for command in ("enable", "disable"):
+        item = sub.add_parser(command)
+        item.add_argument("name")
     args = parser.parse_args(argv)
+    skills_dir = Path(args.skills_dir) if args.skills_dir else None
+    data_dir = Path(args.data_dir) if args.data_dir else ROOT / "data"
     try:
-        skills = load_skills(
-            Path(args.skills_dir) if args.skills_dir else None)
+        if args.command == "catalog":
+            entries = load_catalog(skills_dir)
+            if not entries:
+                print("技能目录为空。")
+                return 0
+            state = load_skill_state(data_dir)
+            print(f"技能目录 {len(entries)} 个（本地市场雏形）：")
+            for entry in entries:
+                mark = "已启用" if skill_enabled(entry.name, state) \
+                    else "未启用"
+                origin = "内置" if entry.builtin else "本地安装"
+                print(f"{entry.name}\t{entry.title}\t[{entry.category}]"
+                      f"\tv{entry.version}\t评分 {entry.rating:.1f}"
+                      f"\t{origin}\t{mark}")
+            return 0
+        if args.command == "search":
+            hits = search_catalog(args.query, load_catalog(skills_dir))
+            if not hits:
+                print(f"目录中无匹配「{args.query}」的技能。")
+                return 0
+            for entry in hits:
+                print(f"{entry.name}\t{entry.title}\t[{entry.category}]"
+                      f"\tv{entry.version}\t评分 {entry.rating:.1f}"
+                      f"\t{entry.description}")
+            return 0
+        if args.command == "install-local":
+            skill = install_local_skill(
+                Path(args.package), skills_dir=skills_dir,
+                data_dir=data_dir)
+            print(f"技能「{skill.title}」({skill.name}) 已校验入库"
+                  f"（{skill.category} v{skill.version}），默认禁用；"
+                  f"显式启用：py tools\\skills.py enable {skill.name}")
+            return 0
+        if args.command in ("enable", "disable"):
+            skill = set_skill_enabled(
+                args.name, args.command == "enable",
+                skills_dir=skills_dir, data_dir=data_dir)
+            state_text = "已启用" if args.command == "enable" else "已禁用"
+            print(f"技能「{skill.title}」({skill.name}) {state_text}。")
+            return 0
+        skills = load_skills(skills_dir)
+        state = load_skill_state(data_dir)
     except SkillError as exc:
         print(f"技能包校验失败：{exc}")
         return 2
@@ -64,23 +123,30 @@ def main(argv: list[str] | None = None) -> int:
             print("暂无技能（skills/ 目录为空）。")
             return 0
         for skill in sorted(skills.values(), key=lambda s: s.name):
-            print(f"{skill.name}\t{skill.title}\t"
-                  f"{len(skill.steps)} 步\t触发："
-                  f"{'/'.join(skill.triggers)}")
+            mark = "已启用" if skill_enabled(skill.name, state) \
+                else "未启用"
+            print(f"{skill.name}\t{skill.title}\t[{skill.category}]"
+                  f"\tv{skill.version}\t{mark}\t{len(skill.steps)} 步"
+                  f"\t触发：{'/'.join(skill.triggers)}")
         return 0
     skill = skills.get(args.name)
     if skill is None:
         print(f"未知技能 {args.name!r}，用 list 查看。")
         return 2
     if args.command == "show":
-        print(json.dumps(skill.to_dict(), ensure_ascii=False, indent=2))
+        payload = skill.to_dict()
+        payload["enabled"] = skill_enabled(skill.name, state)
+        payload["builtin"] = skill.name not in state["installed"]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
-    # run
+    # run：启用门——未启用技能不执行
+    if not skill_enabled(skill.name, state):
+        print(f"技能「{skill.title}」({skill.name}) 未启用，不执行。"
+              f"显式启用：py tools\\skills.py enable {skill.name}")
+        return 2
     from xg_platform.agent_chat import AgentChatService
     service = AgentChatService(
-        root=ROOT,
-        data_dir=Path(args.data_dir) if args.data_dir
-        else ROOT / "data",
+        root=ROOT, data_dir=data_dir,
         registry_path=ROOT / "config" / "agents.json")
     if not service.session_executor_enabled:
         print("engineering 只读执行器未启用，技能不执行。")

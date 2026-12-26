@@ -160,15 +160,12 @@ def collect_overview(root: Path | None = None,
     from .observability import collect_alerts, collect_health
     from .plugins import collect_plugins
     from .scheduler_setup import collect_scheduler_health
-    from .skills import load_skills
+    from .skills import collect_skill_rows
     from .task_queue import collect_queue
     from .visualization import collect_visualization
 
     def _skills():
-        skills = load_skills(root / "skills")
-        return {"skills": [s.to_dict() for s in sorted(
-            skills.values(), key=lambda item: item.name)],
-            "error": None}
+        return collect_skill_rows(root / "skills", data_dir=data_dir)
 
     state_db = data_dir / "agent_state.sqlite3"
     tasks = _ro_query(
@@ -1030,11 +1027,12 @@ document.getElementById('memory').innerHTML=table(['记忆','重要性','时间'
 return '<tr><td>'+esc(String(m.content||'').slice(0,160))+
 '</td><td>'+esc(m.importance)+'</td><td>'+esc(m.created_at)+
 '</td></tr>';}));
-document.getElementById('skills').innerHTML=table(['技能','触发词','能力'],
+document.getElementById('skills').innerHTML=table(['技能','分类','版本','评分','状态','触发词'],
 (((d.skills||{}).skills)||[]).map(function(s){
-return '<tr><td>'+esc(s.title||s.name)+'</td><td>'+
-esc((Array.isArray(s.triggers)?s.triggers:[]).join('、'))+'</td><td>'+
-esc((Array.isArray(s.capabilities)?s.capabilities:[]).join('、'))+'</td></tr>';}));
+return '<tr><td>'+esc(s.title||s.name)+'</td><td>'+esc(s.category||'通用')+
+'</td><td>v'+esc(s.version||'1.0.0')+'</td><td>'+esc(s.rating)+'</td><td>'+
+(s.enabled?'<span class="ok">已启用</span>':'未启用')+'</td><td>'+
+esc((Array.isArray(s.triggers)?s.triggers:[]).join('、'))+'</td></tr>';}));
 document.getElementById('plugins').innerHTML=table(['插件','版本','状态','工具'],
 (((d.plugins||{}).plugins)||[]).map(function(p){
 return '<tr><td>'+esc(p.title||p.name)+'</td><td>'+esc(p.version)+

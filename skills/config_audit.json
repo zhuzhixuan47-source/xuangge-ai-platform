@@ -1,0 +1,52 @@
+{
+  "name": "config_audit",
+  "title": "配置审计",
+  "category": "安全审计",
+  "version": "1.0.0",
+  "rating": 4.7,
+  "description": "只读审计 config/ 配置清单、开关状态与智能体注册表，标记异常配置，结论经审计员复核。",
+  "triggers": [
+    "配置审计",
+    "审计配置",
+    "检查配置",
+    "配置检查"
+  ],
+  "capabilities": [
+    "project.read",
+    "memory.read",
+    "task.summarize",
+    "task.review"
+  ],
+  "parameters": {
+    "path": "config"
+  },
+  "steps": [
+    {
+      "title": "列出配置文件",
+      "tool_id": "project.list_directory",
+      "arguments": {
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "搜索开关状态",
+      "tool_id": "project.grep_files",
+      "arguments": {
+        "query": "enabled",
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "解析智能体注册表",
+      "tool_id": "doc.parse",
+      "arguments": {
+        "path": "config/agents.json"
+      }
+    }
+  ],
+  "acceptance": [
+    "配置清单与开关搜索产出齐全",
+    "注册表结构解析产出齐全",
+    "审计员复核 PASS"
+  ]
+}

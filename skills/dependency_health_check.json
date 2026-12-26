@@ -1,0 +1,49 @@
+{
+  "name": "dependency_health_check",
+  "title": "依赖健康检查",
+  "category": "代码质量",
+  "version": "1.0.0",
+  "rating": 4.5,
+  "description": "只读检查依赖声明文件与项目元数据，标记缺失/过时线索，结论经审计员复核，不安装任何包。",
+  "triggers": [
+    "依赖检查",
+    "依赖健康",
+    "检查依赖",
+    "依赖审计"
+  ],
+  "capabilities": [
+    "project.read",
+    "memory.read",
+    "task.summarize",
+    "task.review"
+  ],
+  "parameters": {
+    "path": ""
+  },
+  "steps": [
+    {
+      "title": "查看根目录依赖文件",
+      "tool_id": "project.list_directory",
+      "arguments": {
+        "path": "{path}"
+      }
+    },
+    {
+      "title": "读取项目元数据",
+      "tool_id": "project.read_text",
+      "arguments": {
+        "path": "pyproject.toml"
+      }
+    },
+    {
+      "title": "查看系统信息",
+      "tool_id": "project.system_info",
+      "arguments": {}
+    }
+  ],
+  "acceptance": [
+    "依赖声明清单与项目元数据产出齐全",
+    "只读检查不安装包",
+    "审计员复核 PASS"
+  ]
+}

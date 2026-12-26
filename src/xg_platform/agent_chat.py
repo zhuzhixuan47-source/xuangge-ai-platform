@@ -52,7 +52,10 @@ from .readonly_agent_loop import (
     ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
 )
 from .registry import load_registry
-from .skills import SkillError, SkillRunner, load_skills, match_skill
+from .skills import (
+    SkillError, SkillRunner, load_skill_state, load_skills, match_skill,
+    skill_enabled,
+)
 from .specialist_collaboration import (
     CollaborationError, CollaborationPipeline, load_pipeline_template)
 from .task_queue import QueuedTask, TaskQueue
@@ -491,9 +494,21 @@ class AgentChatService:
             self.data_dir / "agent_state.sqlite3",
             root=self.root, data_dir=self.data_dir)
         try:
-            self.skills = load_skills(self.root / "skills")
+            self.all_skills = load_skills(self.root / "skills")
+            skill_state = load_skill_state(self.data_dir)
         except SkillError:
-            self.skills = {}  # 坏技能包不拖垮对话入口，CLI 校验报错
+            # 坏技能包/坏启用状态不拖垮对话入口，fail-closed 全禁用，
+            # CLI 校验报错。内置默认启用，新装技能须显式 enable。
+            self.all_skills = {}
+            skill_state = {"installed": frozenset(),
+                           "enabled": frozenset(),
+                           "disabled": frozenset()}
+        self.skills = {name: skill
+                       for name, skill in self.all_skills.items()
+                       if skill_enabled(name, skill_state)}
+        self.disabled_skills = {
+            name: skill for name, skill in self.all_skills.items()
+            if name not in self.skills}
         self.skill_runner = SkillRunner(
             self.composite, improvement=self.improvement)
         # 多智能体协作：专长路由 + 研究→执行→审计流水线；模板
@@ -809,6 +824,21 @@ class AgentChatService:
         skill = match_skill(routed.goal, self.skills)
         if skill is not None:
             return self._run_skill(skill, routed, task_id, source)
+        disabled = match_skill(routed.goal, self.disabled_skills)
+        if disabled is not None:
+            summary = (f"匹配技能「{disabled.title}」({disabled.name}) "
+                       "但未启用，不执行。显式启用："
+                       f"py tools\\skills.py enable {disabled.name}")
+            self.tasks.record(
+                task_id=task_id, source=source, goal=routed.goal,
+                routed_agent=routed.routed_agent, executor_agent=None,
+                tool_id=f"skill:{disabled.name}",
+                status="blocked_not_enabled", verdict=None,
+                summary=summary)
+            return ChatReply(
+                task_id, "skill", "blocked_not_enabled",
+                routed.routed_agent, f"skill:{disabled.name}", None,
+                summary, "", None)
         result = self.composite.run_composite(
             task_id=task_id, goal=routed.goal,
             tool_id=routed.tool_id or "", arguments=routed.arguments,
@@ -1244,15 +1274,19 @@ class AgentChatService:
                     for i, hit in enumerate(hits, 1)))
 
     def _skills_text(self) -> str:
-        if not self.skills:
+        if not self.all_skills:
             return "暂无可用技能（skills/ 目录为空或校验未通过）。"
-        lines = [f"可用技能 {len(self.skills)} 个"
-                 "（说触发词即可执行，管理用 tools/skills.py）："]
-        for skill in sorted(self.skills.values(),
+        lines = [f"技能 {len(self.all_skills)} 个"
+                 f"（已启用 {len(self.skills)}，说触发词即可执行；"
+                 "目录/安装/启用管理用 tools/skills.py "
+                 "catalog|search|install-local|enable）："]
+        for skill in sorted(self.all_skills.values(),
                             key=lambda item: item.name):
+            mark = "已启用" if skill.name in self.skills else "未启用"
             lines.append(
-                f"- {skill.title}({skill.name})：{skill.description}"
-                f" 触发：{'/'.join(skill.triggers)}")
+                f"- {skill.title}({skill.name})[{skill.category} "
+                f"v{skill.version} 评分{skill.rating:.1f} {mark}]："
+                f"{skill.description} 触发：{'/'.join(skill.triggers)}")
         return "\n".join(lines)
 
     def _plugins_text(self) -> str:

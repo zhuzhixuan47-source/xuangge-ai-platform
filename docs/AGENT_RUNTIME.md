@@ -212,3 +212,11 @@
 ## 数据可视化深化（2026-12-26，零成本）
 - 新增 `visualization.collect_visualization` 只读聚合（仪表盘与控制台共用）：近 14 天按日完成量（完成/失败/其他堆叠）、全部历史任务成功率、工具调用分布（tool_audit 优先、agent_tasks 兜底，Top 8 + 其他）、近 7 天 × 24 小时活动热力（任务+工具调用）、记忆增长曲线（窗口前基线+每日新增累计）、首页迷你趋势数据。逐源降级：库缺失/损坏对应图表为空不编造；计数 Python 侧钳制、标签渲染层转义防存储型 XSS。
 - 仪表盘新增「数据图表 CHARTS」区（柱状/环形/横向条/热力/面积曲线，纯内联 SVG/CSS、零外部资源、CSP 不变）；控制台工作台同步图表卡，手机端首页运行状态下加近 14 天每日完成 sparkline。安全口径不变：控制台 token/CSRF/审计不变，不启动 Listener/SCM、不发真实请求。
+
+## 技能库扩充+本地技能市场雏形（2026-12-26，零成本）
+- 新增五个内置技能（只读工具组合+验收标准）：`log_troubleshooting` 日志排查、`config_audit` 配置审计、`data_quality_check` 数据质量检查、`weekly_report` 周报生成、`dependency_health_check` 依赖健康检查；连同原有巡检/代码审查/文档摘要共八个。技能定义新增可选元数据 `category`/`version`（MAJOR.MINOR.PATCH）/`rating`（0..5），严格校验，未知字段仍拒绝。
+- 技能目录 `skills/catalog.json`（保留名，不作技能包加载）：索引八个内置技能的分类/版本/评分/描述/触发词，`load_catalog` 与已装技能严格交叉校验（漏登/过期条目/元数据漂移直接报错）；`search_catalog` 按名称/标题/分类/描述/触发词检索。CLI `py tools\skills.py catalog|search <词>`。
+- 本地安装 `py tools\skills.py install-local <包.json>`：源文件拒符号链接/超大，`parse_skill` 全校验（能力白名单/只读工具/验收必填不变，写/交易越权拒绝不入库），同名拒绝覆盖，入库后自动维护 catalog 索引（新技能登记为非内置），失败回滚。
+- 技能启用门（解决 R2 B-05 残留）：状态持久化 `data/skill_state.json`（installed/enabled/disabled，损坏 fail-closed 全禁用，备份范围新增该文件）；内置技能默认启用，install-local 新装默认禁用，`py tools\skills.py enable|disable <名称>` 显式切换；未启用技能对话触发被拦截（blocked_not_enabled+启用提示）、CLI run 拒绝（退出码 2）。仪表盘/控制台技能区显示分类/版本/评分/启用状态。
+- 安全边界不变：不启动 Listener/SCM、不发真实请求、技能永不获得写/交易能力、执行仍走 ticket+审计+成本门。
+- Windows 实测修复：`weekly_report` 第 1 步原用 `*.md` 递归搜 `docs/`，真实项目含 `docs/audit_inputs/` 时命中超 `search_files` 200 条上限整步失败；模式收窄为 `*PROGRESS*.md`（进度文档），上限不放宽。新增回归测试断言内置技能默认 search 模式命中远离上限（<150），防再次变宽。

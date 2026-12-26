@@ -5,12 +5,20 @@
 工具必须是只读 allowlist、验收标准必填——技能包不能借机获得写/
 交易/外部能力。执行走 CompositeAgentService（分解/审计/记忆），
 每步仍经 ticket+审计+成本门控；真实模型接入后只替换匹配理解层。
+
+技能市场雏形（本地）：skills/catalog.json 索引（分类/版本/评分，
+与已装技能严格交叉校验）；tools/skills.py catalog|search|
+install-local 本地包校验后入库。启用门：内置技能默认启用，
+install-local 新装技能默认禁用，须显式 enable 才可匹配/执行
+（状态持久化 data/skill_state.json，损坏 fail-closed 全禁用）。
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +38,13 @@ MAX_PLACEHOLDERS_PER_VALUE = 16
 MAX_PLACEHOLDERS_TOTAL = 64
 MAX_RENDERED_VALUE_CHARS = 4000
 MAX_RENDERED_TOTAL_CHARS = 8000
+CATALOG_FILENAME = "catalog.json"     # 保留名：索引文件，不是技能包
+STATE_FILENAME = "skill_state.json"   # data/ 下启用状态
+MAX_CATALOG_BYTES = 256 * 1024
+MAX_STATE_BYTES = 64 * 1024
+MAX_CATALOG_ENTRIES = 256
+MAX_STATE_ENTRIES = 256
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
 # 技能可声明的能力白名单：只读与规划类，写/交易/电脑操作一律拒绝。
 ALLOWED_CAPABILITIES = frozenset({
@@ -61,6 +76,9 @@ class Skill:
     steps: tuple[SkillStep, ...]
     acceptance: tuple[str, ...]
     source: str = ""
+    category: str = "通用"
+    version: str = "1.0.0"
+    rating: float = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -74,6 +92,9 @@ class Skill:
                       for s in self.steps],
             "acceptance": list(self.acceptance),
             "source": self.source,
+            "category": self.category,
+            "version": self.version,
+            "rating": self.rating,
         }
 
 
@@ -102,7 +123,8 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
         raise SkillError("skill definition must be a JSON object")
     unknown = set(data) - {"name", "title", "description", "triggers",
                            "capabilities", "parameters", "steps",
-                           "acceptance"}
+                           "acceptance", "category", "version",
+                           "rating"}
     if unknown:
         # e.g. a planted "enabled": false must not be silently
         # ignored while the skill auto-loads anyway.
@@ -176,8 +198,20 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
     if "project.read" not in capabilities:
         raise SkillError(
             f"skill {name} must declare project.read for tool steps")
+    category = data.get("category", "通用")
+    if not isinstance(category, str) or not 1 <= len(category.strip()) <= 40 \
+            or any(ord(ch) < 32 for ch in category):
+        raise SkillError(f"skill {name} category invalid")
+    version = data.get("version", "1.0.0")
+    if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
+        raise SkillError(f"skill {name} version must be MAJOR.MINOR.PATCH")
+    rating = data.get("rating", 0.0)
+    if isinstance(rating, bool) or not isinstance(rating, (int, float)) \
+            or not math.isfinite(rating) or not 0 <= rating <= 5:
+        raise SkillError(f"skill {name} rating must be 0..5")
     return Skill(name, title, description, triggers, capabilities,
-                 parameters, tuple(steps), acceptance, source)
+                 parameters, tuple(steps), acceptance, source,
+                 category.strip(), version, float(rating))
 
 
 def load_skills(skills_dir: Path | None = None) -> dict[str, Skill]:
@@ -186,7 +220,8 @@ def load_skills(skills_dir: Path | None = None) -> dict[str, Skill]:
     skills: dict[str, Skill] = {}
     if not directory.is_dir():
         return skills
-    paths = sorted(directory.glob("*.json"))
+    paths = sorted(path for path in directory.glob("*.json")
+                   if path.name != CATALOG_FILENAME)
     if len(paths) > MAX_SKILL_FILES:
         raise SkillError(
             f"too many skill files (>{MAX_SKILL_FILES})")
@@ -345,3 +380,298 @@ class SkillRunner:
             status=status, verdict=verdict, summary=summary,
             goal=goal, recalled_memories=recalled, steps=steps)
         return record.review_id
+
+
+# ------------------------------------------------------------ 技能目录
+@dataclass(frozen=True)
+class CatalogEntry:
+    name: str
+    title: str
+    category: str
+    version: str
+    rating: float
+    description: str
+    triggers: tuple[str, ...]
+    builtin: bool = True
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "title": self.title,
+                "category": self.category, "version": self.version,
+                "rating": self.rating,
+                "description": self.description,
+                "triggers": list(self.triggers),
+                "builtin": self.builtin}
+
+
+def _entry_from_skill(skill: Skill, *, builtin: bool) -> CatalogEntry:
+    return CatalogEntry(skill.name, skill.title, skill.category,
+                        skill.version, skill.rating, skill.description,
+                        skill.triggers, builtin)
+
+
+def load_catalog(skills_dir: Path | None = None) -> tuple[CatalogEntry, ...]:
+    """读 skills/catalog.json 索引并与已装技能严格交叉校验。
+
+    索引缺失时由已装技能派生（builtin 按未记录安装处理）；
+    索引存在时：条目字段白名单、名称不重复、每条必须对应已装
+    技能且分类/版本/评分/标题一致、已装技能不得漏登——漂移
+    直接报错，不静默展示过期索引（install-local 会维护索引）。
+    """
+    directory = Path(skills_dir) if skills_dir else DEFAULT_SKILLS_DIR
+    skills = load_skills(directory)
+    path = directory / CATALOG_FILENAME
+    if not path.exists():
+        return tuple(_entry_from_skill(skills[name], builtin=True)
+                     for name in sorted(skills))
+    if path.is_symlink() or path.stat().st_size > MAX_CATALOG_BYTES:
+        raise SkillError("skill catalog refused (symlink or too large)")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+            RecursionError) as exc:
+        raise SkillError("skill catalog unreadable") from exc
+    if not isinstance(data, dict) or set(data) - {
+            "catalog_version", "skills"} \
+            or data.get("catalog_version") != 1 \
+            or not isinstance(data.get("skills"), list) \
+            or len(data["skills"]) > MAX_CATALOG_ENTRIES:
+        raise SkillError("skill catalog structure invalid")
+    entries: dict[str, CatalogEntry] = {}
+    for raw in data["skills"]:
+        if not isinstance(raw, dict) or set(raw) - {
+                "name", "title", "category", "version", "rating",
+                "description", "triggers", "builtin"}:
+            raise SkillError("skill catalog entry fields invalid")
+        name = raw.get("name")
+        if not isinstance(name, str) or not _NAME_RE.fullmatch(name) \
+                or name in entries:
+            raise SkillError("skill catalog entry name invalid/duplicate")
+        skill = skills.get(name)
+        if skill is None:
+            raise SkillError(
+                f"skill catalog entry {name} not installed (stale index)")
+        builtin = raw.get("builtin", True)
+        if not isinstance(builtin, bool):
+            raise SkillError("skill catalog builtin flag invalid")
+        entry = CatalogEntry(
+            name, _require_str(raw, "title", max_len=80),
+            _require_str(raw, "category", max_len=40),
+            _require_str(raw, "version", max_len=32),
+            raw.get("rating"), _require_str(raw, "description"),
+            _require_str_list(raw, "triggers"), builtin)
+        if isinstance(entry.rating, bool) \
+                or not isinstance(entry.rating, (int, float)) \
+                or not math.isfinite(entry.rating) \
+                or not 0 <= entry.rating <= 5 \
+                or not _VERSION_RE.fullmatch(entry.version):
+            raise SkillError(f"skill catalog entry {name} metadata invalid")
+        if (entry.title, entry.category, entry.version,
+                float(entry.rating)) != (skill.title, skill.category,
+                                         skill.version, skill.rating):
+            raise SkillError(
+                f"skill catalog entry {name} drifts from installed skill")
+        entries[name] = CatalogEntry(
+            entry.name, entry.title, entry.category, entry.version,
+            float(entry.rating), entry.description, entry.triggers,
+            entry.builtin)
+    missing = sorted(set(skills) - set(entries))
+    if missing:
+        raise SkillError(
+            f"installed skills missing from catalog: {missing}")
+    return tuple(entries[name] for name in sorted(entries))
+
+
+def search_catalog(query: str,
+                   entries: tuple[CatalogEntry, ...]) -> tuple[CatalogEntry, ...]:
+    """目录检索：名称/标题/分类/描述/触发词子串命中，命中多者靠前。"""
+    needle = (query or "").strip().casefold()
+    if not needle:
+        return entries
+    scored = []
+    for entry in entries:
+        haystacks = (entry.name, entry.title, entry.category,
+                     entry.description, *entry.triggers)
+        hits = sum(1 for text in haystacks
+                   if needle in text.casefold())
+        if hits:
+            scored.append((-hits, -entry.rating, entry.name, entry))
+    scored.sort(key=lambda item: item[:3])
+    return tuple(item[3] for item in scored)
+
+
+def _write_catalog(directory: Path, skills: dict[str, Skill],
+                   installed: frozenset[str],
+                   old_entries: tuple[CatalogEntry, ...] = ()) -> None:
+    builtin_flags = {e.name: e.builtin for e in old_entries}
+    entries = [_entry_from_skill(
+        skills[name],
+        builtin=builtin_flags.get(name, name not in installed)).to_dict()
+        for name in sorted(skills)]
+    payload = {"catalog_version": 1, "skills": entries}
+    path = directory / CATALOG_FILENAME
+    tmp = directory / f".catalog.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------ 启用门
+def load_skill_state(data_dir: Path) -> dict[str, frozenset[str]]:
+    """读启用状态；缺失=空状态（内置默认启用），损坏=fail-closed 报错。
+
+    状态三集合：installed（install-local 新装，默认禁用）、
+    enabled（显式启用）、disabled（显式禁用，优先于 enabled）。
+    """
+    path = Path(data_dir) / STATE_FILENAME
+    empty = {"installed": frozenset(), "enabled": frozenset(),
+             "disabled": frozenset()}
+    if not path.exists():
+        return empty
+    try:
+        if path.is_symlink() or path.stat().st_size > MAX_STATE_BYTES:
+            raise SkillError("skill state file refused")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except SkillError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+            RecursionError) as exc:
+        raise SkillError("skill state file unreadable") from exc
+    if not isinstance(data, dict) or set(data) - {
+            "installed", "enabled", "disabled", "updated_at"}:
+        raise SkillError("skill state file invalid")
+    state = {}
+    for key in ("installed", "enabled", "disabled"):
+        value = data.get(key, [])
+        if not isinstance(value, list) or len(value) > MAX_STATE_ENTRIES \
+                or any(not isinstance(item, str)
+                       or not _NAME_RE.fullmatch(item) for item in value):
+            raise SkillError("skill state file invalid")
+        state[key] = frozenset(value)
+    return state
+
+
+def _save_skill_state(data_dir: Path,
+                      state: dict[str, frozenset[str]]) -> None:
+    path = Path(data_dir) / STATE_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {key: sorted(state[key])
+               for key in ("installed", "enabled", "disabled")}
+    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+    tmp = path.parent / f".{STATE_FILENAME}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def skill_enabled(name: str, state: dict[str, frozenset[str]]) -> bool:
+    """启用判定：显式禁用 > 显式启用 > 新装默认禁用 > 内置默认启用。"""
+    if name in state["disabled"]:
+        return False
+    if name in state["enabled"]:
+        return True
+    return name not in state["installed"]
+
+
+def enabled_skills(skills_dir: Path | None = None, *,
+                   data_dir: Path) -> dict[str, Skill]:
+    """已启用技能（校验通过且启用门放行）；其余不可匹配/执行。"""
+    skills = load_skills(skills_dir)
+    state = load_skill_state(data_dir)
+    return {name: skill for name, skill in skills.items()
+            if skill_enabled(name, state)}
+
+
+def collect_skill_rows(skills_dir: Path | None = None, *,
+                       data_dir: Path) -> dict:
+    """仪表盘/控制台聚合：技能行+启用状态，坏包/坏状态降级报错。"""
+    try:
+        skills = load_skills(skills_dir)
+        state = load_skill_state(data_dir)
+    except SkillError as exc:
+        return {"skills": [], "enabled_count": 0, "error": str(exc)}
+    rows = []
+    for name in sorted(skills):
+        row = skills[name].to_dict()
+        row["enabled"] = skill_enabled(name, state)
+        row["builtin"] = name not in state["installed"]
+        rows.append(row)
+    return {"skills": rows,
+            "enabled_count": sum(1 for r in rows if r["enabled"]),
+            "error": None}
+
+
+def set_skill_enabled(name: str, enabled: bool, *,
+                      skills_dir: Path | None = None,
+                      data_dir: Path) -> Skill:
+    """显式启用/禁用技能并持久化；未知技能拒绝。"""
+    skills = load_skills(skills_dir)
+    skill = skills.get(name)
+    if skill is None:
+        raise SkillError(f"unknown skill {name!r}")
+    state = {key: set(value)
+             for key, value in load_skill_state(data_dir).items()}
+    if enabled:
+        state["enabled"].add(name)
+        state["disabled"].discard(name)
+    else:
+        state["disabled"].add(name)
+        state["enabled"].discard(name)
+    _save_skill_state(data_dir, {key: frozenset(value)
+                                 for key, value in state.items()})
+    return skill
+
+
+def install_local_skill(source: Path, *,
+                        skills_dir: Path | None = None,
+                        data_dir: Path) -> Skill:
+    """本地技能包校验后入库：默认禁用，须显式 enable 才可用。
+
+    源文件须为普通文件（拒符号链接/超大），parse_skill 全校验
+    （能力白名单/只读工具/验收必填不变，越权直接拒绝不入库）；
+    同名已装拒绝覆盖。入库后更新启用状态（installed）与
+    catalog 索引；任一步失败回滚已写技能文件。
+    """
+    directory = Path(skills_dir) if skills_dir else DEFAULT_SKILLS_DIR
+    source = Path(source)
+    if source.is_symlink() or not source.is_file():
+        raise SkillError("skill package must be a regular file")
+    if source.stat().st_size > MAX_SKILL_BYTES:
+        raise SkillError("skill package too large")
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+            RecursionError) as exc:
+        raise SkillError("skill package unreadable") from exc
+    skill = parse_skill(data, source=source.name)
+    existing = load_skills(directory)
+    if skill.name in existing:
+        raise SkillError(
+            f"skill {skill.name} already installed; refusing overwrite")
+    state = {key: set(value)
+             for key, value in load_skill_state(data_dir).items()}
+    try:
+        old_entries = load_catalog(directory)
+    except SkillError:
+        old_entries = ()  # 索引漂移时安装顺带重建索引自愈
+    directory.mkdir(parents=True, exist_ok=True)
+    dest = directory / f"{skill.name}.json"
+    canonical = {key: value for key, value in data.items()}
+    try:
+        with open(dest, "x", encoding="utf-8") as stream:
+            stream.write(json.dumps(canonical, ensure_ascii=False,
+                                    indent=2) + "\n")
+    except FileExistsError as exc:
+        raise SkillError(
+            f"skill file {dest.name} already exists") from exc
+    try:
+        state["installed"].add(skill.name)
+        state["enabled"].discard(skill.name)   # 新装默认禁用
+        state["disabled"].discard(skill.name)
+        frozen = {key: frozenset(value) for key, value in state.items()}
+        _save_skill_state(data_dir, frozen)
+        _write_catalog(directory, load_skills(directory),
+                       frozen["installed"], old_entries)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return skill

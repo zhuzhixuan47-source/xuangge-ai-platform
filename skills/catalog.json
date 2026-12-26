@@ -1,0 +1,125 @@
+{
+  "catalog_version": 1,
+  "skills": [
+    {
+      "name": "code_review",
+      "title": "代码审查（只读）",
+      "category": "代码质量",
+      "version": "1.0.0",
+      "rating": 4.6,
+      "description": "只读审查指定目录的代码文件清单与关键模式，不修改任何文件，结论经审计员复核。",
+      "triggers": [
+        "代码审查",
+        "审查代码",
+        "code review",
+        "审一下代码"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "config_audit",
+      "title": "配置审计",
+      "category": "安全审计",
+      "version": "1.0.0",
+      "rating": 4.7,
+      "description": "只读审计 config/ 配置清单、开关状态与智能体注册表，标记异常配置，结论经审计员复核。",
+      "triggers": [
+        "配置审计",
+        "审计配置",
+        "检查配置",
+        "配置检查"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "data_quality_check",
+      "title": "数据质量检查",
+      "category": "数据分析",
+      "version": "1.0.0",
+      "rating": 4.4,
+      "description": "只读检查数据文件清单并解析目标文档结构（类型/缺失/异常线索），结论经审计员复核。",
+      "triggers": [
+        "数据质量",
+        "质量检查",
+        "检查数据",
+        "数据检查"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "dependency_health_check",
+      "title": "依赖健康检查",
+      "category": "代码质量",
+      "version": "1.0.0",
+      "rating": 4.5,
+      "description": "只读检查依赖声明文件与项目元数据，标记缺失/过时线索，结论经审计员复核，不安装任何包。",
+      "triggers": [
+        "依赖检查",
+        "依赖健康",
+        "检查依赖",
+        "依赖审计"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "document_summary",
+      "title": "文档摘要",
+      "category": "文档处理",
+      "version": "1.0.0",
+      "rating": 4.5,
+      "description": "只读读取指定文档并生成摘要要点，产出经审计员复核后沉淀记忆。",
+      "triggers": [
+        "文档摘要",
+        "总结文档",
+        "摘要一下",
+        "概括文档"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "log_troubleshooting",
+      "title": "日志排查",
+      "category": "运维巡检",
+      "version": "1.0.0",
+      "rating": 4.7,
+      "description": "只读定位日志文件并搜索错误关键词，汇总排查线索，结论经审计员复核，不改任何文件。",
+      "triggers": [
+        "日志排查",
+        "排查日志",
+        "查日志",
+        "日志分析"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "project_inspection",
+      "title": "项目巡检报告",
+      "category": "运维巡检",
+      "version": "1.0.0",
+      "rating": 4.8,
+      "description": "只读巡检项目结构、Git 状态与系统信息，汇总成巡检报告并经审计员复核。",
+      "triggers": [
+        "巡检报告",
+        "项目巡检",
+        "健康检查",
+        "巡检一下"
+      ],
+      "builtin": true
+    },
+    {
+      "name": "weekly_report",
+      "title": "周报生成",
+      "category": "文档处理",
+      "version": "1.0.0",
+      "rating": 4.6,
+      "description": "只读汇总进度文档、Git 状态与项目说明，生成周报要点（不写文件），经审计员复核后沉淀记忆。",
+      "triggers": [
+        "周报",
+        "生成周报",
+        "本周总结",
+        "周总结"
+      ],
+      "builtin": true
+    }
+  ]
+}
