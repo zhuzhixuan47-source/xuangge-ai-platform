@@ -63,7 +63,7 @@ from .readonly_agent_loop import (
 from .registry import load_registry
 from .skills import (
     SkillError, SkillRunner, load_skill_state, load_skills, match_skill,
-    skill_enabled,
+    match_skill_with_hits, skill_content_hash, skill_enabled,
 )
 from .specialist_collaboration import (
     CollaborationError, CollaborationPipeline, load_pipeline_template)
@@ -446,6 +446,8 @@ class ChatReply:
     # 对话/总结时为 ollama_local，降级时 mock_fallback 如实标注。
     model_source: str = "mock_fallback"
     model_label: str = "Mock 规则理解（本轮未调用模型）"
+    # 命中技能时实际执行的技能步数（目标预算按实计量）。
+    skill_steps: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -459,6 +461,7 @@ class ChatReply:
             "clarification": self.clarification,
             "model_source": self.model_source,
             "model_label": self.model_label,
+            "skill_steps": self.skill_steps,
         }
 
     def render(self) -> str:
@@ -579,25 +582,14 @@ class AgentChatService:
         self.rules = RuleEngine(
             self.data_dir / "agent_state.sqlite3",
             root=self.root, data_dir=self.data_dir)
-        try:
-            self.all_skills = load_skills(self.root / "skills")
-            skill_state = load_skill_state(self.data_dir)
-        except SkillError:
-            # 坏技能包/坏启用状态不拖垮对话入口，fail-closed 全禁用，
-            # CLI 校验报错。高风险技能与新装技能默认禁用，
-            # 须显式 enable；standard 内置技能默认启用。
-            self.all_skills = {}
-            skill_state = {"installed": frozenset(),
-                           "enabled": frozenset(),
-                           "disabled": frozenset()}
-        self.skills = {name: skill
-                       for name, skill in self.all_skills.items()
-                       if skill_enabled(name, skill_state, skill)}
-        self.disabled_skills = {
-            name: skill for name, skill in self.all_skills.items()
-            if name not in self.skills}
+        self.skills_dir = self.root / "skills"
+        self.all_skills: dict = {}
+        self.skills: dict = {}
+        self.disabled_skills: dict = {}
+        self._refresh_skills()
         self.skill_runner = SkillRunner(
-            self.composite, improvement=self.improvement)
+            self.composite, improvement=self.improvement,
+            enabled_check=self._skill_currently_enabled)
         # 多智能体协作：专长路由 + 研究→执行→审计流水线；模板
         # 文件损坏时回退内置模板，不拖垮对话入口。
         try:
@@ -614,6 +606,43 @@ class AgentChatService:
         self.conversation_store = ConversationStore(
             self.data_dir / "agent_state.sqlite3")
         self.context = self.conversation_store.load(session_id)
+
+    # ------------------------------------------------------ 技能快照
+    def _refresh_skills(self) -> None:
+        """执行前重读技能与启用状态复验（防长驻快照过期）。
+
+        技能文件数与状态文件都很小，每次匹配前全量重读解析
+        （等价于内容哈希复验），坏包/坏状态 fail-closed 全禁用，
+        不拖垮对话入口。高风险与新装技能默认禁用须显式
+        enable；standard 内置技能默认启用。
+        """
+        try:
+            all_skills = load_skills(self.skills_dir)
+            skill_state = load_skill_state(self.data_dir)
+        except SkillError:
+            self.all_skills = {}
+            self.skills = {}
+            self.disabled_skills = {}
+            return
+        self.all_skills = all_skills
+        self.skills = {name: skill
+                       for name, skill in all_skills.items()
+                       if skill_enabled(name, skill_state, skill)}
+        self.disabled_skills = {
+            name: skill for name, skill in all_skills.items()
+            if name not in self.skills}
+
+    def _skill_currently_enabled(self, skill) -> bool:
+        """SkillRunner 启用复验：按当前文件/状态判定且内容未变。"""
+        try:
+            current = load_skills(self.skills_dir).get(skill.name)
+            if current is None or skill_content_hash(current) \
+                    != skill_content_hash(skill):
+                return False
+            state = load_skill_state(self.data_dir)
+        except SkillError:
+            return False
+        return skill_enabled(skill.name, state, current)
 
     # ------------------------------------------------------ 自然语言
     def handle_text(self, text: str, *, source: str = "chat") -> ChatReply:
@@ -953,10 +982,23 @@ class AgentChatService:
                 task_id, "planned_only", "planned_not_executable",
                 routed.routed_agent, routed.tool_id, None, summary,
                 "", None)
-        skill = match_skill(routed.normalized_goal, self.skills)
-        if skill is not None:
-            return self._run_skill(skill, routed, task_id, source)
-        disabled = match_skill(routed.normalized_goal, self.disabled_skills)
+        self._refresh_skills()
+        enabled_match = match_skill_with_hits(
+            routed.normalized_goal, self.skills)
+        disabled_match = match_skill_with_hits(
+            routed.normalized_goal, self.disabled_skills)
+        # 被禁 elevated 优先拦截：命中数不低于已启用技能时，
+        # 不得借已启用 standard 技能绕过高风险意图拦截。
+        if disabled_match is not None \
+                and disabled_match[0].risk_level == "elevated" \
+                and (enabled_match is None
+                     or disabled_match[1] >= enabled_match[1]):
+            disabled = disabled_match[0]
+        elif enabled_match is not None:
+            return self._run_skill(
+                enabled_match[0], routed, task_id, source)
+        else:
+            disabled = disabled_match[0] if disabled_match else None
         if disabled is not None:
             reason = ("高风险技能默认禁用" if not disabled.default_enabled
                       else "未启用")
@@ -1045,8 +1087,8 @@ class AgentChatService:
         notes = "；".join(routed.nlu_notes)
         prefix = f"（{notes}）" if notes else ""
         if entities.schedule_kind in ("daily", "interval"):
-            skill = match_skill(cleaned, self.all_skills) \
-                if hasattr(self, "all_skills") else None
+            self._refresh_skills()
+            skill = match_skill(cleaned, self.all_skills)
             if routed.action != "execute" or skill is not None \
                     or routed.tool_id not in READONLY_TOOL_IDS:
                 summary = (
@@ -1232,7 +1274,8 @@ class AgentChatService:
             task_id, "skill", run.status, routed.routed_agent,
             f"skill:{skill.name}", run.verdict, summary, run.output,
             run.audit_ids[-1] if run.audit_ids else None,
-            recalled_memories=run.recalled_memories)
+            recalled_memories=run.recalled_memories,
+            skill_steps=run.steps_executed)
 
     # ------------------------------------------------------ 定时巡检
     def run_scheduled_job(self, job: ScheduledJob) -> dict:
@@ -1569,6 +1612,7 @@ class AgentChatService:
                     for i, hit in enumerate(hits, 1)))
 
     def _skills_text(self) -> str:
+        self._refresh_skills()
         if not self.all_skills:
             return "暂无可用技能（skills/ 目录为空或校验未通过）。"
         lines = [f"技能 {len(self.all_skills)} 个"

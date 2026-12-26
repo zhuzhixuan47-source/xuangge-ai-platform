@@ -369,6 +369,10 @@ py tools\backup.py cleanup        # 数据清理计划（dry-run，只看不删�
 ```powershell
 py tools\knowledge.py list
 py tools\knowledge.py search <词> --semantic（语义混合召回）/ related <doc_id>（相关推荐）；普通检索 py tools\knowledge.py search 审批
+py tools\knowledge.py history <doc_id>   # 版本链溯源（旧→新）
+py tools\knowledge.py show <doc_id>      # 版本/内容哈希/取代链详情
+py tools\knowledge.py memory-decay       # 记忆衰减整理建议（只建议不删除）
+py tools\knowledge.py eval --sample      # 检索质量基准 Recall@K/MRR/nDCG
 py tools\knowledge.py add-file docs\AGENT_RUNTIME.md
 py tools\documents.py parse docs\AGENT_RUNTIME.md   # 文档大纲/结构
 py tools\documents.py analyze <csv> --column <列>   # CSV 统计/趋势/异常
@@ -379,6 +383,23 @@ py tools\data_pipeline.py templates --install        # 定时只读检查规则
 ```
 
 对话里问「根据知识库，……」会带引用回答（本地检索，不联网）。
+
+文档版本与引用溯源：同一来源内容变化时自动生成新版本
+（v1→v2…，旧版保留不删），同内容再次入库视为回退/确认、
+该版重新成为当前版。检索默认只看当前版，引用标注带版本号
+与内容哈希短码；看历史版加 `--include-history`，完整版本链
+用 `history <doc_id>`，单文档详情用 `show <doc_id>`。
+
+记忆重要性衰减：久未访问的记忆召回权重按半衰期（默认 90 天）
+渐降、常被召回的衰减更慢，原始重要性永不改写、不自动删除。
+`memory-decay` 出整理建议（归档候选/重复/已过期/无标签/
+高重要性久未验证），只建议、处置须人工决定。
+
+检索质量评估：`eval --sample` 用内置合成语料+标注查询对比
+关键词/语义/混合三模式的 Recall@K、Precision@K、MRR、nDCG；
+`eval --cases <仓库内标注集.json>` 可对真实知识库/记忆评估
+（标注引用格式 `knowledge:<doc_id>` / `memory:<memory_id>`，
+可选分级相关度）。指标是本地标注集口径，非线上效果保证。
 
 数据管道（ETL）：项目内 CSV/JSON 校验→清洗（空值归一、类型推断
 或 `--schema-json` 强制转换、去重、必填剔除）→转换
@@ -443,8 +464,9 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
   （实例+命名空间+分类+过期）才导出，疑似密钥条目剔除。委托/
   共享等决策写入 `data/federation_audit.sqlite3` 哈希链留痕
   （`audit-list` 查看、`audit-verify` 校验，任务原文/记忆内容/
-  密钥永不入链，篡改可检出）。不启动网络服务、不发请求，
-  真实互联须你单独批准。
+  密钥永不入链；链头检查点 `federation_audit.checkpoint.json`
+  + 密钥文件与库同在 `data/`，备份须一并保管，尾删/删库/重算
+  可检出）。不启动网络服务、不发请求，真实互联须你单独批准。
 - OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
   策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
   风险限额、熔断开关，永不开启提币权限）。
@@ -486,7 +508,7 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
 | 备份 | `py tools\backup.py create\|list\|verify\|drill\|restore\|cleanup` |
 | 定时调度 | `py tools\agent_scheduler.py list\|init-default\|tick --once` |
 | 调度挂载 | `py tools\scheduler_setup.py scripts\|status\|check-stale\|rule-pack` |
-| 知识库 | `py tools\knowledge.py list\|search\|add-file\|fetch` |
+| 知识库 | `py tools\knowledge.py list\|search\|history\|show\|memory-decay\|eval\|add-file\|fetch` |
 | 文档/数据 | `py tools\documents.py parse\|analyze\|report` |
 | 数据管道 | `py tools\data_pipeline.py quality\|run\|templates` |
 | 评估/复盘 | `py tools\evaluate.py [--reviews]` |

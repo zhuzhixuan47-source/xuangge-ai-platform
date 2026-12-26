@@ -21,7 +21,13 @@
 - 审计分离：只读接口与写接口分别记 ``console_audit`` 表
   （kind=read/write/auth_rejected），带哈希链纳入
   ``observability.AUDIT_CHAINS`` 统一校验；审计不记录 token，
-  对话正文只记长度与 sha256 前缀，不落原文。
+  对话正文只记长度与 sha256 前缀，不落原文。审计写失败不
+  静默：写接口响应标注 ``audit_failed``（页面返回 503）。
+  bad Host/坏 token/CSRF 共用失败限流池，超限 429 且不再
+  逐条记审计（采样），防审计库被洪泛填满。
+- 审计保留（R4 M8）：console_audit 超上限整库轮转归档
+  （console_audit-archive-*.sqlite3，链在归档内完整可验），
+  新库从 genesis 重起，归档份数有界、超限删最旧。
 """
 from __future__ import annotations
 
@@ -61,14 +67,47 @@ def _now() -> datetime:
 
 
 # ------------------------------------------------------------------ 审计
-class ConsoleAudit:
-    """控制台接口审计（data/console_audit.sqlite3，哈希链）。"""
+CONSOLE_AUDIT_MAX_ROWS = 10_000
+CONSOLE_AUDIT_MAX_ARCHIVES = 5
 
-    def __init__(self, db_path: str | Path):
-        from .observability import ensure_chain_columns
+
+def _clean_audit_text(value, limit: int) -> str:
+    text = str(value).encode("utf-8", "replace").decode()
+    cleaned = "".join(
+        ch if ch.isprintable() else "�" for ch in text)
+    return cleaned[:limit]
+
+
+class ConsoleAudit:
+    """控制台接口审计（data/console_audit.sqlite3，哈希链）。
+
+    保留策略（R4 M8）：行数达 max_rows 时整库文件轮转为
+    console_audit-archive-<时间>-<随机>.sqlite3 后新建空库。
+    口径：归档内哈希链完整（seq 从 1、genesis 起，可用
+    observability.verify_chain 独立校验），现行库同样从
+    genesis 起链，verify_audit_chains 校验现行库不因轮转
+    误报断链；归档保留最近 max_archives 份，超限删最旧
+    （审计历史有界，删除即按保留策略到期）。不做删行修剪，
+    避免把链剪断后无法区分篡改与保留。
+    """
+
+    def __init__(self, db_path: str | Path, *,
+                 max_rows: int = CONSOLE_AUDIT_MAX_ROWS,
+                 max_archives: int = CONSOLE_AUDIT_MAX_ARCHIVES):
+        if type(max_rows) is not int or not 10 <= max_rows <= 1_000_000:
+            raise ConsoleError("console audit max_rows out of range")
+        if type(max_archives) is not int \
+                or not 0 <= max_archives <= 100:
+            raise ConsoleError("console audit max_archives out of range")
         self.db_path = Path(db_path)
+        self.max_rows = max_rows
+        self.max_archives = max_archives
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        from .observability import ensure_chain_columns
         with closing(sqlite3.connect(self.db_path,
                                      isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -81,37 +120,76 @@ class ConsoleAudit:
                                  CONSOLE_AUDIT_FIELDS)
             db.commit()
 
+    def _row_count(self) -> int:
+        with closing(sqlite3.connect(
+                f"file:{self.db_path}?mode=ro", uri=True,
+                timeout=30)) as db:
+            row = db.execute(
+                "SELECT COUNT(*) FROM console_audit").fetchone()
+            return int(row[0]) if row else 0
+
+    def _rotate_archive(self) -> None:
+        """整库轮转归档并新建空库（调用方持锁）。"""
+        stamp = _now().strftime("%Y%m%d-%H%M%S")
+        archive = self.db_path.with_name(
+            f"console_audit-archive-{stamp}-"
+            f"{uuid.uuid4().hex[:8]}.sqlite3")
+        self.db_path.replace(archive)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = self.db_path.with_name(
+                self.db_path.name + suffix)
+            if sidecar.exists():
+                sidecar.replace(
+                    archive.with_name(archive.name + suffix))
+        self._ensure_schema()
+        archives = sorted(
+            self.db_path.parent.glob(
+                "console_audit-archive-*.sqlite3"),
+            key=lambda p: (p.stat().st_mtime, p.name))
+        excess = len(archives) - self.max_archives
+        for old in archives[:excess] if excess > 0 else []:
+            try:
+                old.unlink()
+                for suffix in ("-wal", "-shm", "-journal"):
+                    old.with_name(old.name + suffix).unlink(
+                        missing_ok=True)
+            except OSError:
+                pass  # 归档修剪失败不拖垮审计写入
+
     def record(self, *, kind: str, endpoint: str, status: int,
-               detail: str = "") -> None:
-        """记一条审计；审计失败不拖垮请求（与告警钩子同口径）。"""
+               detail: str = "") -> bool:
+        """记一条审计，返回是否成功（R4 M8：失败不静默，
+        调用方须在响应标注 audit_failed 或返回 503）。"""
         from .observability import chain_values
         if kind not in ("read", "write", "auth_rejected"):
             kind = "read"
         audit_id = str(uuid.uuid4())
         stamp = _now().isoformat()
-        endpoint = str(endpoint).encode(
-            "utf-8", "replace").decode()[:MAX_AUDIT_ENDPOINT_CHARS]
-        detail = str(detail).encode(
-            "utf-8", "replace").decode()[:500]
+        endpoint = _clean_audit_text(endpoint, MAX_AUDIT_ENDPOINT_CHARS)
+        detail = _clean_audit_text(detail, 500)
         try:
-            with self._lock, closing(sqlite3.connect(
-                    self.db_path, timeout=30,
-                    isolation_level=None)) as db:
-                db.execute("BEGIN IMMEDIATE")
-                seq, prev_hash, row_hash = chain_values(
-                    db, "console_audit", {
-                        "audit_id": audit_id, "at": stamp, "kind": kind,
-                        "endpoint": endpoint, "status": int(status),
-                        "detail": detail})
-                db.execute(
-                    "INSERT INTO console_audit (audit_id, at, kind,"
-                    " endpoint, status, detail, chain_seq, prev_hash,"
-                    " row_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (audit_id, stamp, kind, endpoint, int(status),
-                     detail, seq, prev_hash, row_hash))
-                db.commit()
+            with self._lock:
+                if self._row_count() >= self.max_rows:
+                    self._rotate_archive()
+                with closing(sqlite3.connect(
+                        self.db_path, timeout=30,
+                        isolation_level=None)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    seq, prev_hash, row_hash = chain_values(
+                        db, "console_audit", {
+                            "audit_id": audit_id, "at": stamp,
+                            "kind": kind, "endpoint": endpoint,
+                            "status": int(status), "detail": detail})
+                    db.execute(
+                        "INSERT INTO console_audit (audit_id, at, kind,"
+                        " endpoint, status, detail, chain_seq, prev_hash,"
+                        " row_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (audit_id, stamp, kind, endpoint, int(status),
+                         detail, seq, prev_hash, row_hash))
+                    db.commit()
+            return True
         except Exception:
-            pass
+            return False
 
     def recent(self, limit: int = 20) -> list[dict]:
         try:
@@ -175,7 +253,8 @@ def collect_overview(root: Path | None = None,
     # 回退基础字段，不让详情升级拖垮整页聚合。
     tasks = _ro_query(
         state_db,
-        "SELECT task_id, source, goal, routed_agent, executor_agent,"
+        "SELECT task_id, source, substr(goal, 1, 200) AS goal,"
+        " routed_agent, executor_agent,"
         " tool_id, status, verdict, substr(summary, 1, 600) AS summary,"
         " substr(output_preview, 1, 600) AS output_preview, audit_id,"
         " created_at FROM agent_tasks "
@@ -183,12 +262,14 @@ def collect_overview(root: Path | None = None,
     if tasks is None:
         tasks = _ro_query(
             state_db,
-            "SELECT task_id, source, goal, routed_agent, tool_id,"
+            "SELECT task_id, source, substr(goal, 1, 200) AS goal,"
+            " routed_agent, tool_id,"
             " status, verdict, created_at FROM agent_tasks "
             "ORDER BY created_at DESC LIMIT 10")
     goals = _ro_query(
         state_db,
-        "SELECT goal_id, title, status, steps_used, max_steps,"
+        "SELECT goal_id, substr(title, 1, 200) AS title, status,"
+        " steps_used, max_steps,"
         " verdict, updated_at FROM agent_goals "
         "ORDER BY created_at DESC LIMIT 10")
     memory_rows = _ro_query(
@@ -196,7 +277,8 @@ def collect_overview(root: Path | None = None,
         "SELECT COUNT(*) AS n FROM agent_memories")
     recent_memory = _ro_query(
         data_dir / "agent_memory.sqlite3",
-        "SELECT content, importance, created_at FROM agent_memories "
+        "SELECT substr(content, 1, 300) AS content, importance,"
+        " created_at FROM agent_memories "
         "ORDER BY created_at DESC LIMIT 5") or []
     health = _safe(lambda: collect_health(root, data_dir),
                    {"score": None, "status": "unknown",
@@ -1082,7 +1164,7 @@ return (s.slice(0,10)===todayStr?'今天 ':'')+s.slice(5,16).replace('T',' ');}
 var lastOverview=null;
 function kvRows(rows){return '<div class="kv">'+rows.map(function(r){
 return '<div class="k">'+esc(r[0])+'</div><div class="v">'+
-(r[2]?r[1]:esc(r[1]==null||r[1]===''?'—':r[1]))+'</div>';}).join('')+'</div>';}
+esc(r[1]==null||r[1]===''?'—':r[1])+'</div>';}).join('')+'</div>';}
 function openSheet(html){
 var sheet=document.getElementById('detail-sheet');
 document.getElementById('sheet-body').innerHTML=html;
@@ -1309,9 +1391,13 @@ var act=a.acknowledged?'<span class="dim">已确认</span>':
 return '<tr><td>'+esc(a.severity)+'</td><td>'+esc(a.source)+'/'+
 esc(a.category)+'</td><td>'+esc(a.message)+'</td><td>'+
 esc(a.occurrences||1)+'</td><td>'+act+'</td></tr>';}));
+var approvalReqs=(d.approvals||{}).requests||[];
+var approvalSig=JSON.stringify(approvalReqs);
+if(approvalSig!==window.__xgApprovalSig){
+window.__xgApprovalSig=approvalSig;
 document.getElementById('approvals').innerHTML=
-((d.approvals||{}).requests||[]).length?
-d.approvals.requests.map(function(r,i){
+approvalReqs.length?
+approvalReqs.map(function(r,i){
 var truncated=String(r.diff_preview||'').indexOf('diff truncated')>=0;
 return '<div class="approval"><div class="head">'+
 '<span class="tag wait">待审批</span><span class="path">'+esc(r.path)+
@@ -1329,6 +1415,7 @@ return '<div class="approval"><div class="head">'+
 esc(r.request_id)+'" data-hash="'+esc(r.content_sha256||'')+
 '">⛔ 拒绝</button></div></div>';}).join('')
 :'<p class="dim">审批队列为空（批准仅作决定，执行仍由智能体工具一次性完成）</p>';
+}
 document.getElementById('tasks').innerHTML=table(
 ['目标','路由','工具','状态','审计','时间',''],
 (d.tasks||[]).map(function(t,i){
@@ -1407,9 +1494,13 @@ var reject=ev.target.getAttribute('data-reject');
 if(ack){api('/api/alerts/ack',{method:'POST',body:{alert_id:ack}})
 .then(refresh).catch(function(e){alert(e.message);});}
 if(approve||reject){
-var id=approve||reject,ok=!!approve,hash=ev.target.getAttribute('data-hash');
-if(!confirm(ok?'确认批准该写请求？批准后由智能体工具一次性执行。'
-:'确认拒绝该写请求？'))return;
+var id=approve||reject,ok=!!approve,hash=ev.target.getAttribute('data-hash')||'';
+var req=((lastOverview&&lastOverview.approvals||{}).requests||[])
+.filter(function(r){return r.request_id===id;})[0]||{};
+var label='路径：'+(req.path||'(未知)')+
+'\\ncontent_sha256：'+String(req.content_sha256||hash).slice(0,16)+'…';
+if(!confirm((ok?'确认批准该写请求？批准后由智能体工具一次性执行。'
+:'确认拒绝该写请求？')+'\\n'+label))return;
 api('/api/approvals/decide',{method:'POST',
 body:{request_id:id,approve:ok,confirm:true,expected_content_sha256:hash}})
 .then(function(){closeSheet();refresh();})
@@ -1506,6 +1597,26 @@ _UNAUTHORIZED_PAGE = """<!DOCTYPE html>
 
 
 # ------------------------------------------------------------------ 服务
+def _token_acceptable(token) -> bool:
+    """注入 token 熵要求（R4）：生成 token 为 token_urlsafe(32)
+    （43 字符）；注入 token 须 >=32 字符，或 >=24 字符且
+    >=3 类字符、>=16 个不同字符（等价熵口径，兼容既有
+    27/29 字符测试注入；32 字符全同串仍按长度放行属残余，
+    生成路径永不产生）。"""
+    if not isinstance(token, str):
+        return False
+    if len(token) >= 32:
+        return True
+    if len(token) < 24:
+        return False
+    classes = sum((
+        any(ch.islower() for ch in token),
+        any(ch.isupper() for ch in token),
+        any(ch.isdigit() for ch in token),
+        any(not ch.isalnum() for ch in token)))
+    return classes >= 3 and len(set(token)) >= 16
+
+
 class LocalConsoleServer:
     """127.0.0.1 本地控制台服务（手动运行，默认不自启）。"""
 
@@ -1527,8 +1638,11 @@ class LocalConsoleServer:
                          else self.root / "data")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.token = token or secrets.token_urlsafe(32)
-        if not isinstance(self.token, str) or len(self.token) < 16:
-            raise ConsoleError("console token too short")
+        if not _token_acceptable(self.token):
+            raise ConsoleError(
+                "console token too weak: injected token must be "
+                ">=32 chars, or >=24 chars with >=3 character "
+                "classes and >=16 distinct characters")
         if self.data_dir.is_symlink():
             raise ConsoleError("data_dir must not be a symlink")
         if (self.data_dir / "console_audit.sqlite3").is_symlink():
@@ -1670,19 +1784,30 @@ class LocalConsoleServer:
         handler.end_headers()
         handler.wfile.write(body)
 
+    def _record(self, handler, **kwargs) -> bool:
+        """记审计；失败在 handler 上打标，_send_json 据此在
+        响应标注 audit_failed（R4 M8，不静默）。"""
+        ok = self.audit.record(**kwargs)
+        if not ok:
+            handler._xg_audit_failed = True
+        return ok
+
     def _send_json(self, handler, status: int, payload: dict) -> None:
+        if getattr(handler, "_xg_audit_failed", False):
+            payload = {**payload, "audit_failed": True}
         self._send(handler, status,
                    json.dumps(payload, ensure_ascii=False,
                               default=str).encode("utf-8"),
                    "application/json; charset=utf-8")
 
     def _reject_method(self, handler) -> None:
+        handler._xg_audit_failed = False
         handler.close_connection = True
         if self._auth_failure_limited():
             return self._send_json(handler, 429,
                                    {"error": "rate limited"})
         self._note_auth_failure()
-        self.audit.record(kind="auth_rejected",
+        self._record(handler, kind="auth_rejected",
                           endpoint=handler.path.split("?")[0][:200],
                           status=405,
                           detail=f"method={handler.command}")
@@ -1711,6 +1836,8 @@ class LocalConsoleServer:
             self._semaphore.release()
 
     def _handle_inner(self, handler, *, write: bool) -> None:
+        # handler 在 keep-alive 连接上复用，审计失败标记逐请求重置。
+        handler._xg_audit_failed = False
         parsed = urlparse(handler.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -1722,7 +1849,13 @@ class LocalConsoleServer:
                     handler, 400, {"error": "transfer-encoding refused"})
             if not self._host_ok(handler):
                 handler.close_connection = True
-                self.audit.record(kind="auth_rejected", endpoint=path,
+                # bad Host 与坏 token 共用失败限流/采样（R4 M8）：
+                # 超限直接 429，不再逐条记审计防洪泛填库。
+                if self._auth_failure_limited():
+                    return self._send_json(
+                        handler, 429, {"error": "rate limited"})
+                self._note_auth_failure()
+                self._record(handler, kind="auth_rejected", endpoint=path,
                                   status=403, detail="bad host")
                 return self._send_json(
                     handler, 403, {"error": "forbidden host"})
@@ -1732,7 +1865,7 @@ class LocalConsoleServer:
                     return self._send_json(
                         handler, 429, {"error": "rate limited"})
                 self._note_auth_failure()
-                self.audit.record(kind="auth_rejected", endpoint=path,
+                self._record(handler, kind="auth_rejected", endpoint=path,
                                   status=401, detail="bad token")
                 if path == "/" and not write:
                     return self._send(
@@ -1747,7 +1880,7 @@ class LocalConsoleServer:
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:  # 接口异常降级为 500，不崩服务
-            self.audit.record(kind=kind, endpoint=path, status=500,
+            self._record(handler, kind=kind, endpoint=path, status=500,
                               detail=type(exc).__name__)
             try:
                 self._send_json(handler, 500,
@@ -1757,8 +1890,11 @@ class LocalConsoleServer:
 
     def _handle_read(self, handler, path: str) -> None:
         if path == "/":
-            self.audit.record(kind="read", endpoint=path, status=200,
-                              detail="page")
+            if not self._record(handler, kind="read", endpoint=path,
+                                status=200, detail="page"):
+                return self._send_json(
+                    handler, 503,
+                    {"error": "console audit unavailable"})
             return self._send(handler, 200, _PAGE.encode("utf-8"),
                               "text/html; charset=utf-8")
         if path == "/api/overview":
@@ -1766,7 +1902,7 @@ class LocalConsoleServer:
                 self.root, self.data_dir,
                 enable_local_model=self.enable_local_model,
                 local_model=self.local_model)
-            self.audit.record(kind="read", endpoint=path, status=200,
+            self._record(handler, kind="read", endpoint=path, status=200,
                               detail="overview")
             return self._send_json(handler, 200, payload)
         if path == "/api/approvals":
@@ -1777,10 +1913,10 @@ class LocalConsoleServer:
                 config_path=self.root / "config" / "write_policy.json")
             payload = {"requests": gate.list_requests("pending"),
                        "policy": gate.policy_status()}
-            self.audit.record(kind="read", endpoint=path, status=200,
+            self._record(handler, kind="read", endpoint=path, status=200,
                               detail=f"pending={len(payload['requests'])}")
             return self._send_json(handler, 200, payload)
-        self.audit.record(kind="read", endpoint=path, status=404,
+        self._record(handler, kind="read", endpoint=path, status=404,
                           detail="not found")
         return self._send_json(handler, 404, {"error": "not found"})
 
@@ -1815,7 +1951,12 @@ class LocalConsoleServer:
         # CSRF：自定义头 + 同源 Origin（跨站表单两者都伪造不了）。
         if handler.headers.get(CSRF_HEADER) != "1" \
                 or not self._origin_ok(handler):
-            self.audit.record(kind="auth_rejected", endpoint=path,
+            if self._auth_failure_limited():
+                handler.close_connection = True
+                return self._send_json(
+                    handler, 429, {"error": "rate limited"})
+            self._note_auth_failure()
+            self._record(handler, kind="auth_rejected", endpoint=path,
                               status=403, detail="csrf check failed")
             return self._send_json(handler, 403,
                                    {"error": "csrf check failed"})
@@ -1823,7 +1964,7 @@ class LocalConsoleServer:
             payload = self._read_json_body(handler)
         except ConsoleError as exc:
             status = 413 if "too large" in str(exc) else 400
-            self.audit.record(kind="write", endpoint=path,
+            self._record(handler, kind="write", endpoint=path,
                               status=status, detail=str(exc))
             return self._send_json(handler, status,
                                    {"error": str(exc)})
@@ -1833,7 +1974,7 @@ class LocalConsoleServer:
             return self._write_ack(handler, payload)
         if path == "/api/approvals/decide":
             return self._write_decide(handler, payload)
-        self.audit.record(kind="write", endpoint=path, status=404,
+        self._record(handler, kind="write", endpoint=path, status=404,
                           detail="not found")
         return self._send_json(handler, 404, {"error": "not found"})
 
@@ -1841,7 +1982,7 @@ class LocalConsoleServer:
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip() \
                 or len(text) > MAX_CHAT_CHARS:
-            self.audit.record(kind="write", endpoint="/api/chat",
+            self._record(handler, kind="write", endpoint="/api/chat",
                               status=400, detail="bad text")
             return self._send_json(
                 handler, 400,
@@ -1852,7 +1993,7 @@ class LocalConsoleServer:
         result = reply.to_dict()
         if len(result.get("output") or "") > 8000:
             result["output"] = result["output"][:8000] + "\n…（已截断）"
-        self.audit.record(
+        self._record(handler, 
             kind="write", endpoint="/api/chat", status=200,
             detail=f"chars={len(text)} sha256={digest} "
                    f"status={result.get('status')}")
@@ -1862,7 +2003,7 @@ class LocalConsoleServer:
         alert_id = payload.get("alert_id")
         if not isinstance(alert_id, str) or not alert_id.strip() \
                 or len(alert_id) > 128:
-            self.audit.record(kind="write", endpoint="/api/alerts/ack",
+            self._record(handler, kind="write", endpoint="/api/alerts/ack",
                               status=400, detail="bad alert_id")
             return self._send_json(handler, 400,
                                    {"error": "alert_id required"})
@@ -1870,7 +2011,7 @@ class LocalConsoleServer:
         with self._write_lock:
             ok = AlertStore(self.data_dir / "agent_state.sqlite3") \
                 .acknowledge(alert_id)
-        self.audit.record(kind="write", endpoint="/api/alerts/ack",
+        self._record(handler, kind="write", endpoint="/api/alerts/ack",
                           status=200 if ok else 404,
                           detail=f"alert_id={alert_id} ok={ok}")
         return self._send_json(
@@ -1882,7 +2023,7 @@ class LocalConsoleServer:
         approve = payload.get("approve")
         # 二次确认：页面确认框之外，服务端再验 confirm 标志。
         if payload.get("confirm") is not True:
-            self.audit.record(kind="write",
+            self._record(handler, kind="write",
                               endpoint="/api/approvals/decide",
                               status=400, detail="confirm required")
             return self._send_json(
@@ -1891,7 +2032,7 @@ class LocalConsoleServer:
         if not isinstance(request_id, str) \
                 or not request_id.strip() or len(request_id) > 128 \
                 or type(approve) is not bool:
-            self.audit.record(kind="write",
+            self._record(handler, kind="write",
                               endpoint="/api/approvals/decide",
                               status=400, detail="bad request")
             return self._send_json(
@@ -1905,7 +2046,7 @@ class LocalConsoleServer:
         expected = payload.get("expected_content_sha256")
         if not isinstance(expected, str) or not re.fullmatch(
                 r"[0-9a-f]{64}", expected):
-            self.audit.record(kind="write",
+            self._record(handler, kind="write",
                               endpoint="/api/approvals/decide",
                               status=400,
                               detail="expected hash required")
@@ -1919,13 +2060,13 @@ class LocalConsoleServer:
                     request_id, approve=approve, decided_by="console",
                     expected_content_sha256=expected)
         except WriteApprovalError as exc:
-            self.audit.record(kind="write",
+            self._record(handler, kind="write",
                               endpoint="/api/approvals/decide",
                               status=409,
                               detail=f"request_id={request_id} "
                                      f"refused={exc}")
             return self._send_json(handler, 409, {"error": str(exc)})
-        self.audit.record(
+        self._record(handler, 
             kind="write", endpoint="/api/approvals/decide", status=200,
             detail=f"request_id={request_id} "
                    f"status={request['status']}")

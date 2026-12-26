@@ -19,6 +19,7 @@ import json
 import math
 import re
 import sqlite3
+import unicodedata
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -83,6 +84,79 @@ class MemoryRecord:
     expires_at: str | None
     score: float = 0.0
     namespace: str = SHARED_MEMORY_NAMESPACE
+    # 衰减后的有效重要性（召回评分口径）；原始 importance 永不改写。
+    effective_importance: float | None = None
+
+
+# 记忆重要性衰减默认半衰期（天）：久未访问的记忆召回权重渐降，
+# 但原始重要性不改写、不自动删除，整理只出建议（见 decay_report）。
+DEFAULT_MEMORY_HALF_LIFE_DAYS = 90.0
+
+
+def _parse_moment(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(
+        tzinfo=timezone.utc)
+
+
+def effective_importance(importance: float, *, created_at: Any,
+                         last_accessed_at: Any = None,
+                         access_count: Any = 0,
+                         now: datetime | None = None,
+                         half_life_days: float =
+                         DEFAULT_MEMORY_HALF_LIFE_DAYS) -> float:
+    """有效重要性 = 原始重要性 × 时间衰减 × 访问加成（封顶 1）。
+
+    年龄以最近访问（无则创建）起算；半衰期默认 90 天；
+    访问次数加成每次 +2%、上限 +40%，常被召回的经验衰减更慢。
+    输入异常一律降级为原始重要性，绝不崩溃召回。
+    """
+    if isinstance(importance, bool) or not isinstance(
+            importance, (int, float)) \
+            or not math.isfinite(importance):
+        return 0.0
+    base = min(max(float(importance), 0.0), 1.0)
+    if isinstance(half_life_days, bool) or not isinstance(
+            half_life_days, (int, float)) \
+            or not math.isfinite(half_life_days) \
+            or half_life_days <= 0:
+        return base
+    if now is not None and not isinstance(now, datetime):
+        return base  # now 类型坏：降级原始重要性，不崩溃召回
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    anchor = _parse_moment(last_accessed_at) \
+        or _parse_moment(created_at)
+    if anchor is None:
+        return base
+    age_days = max((moment - anchor).total_seconds() / 86400.0, 0.0)
+    decay = 0.5 ** (age_days / float(half_life_days))
+    accesses = access_count if type(access_count) is int else 0
+    accesses = min(max(accesses, 0), 1_000_000)  # 钳制坏计数
+    boost = 1.0 + min(accesses, 20) * 0.02
+    return round(min(base * decay * boost, 1.0), 6)
+
+
+def _checked_now(now: datetime | None) -> datetime:
+    """now 类型校验：非 datetime 直接拒绝（衰减/召回口径）。"""
+    if now is not None and not isinstance(now, datetime):
+        raise ValueError("now must be a datetime or None")
+    moment = now or _now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def _row_expired(row, moment: datetime) -> bool:
+    expires = _parse_moment(row["expires_at"]) \
+        if "expires_at" in row.keys() else None
+    return expires is not None and expires <= moment
 
 
 class AgentMemoryStore:
@@ -90,6 +164,7 @@ class AgentMemoryStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self._semantic_cache: tuple | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             db.execute("""
@@ -155,7 +230,8 @@ class AgentMemoryStore:
             memory_id=str(uuid.uuid4()), content=content.strip(),
             tags=tuple(tags), importance=float(importance), source=source,
             created_at=moment.isoformat(), expires_at=expires,
-            namespace=namespace)
+            namespace=namespace,
+            effective_importance=float(importance))
         with closing(self._connect()) as db:
             db.execute(
                 "INSERT INTO agent_memories(id,content,tags_json,"
@@ -167,17 +243,21 @@ class AgentMemoryStore:
                  record.importance, record.source, record.created_at,
                  record.expires_at, record.namespace))
             db.commit()
+        self._semantic_cache = None
         return record
 
     def recall(self, query: str, *, tags: list[str] | None = None,
                limit: int = 5, now: datetime | None = None,
                min_score: float = 0.0,
                namespace: str | None = None,
-               include_shared: bool = True) -> list[MemoryRecord]:
-        """关键词+标签+重要性评分召回；过期记忆不召回并顺手清理。
+               include_shared: bool = True,
+               read_only: bool = False) -> list[MemoryRecord]:
+        """关键词+标签+重要性评分召回；过期记忆不召回。
 
         namespace=None 为旧口径（全部）；指定角色时只召回该角色区
         （include_shared 时加共享区），其他角色私有记忆永不串入。
+        read_only=True（评估口径）：不 purge 过期、不刷
+        access_count/last_accessed_at，过期行仅过滤不删除。
         """
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
@@ -195,8 +275,11 @@ class AgentMemoryStore:
             namespace = validate_memory_namespace(namespace)
         if type(include_shared) is not bool:
             raise ValueError("include_shared must be bool")
-        moment = now or _now()
-        self.purge_expired(now=moment)
+        if type(read_only) is not bool:
+            raise ValueError("read_only must be bool")
+        moment = _checked_now(now)
+        if not read_only:
+            self.purge_expired(now=moment)
         query_tokens = _tokens(query or "")
         wanted_tags = {t.casefold() for t in (tags or [])}
         with closing(self._connect()) as db:
@@ -216,6 +299,8 @@ class AgentMemoryStore:
                     (namespace,)).fetchall()
             scored: list[MemoryRecord] = []
             for row in rows:
+                if _row_expired(row, moment):
+                    continue  # 过期不召回（只读模式不 purge）
                 decoded = self._decode_row(row)
                 if decoded is None:
                     continue  # corrupt row: skip, never sink recall
@@ -225,8 +310,8 @@ class AgentMemoryStore:
                                & {t.casefold() for t in row_tags})
                 if overlap == 0 and tag_hits == 0:
                     continue
-                score = overlap * 2.0 + tag_hits * 3.0 \
-                    + float(row["importance"])
+                effective = self._row_effective(row, moment)
+                score = overlap * 2.0 + tag_hits * 3.0 + effective
                 if score < min_score:
                     continue
                 scored.append(MemoryRecord(
@@ -234,26 +319,31 @@ class AgentMemoryStore:
                     tags=row_tags, importance=float(row["importance"]),
                     source=row["source"], created_at=row["created_at"],
                     expires_at=row["expires_at"], score=score,
-                    namespace=self._row_namespace(row)))
+                    namespace=self._row_namespace(row),
+                    effective_importance=effective))
             scored.sort(key=lambda r: (-r.score, r.created_at))
             top = scored[:limit]
-            for record in top:
-                db.execute(
-                    "UPDATE agent_memories SET access_count="
-                    "access_count+1, last_accessed_at=? WHERE id=?",
-                    (moment.isoformat(), record.memory_id))
-            db.commit()
+            if not read_only:
+                for record in top:
+                    db.execute(
+                        "UPDATE agent_memories SET access_count="
+                        "access_count+1, last_accessed_at=? WHERE id=?",
+                        (moment.isoformat(), record.memory_id))
+                db.commit()
         return top
 
     def semantic_recall(self, query: str, *, limit: int = 5,
                         now: datetime | None = None,
                         namespace: str | None = None,
                         include_shared: bool = True,
-                        min_score: float = 0.02) -> list[MemoryRecord]:
+                        min_score: float = 0.02,
+                        read_only: bool = False) -> list[MemoryRecord]:
         """TF-IDF 语义召回：相似度 + 重要性微加权。
 
         命名空间隔离与 recall 同口径（指定角色只看本区+共享区）；
         过期不召回、坏行跳过；无语义命中降级关键词 recall。
+        read_only=True（评估口径）：不 purge、不刷访问计数，
+        索引构建一次缓存复用（文件状态/过期集变化才重建）。
         """
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
@@ -263,10 +353,13 @@ class AgentMemoryStore:
             namespace = validate_memory_namespace(namespace)
         if type(include_shared) is not bool:
             raise ValueError("include_shared must be bool")
+        if type(read_only) is not bool:
+            raise ValueError("read_only must be bool")
         if not query.strip():
             return []
-        moment = now or _now()
-        self.purge_expired(now=moment)
+        moment = _checked_now(now)
+        if not read_only:
+            self.purge_expired(now=moment)
         with closing(self._connect()) as db:
             if namespace is None:
                 rows = db.execute(
@@ -285,22 +378,41 @@ class AgentMemoryStore:
                     (namespace,)).fetchall()
             healthy: list[tuple[Any, tuple[str, ...]]] = []
             for row in rows:
+                if _row_expired(row, moment):
+                    continue
                 decoded = self._decode_row(row)
                 if decoded is not None:
                     healthy.append((row, decoded))
             if not healthy:
                 return []
-            index = TfidfIndex([
-                (row["id"],
-                 f"{row['content']} {' '.join(tags)}")
-                for row, tags in healthy])
+            # 索引复用：键 = 命名空间口径 + 文件状态 + 健康行
+            # ID/过期集指纹；评估只读多查询只构建一次。
+            try:
+                info = self.path.stat()
+                stat_key = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                stat_key = None
+            fingerprint = (
+                namespace, include_shared, stat_key,
+                tuple(row["id"] for row, _tags in healthy))
+            cache = self._semantic_cache
+            if cache is not None and cache[0] == fingerprint \
+                    and stat_key is not None:
+                index = cache[1]
+            else:
+                index = TfidfIndex([
+                    (row["id"],
+                     f"{row['content']} {' '.join(tags)}")
+                    for row, tags in healthy])
+                self._semantic_cache = (fingerprint, index)
             by_id = {row["id"]: (row, tags)
                      for row, tags in healthy}
             scored: list[MemoryRecord] = []
             for memory_id, similarity in index.query(
                     query, limit=limit, min_score=min_score):
                 row, tags = by_id[memory_id]
-                score = similarity + float(row["importance"]) * 0.05
+                effective = self._row_effective(row, moment)
+                score = similarity + effective * 0.05
                 scored.append(MemoryRecord(
                     memory_id=row["id"], content=row["content"],
                     tags=tags, importance=float(row["importance"]),
@@ -308,20 +420,23 @@ class AgentMemoryStore:
                     created_at=row["created_at"],
                     expires_at=row["expires_at"],
                     score=round(score, 6),
-                    namespace=self._row_namespace(row)))
+                    namespace=self._row_namespace(row),
+                    effective_importance=effective))
             if not scored:
                 return self.recall(
                     query, limit=limit, now=moment,
                     namespace=namespace,
-                    include_shared=include_shared)
+                    include_shared=include_shared,
+                    read_only=read_only)
             scored.sort(key=lambda r: (-r.score, r.created_at))
             top = scored[:limit]
-            for record in top:
-                db.execute(
-                    "UPDATE agent_memories SET access_count="
-                    "access_count+1, last_accessed_at=? WHERE id=?",
-                    (moment.isoformat(), record.memory_id))
-            db.commit()
+            if not read_only:
+                for record in top:
+                    db.execute(
+                        "UPDATE agent_memories SET access_count="
+                        "access_count+1, last_accessed_at=? WHERE id=?",
+                        (moment.isoformat(), record.memory_id))
+                db.commit()
         return top
 
 
@@ -353,7 +468,7 @@ class AgentMemoryStore:
         return tuple(tags)
 
     def purge_expired(self, *, now: datetime | None = None) -> int:
-        moment = (now or _now()).isoformat()
+        moment = _checked_now(now).isoformat()
         with closing(self._connect()) as db:
             cursor = db.execute(
                 "DELETE FROM agent_memories WHERE expires_at IS NOT NULL "
@@ -389,13 +504,28 @@ class AgentMemoryStore:
                 if isinstance(row[0], str)
                 and _NAMESPACE_RE.fullmatch(row[0])}
 
+    @staticmethod
+    def _row_effective(row, moment: datetime,
+                       half_life_days: float =
+                       DEFAULT_MEMORY_HALF_LIFE_DAYS) -> float:
+        keys = row.keys() if hasattr(row, "keys") else ()
+        return effective_importance(
+            row["importance"], created_at=row["created_at"],
+            last_accessed_at=row["last_accessed_at"]
+            if "last_accessed_at" in keys else None,
+            access_count=row["access_count"]
+            if "access_count" in keys else 0,
+            now=moment, half_life_days=half_life_days)
+
     def recent(self, limit: int = 10,
-               namespace: str | None = None) -> list[MemoryRecord]:
+               namespace: str | None = None,
+               now: datetime | None = None) -> list[MemoryRecord]:
         """最近沉淀的记忆（不计召回、不改访问计数）。"""
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
         if namespace is not None:
             namespace = validate_memory_namespace(namespace)
+        moment = _checked_now(now)
         with closing(self._connect()) as db:
             if namespace is None:
                 rows = db.execute(
@@ -416,10 +546,149 @@ class AgentMemoryStore:
                 tags=tags, importance=float(row["importance"]),
                 source=row["source"], created_at=row["created_at"],
                 expires_at=row["expires_at"],
-                namespace=self._row_namespace(row)))
+                namespace=self._row_namespace(row),
+                effective_importance=self._row_effective(
+                    row, moment)))
             if len(records) >= limit:
                 break
         return records
+
+    def decay_report(self, *, now: datetime | None = None,
+                     half_life_days: float =
+                     DEFAULT_MEMORY_HALF_LIFE_DAYS,
+                     limit: int = 50,
+                     namespace: str | None = None) -> dict:
+        """记忆衰减与整理建议（只建议、绝不删除/改写）。
+
+        逐条算有效重要性，标记：已过期仍在库、长期未访问且
+        有效重要性极低（归档候选）、低价值待复核、内容重复、
+        无标签老记忆、高重要性久未验证。报告只读：不清理过期、
+        不改重要性、不动访问计数，处置须人工决定。
+        """
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be within [1, 200]")
+        if isinstance(half_life_days, bool) or not isinstance(
+                half_life_days, (int, float)) \
+                or not math.isfinite(half_life_days) \
+                or not 1.0 <= half_life_days <= 3650.0:
+            raise ValueError(
+                "half_life_days must be within [1, 3650]")
+        if namespace is not None:
+            namespace = validate_memory_namespace(namespace)
+        moment = _checked_now(now)
+        with closing(self._connect()) as db:
+            if namespace is None:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories "
+                    "ORDER BY created_at ASC LIMIT 2001").fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM agent_memories WHERE namespace=? "
+                    "ORDER BY created_at ASC LIMIT 2001",
+                    (namespace,)).fetchall()
+        truncated = len(rows) > 2000
+        rows = rows[:2000]
+        healthy = []
+        for row in rows:
+            tags = self._decode_row(row)
+            if tags is not None:
+                healthy.append((row, tags))
+        # 内容重复：归一化文本相同保留重要性最高/最新一条，
+        # 其余标重复待复核（同命名空间内判定，不跨角色区）。
+        groups: dict[tuple[str, str], list] = {}
+        for row, tags in healthy:
+            normalized = " ".join(row["content"].casefold().split())
+            groups.setdefault(
+                (self._row_namespace(row), normalized),
+                []).append(row)
+        duplicate_ids: set[str] = set()
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            keeper = max(members, key=lambda r: (
+                float(r["importance"]), r["created_at"], r["id"]))
+            duplicate_ids.update(
+                r["id"] for r in members if r["id"] != keeper["id"])
+        counts: dict[str, int] = {}
+        suggestions = []
+        for row, tags in healthy:
+            keys = row.keys()
+            access_count = row["access_count"] \
+                if "access_count" in keys \
+                and type(row["access_count"]) is int else 0
+            access_count = min(max(access_count, 0), 1_000_000)
+            last_accessed = row["last_accessed_at"] \
+                if "last_accessed_at" in keys else None
+            effective = self._row_effective(
+                row, moment, float(half_life_days))
+            anchor = _parse_moment(last_accessed) \
+                or _parse_moment(row["created_at"])
+            age_days = round(max(
+                (moment - anchor).total_seconds() / 86400.0, 0.0), 1) \
+                if anchor else None
+            expires = _parse_moment(row["expires_at"])
+            reasons: list[str] = []
+            # 坏时间戳标记：created/last_accessed/expires 任一
+            # 非空但不可解析，衰减锚点不可信，须人工复核。
+            if _parse_moment(row["created_at"]) is None \
+                    or (last_accessed is not None
+                        and _parse_moment(last_accessed) is None) \
+                    or (row["expires_at"] is not None
+                        and expires is None):
+                reasons.append("bad_timestamp")
+            if expires is not None and expires <= moment:
+                reasons.append("expired_present")
+            if row["id"] in duplicate_ids:
+                reasons.append("duplicate_content")
+            if age_days is not None and age_days >= 180 \
+                    and access_count == 0 and effective < 0.05:
+                reasons.append("archive_candidate")
+            elif effective < 0.15 and age_days is not None \
+                    and age_days >= 90:
+                reasons.append("low_effective_importance")
+            if not tags and age_days is not None and age_days >= 90:
+                reasons.append("untagged_old")
+            if float(row["importance"]) >= 0.8 \
+                    and age_days is not None and age_days >= 180 \
+                    and access_count == 0:
+                reasons.append("verify_still_valid")
+            if not reasons:
+                continue
+            for reason in reasons:
+                counts[reason] = counts.get(reason, 0) + 1
+            suggestions.append({
+                "memory_id": row["id"],
+                "ref_id": f"memory:{row['id']}",
+                "namespace": self._row_namespace(row),
+                "preview": " ".join(
+                    "".join(
+                        ch if unicodedata.category(ch)[0] != "C"
+                        else " "
+                        for ch in row["content"]).split())[:120],
+                "tags": list(tags),
+                "importance": float(row["importance"]),
+                "effective_importance": effective,
+                "age_days": age_days,
+                "access_count": access_count,
+                "last_accessed_at": last_accessed,
+                "expires_at": row["expires_at"],
+                "reasons": reasons,
+                "suggestion": "人工复核后决定保留/归档/删除，"
+                              "平台不自动处置",
+            })
+        suggestions.sort(key=lambda item: (
+            item["effective_importance"], item["memory_id"]))
+        return {
+            "generated_at": moment.isoformat(),
+            "half_life_days": float(half_life_days),
+            "total_memories": len(healthy),
+            "scanned": len(rows),
+            "truncated": truncated,
+            "flagged": len(suggestions),
+            "counts": counts,
+            "action": "suggestions_only_no_delete",
+            "suggestions": suggestions[:limit],
+        }
 
 
 # ------------------------------------------------------------ 任务信封

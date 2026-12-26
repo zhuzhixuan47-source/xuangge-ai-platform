@@ -31,6 +31,9 @@ CANDLES_PATH = "/api/v5/market/candles"
 ALLOWED_BARS = ("1m", "5m", "15m", "30m", "1H", "4H", "1D")
 _INSTRUMENT = re.compile(r"^[A-Z0-9]{2,10}-USDT-SWAP$")
 MAX_LIMIT = 300  # OKX public candles page size cap
+# R4 大小上限：本地 K 线文件字节/根数围栏，防巨型文件 DoS。
+MAX_CANDLE_FILE_BYTES = 16 * 1024 * 1024
+MAX_CANDLE_ROWS = 100_000
 
 # transport(url, timeout) -> (status, body_text)
 Transport = Callable[[str, float], "tuple[int, str]"]
@@ -77,7 +80,7 @@ def parse_candle_rows(payload: Any) -> list[Candle]:
         code = payload.get("code") if isinstance(payload, dict) else None
         raise CandleDataError(f"OKX candles error code={code}")
     rows = payload.get("data")
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or len(rows) > MAX_CANDLE_ROWS:
         raise CandleDataError("OKX candles payload missing data list")
     candles: list[Candle] = []
     for row in rows:
@@ -148,6 +151,9 @@ def candle_file(inst_id: str, bar: str,
 def save_candles(candles: list[Candle], inst_id: str, bar: str, *,
                  directory: str | Path | None = None,
                  fetched_at: str | None = None) -> Path:
+    if len(candles) > MAX_CANDLE_ROWS:
+        raise CandleDataError(
+            f"candle count exceeds {MAX_CANDLE_ROWS}")
     path = candle_file(inst_id, bar, directory)
     path.parent.mkdir(parents=True, exist_ok=True)
     document = {
@@ -161,17 +167,26 @@ def save_candles(candles: list[Candle], inst_id: str, bar: str, *,
         "candles": [[c.ts, c.open, c.high, c.low, c.close]
                     for c in candles],
     }
+    serialized = json.dumps(document, ensure_ascii=False,
+                            allow_nan=False)
+    if len(serialized.encode("utf-8")) > MAX_CANDLE_FILE_BYTES:
+        raise CandleDataError("candle file would exceed size limit")
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(document, ensure_ascii=False),
-                   encoding="utf-8")
+    tmp.write_text(serialized, encoding="utf-8")
     os.replace(tmp, path)
     return path
 
 
 def load_candles(path: str | Path) -> tuple[dict[str, Any], list[Candle]]:
-    document = json.loads(Path(path).read_text(encoding="utf-8"))
+    # 大小上限围栏：限长读，超限拒绝不全量载入。
+    with open(path, "rb") as stream:
+        raw = stream.read(MAX_CANDLE_FILE_BYTES + 1)
+    if len(raw) > MAX_CANDLE_FILE_BYTES:
+        raise CandleDataError(f"candle file too large: {path}")
+    document = json.loads(raw.decode("utf-8"))
     if not isinstance(document, dict) \
-            or not isinstance(document.get("candles"), list):
+            or not isinstance(document.get("candles"), list) \
+            or len(document["candles"]) > MAX_CANDLE_ROWS:
         raise CandleDataError(f"not a candle file: {path}")
     candles = [Candle(int(r[0]), float(r[1]), float(r[2]), float(r[3]),
                       float(r[4])) for r in document["candles"]]

@@ -13,11 +13,15 @@
 - 记忆共享默认 deny，显式白名单才导出；疑似密钥内容（中英文
   标签、AKIA/ghp_/JWT/Bearer/64hex 等格式、category 字段、
   整包复扫）一律剔除或整包拒绝；共享包带过期与 verify 函数。
-- 联邦审计链（v0.5，R3 残余收尾）：委托构建/受理判定、共享
-  判定/导出、广告/回执核验等决策写入 federation_audit 哈希链
-  （data/federation_audit.sqlite3，复用 observability 链校验，
-  篡改/删除/重排可检出）；链上只存事件/对端/决策/脱敏预览/
-  摘要，任务原文、记忆内容与密钥永不入链。
+- 联邦审计链（v0.5，R3 残余收尾；R4 锚点加固）：委托构建/
+  受理判定、共享判定/导出、广告/回执核验等决策写入
+  federation_audit 哈希链（data/federation_audit.sqlite3，
+  复用 observability 链校验）+ DB 外 HMAC 检查点锚点
+  （federation_audit.checkpoint.json/.key 独立文件），篡改/
+  中间删除/重排/尾删/删库（检查点尚在）/整链重算均可检出；
+  链列已存在时 NULL 哈希行不回填洗白，校验失败拒绝追加。
+  构造/list/verify/status 真只读，不建库。链上只存事件/对端/
+  决策/结构化脱敏预览/摘要，任务原文、记忆内容与密钥永不入链。
 
 本模块不联网、不监听端口、不发请求；真实传输与对端身份核验
 留待 Cameron 批准后再接（届时须换非对称签名与传输层认证）。
@@ -45,7 +49,9 @@ from typing import Any
 
 from . import __version__
 from .observability import (
-    AUDIT_CHAINS, chain_values, ensure_chain_columns, verify_chain)
+    AUDIT_CHAINS, chain_values, checkpoint_issues,
+    checkpoint_paths, ensure_chain_columns, readonly_uri,
+    verify_chain, write_audit_checkpoint)
 
 SCHEMA_VERSION = 1
 MAX_TEXT_CHARS = 4000
@@ -1434,49 +1440,93 @@ FEDERATION_AUDIT_DECISIONS = frozenset({
     "rejected", "verified", "failed",
 })
 _MAX_AUDIT_PREVIEW_CHARS = 200
+_MAX_AUDIT_DETAIL_CHARS = 2048  # 入参先限长 2KB 再扫描，防大文本 DoS
+# 结构化预览白名单字段：预览只保留 key=value 且 value 过格式
+# 校验的令牌，无标签自由文本（任务原文/敏感原文）一律不存。
+_AUDIT_PREVIEW_KEYS = frozenset({
+    "delegation", "capability", "namespace", "budget_usd",
+    "reason_code", "identity", "advertisement", "share",
+    "receipt", "trust_level", "decision",
+})
+_AUDIT_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
+_NAMESPACE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_BUDGET_VALUE_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+
+
+def _audit_field_value(key: str, value: str) -> str:
+    """结构化字段值格式校验；不合法一律占位，不原文拼入。"""
+    if key == "delegation":
+        return value if _DELEGATION_ID_RE.match(value) else "<invalid>"
+    if key == "capability":
+        return value if value in DELEGABLE_CAPABILITIES \
+            or value in NEVER_DELEGABLE else "<invalid>"
+    if key == "namespace":
+        return value if _NAMESPACE_VALUE_RE.match(value) \
+            and not _contains_secret(value) else "<invalid>"
+    if key == "budget_usd":
+        return value if _BUDGET_VALUE_RE.match(value) else "<invalid>"
+    return value if _AUDIT_VALUE_RE.match(value) \
+        and not _contains_secret(value) else "<invalid>"
 
 
 def _audit_preview(detail: str) -> str:
-    """审计预览脱敏：疑似密钥整段替换，控制字符剥除，限长。"""
-    text = detail or ""
+    """审计预览脱敏（结构化字段口径）。
+
+    入参先限长 2KB 再扫描；疑似密钥整段替换；控制字符（含
+    \n\t）剥除；只保留白名单 key=value 结构化令牌且 value
+    过格式校验，无标签敏感原文不存。
+    """
+    text = (detail or "")[:_MAX_AUDIT_DETAIL_CHARS]
     if _contains_secret(text):
         return "[疑似密钥已脱敏]"
     cleaned = "".join(
-        ch for ch in text
-        if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
-    return cleaned.strip()[:_MAX_AUDIT_PREVIEW_CHARS]
+        ch if unicodedata.category(ch)[0] != "C" else " "
+        for ch in text)
+    kept: list[str] = []
+    for token in cleaned.split():
+        key, sep, value = token.partition("=")
+        if not sep or key not in _AUDIT_PREVIEW_KEYS:
+            continue
+        kept.append(f"{key}={_audit_field_value(key, value)}")
+        if len(" ".join(kept)) >= _MAX_AUDIT_PREVIEW_CHARS:
+            break
+    if not kept:
+        return "[结构化详情已省略]"
+    return " ".join(kept)[:_MAX_AUDIT_PREVIEW_CHARS]
 
 
 class FederationAuditLog:
     """联邦决策审计哈希链（data/federation_audit.sqlite3）。
 
     委托/共享等决策逐条留痕：chain_seq/prev_hash/row_hash 复用
-    observability 哈希链，校验可发现篡改、删除、插入与重排。
-    只存事件/对端实例/决策/脱敏预览/预览摘要，任务原文、记忆
-    内容、签名与密钥永不入链。写入走 BEGIN IMMEDIATE 事务，
-    并发记录不分叉。
+    observability 哈希链，DB 外 HMAC 检查点锚点（独立
+    checkpoint/key 文件）使尾删/删库/整链重算可检出。只存
+    事件/对端实例/决策/结构化脱敏预览/预览摘要，任务原文、
+    记忆内容、签名与密钥永不入链。
+
+    构造/list/verify/has_event 真只读：不建目录、不建库、不
+    ensure；DB 缺失 list 返回 []，verify 按检查点联动口径
+    （检查点/密钥残留而 DB 缺失 = 删库，ok=False；全无文件
+    = 未初始化，ok=True）。record 写前校验链+检查点一致
+    （旧库有行无检查点：校验链后建检查点迁移），写后更新
+    检查点；校验失败拒绝追加（fail-closed）。写入走
+    BEGIN IMMEDIATE 事务，并发记录不分叉。
     """
 
     def __init__(self, db_path: str | Path):
+        # 真只读构造：仅记路径，落盘只发生在 record。
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(
-                self.db_path, isolation_level=None, timeout=10)) as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS federation_audit (
-                    audit_id TEXT PRIMARY KEY, at TEXT NOT NULL,
-                    event TEXT NOT NULL, peer_instance TEXT NOT NULL,
-                    decision TEXT NOT NULL,
-                    detail_preview TEXT NOT NULL,
-                    detail_digest TEXT NOT NULL)""")
-            ensure_chain_columns(
-                db, FEDERATION_AUDIT_TABLE, FEDERATION_AUDIT_FIELDS)
-            db.commit()
 
     @classmethod
     def for_data_dir(cls, data_dir: str | Path) -> "FederationAuditLog":
         return cls(Path(data_dir) / FEDERATION_AUDIT_DB)
+
+    def _checkpoint_issues(self, result: dict) -> list[str]:
+        return checkpoint_issues(
+            self.db_path, table=FEDERATION_AUDIT_TABLE,
+            rows=result["rows"],
+            head_seq=result.get("head_seq", 0),
+            head_hash=result.get("head_hash", "0" * 64))
 
     def record(self, event: str, *, decision: str,
                peer_instance: str = "", detail: str = "") -> dict:
@@ -1500,69 +1550,243 @@ class FederationAuditLog:
             "detail_digest": hashlib.sha256(
                 preview.encode("utf-8")).hexdigest(),
         }
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(
                 self.db_path, isolation_level=None, timeout=10)) as db:
             db.execute("BEGIN IMMEDIATE")
-            seq, prev, row_hash = chain_values(
-                db, FEDERATION_AUDIT_TABLE, payload)
-            db.execute(
-                "INSERT INTO federation_audit(audit_id,at,event,"
-                "peer_instance,decision,detail_preview,detail_digest,"
-                "chain_seq,prev_hash,row_hash) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (payload["audit_id"], payload["at"], event, peer,
-                 decision, preview, payload["detail_digest"],
-                 seq, prev, row_hash))
-            db.commit()
+            try:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS federation_audit (
+                        audit_id TEXT PRIMARY KEY, at TEXT NOT NULL,
+                        event TEXT NOT NULL, peer_instance TEXT NOT NULL,
+                        decision TEXT NOT NULL,
+                        detail_preview TEXT NOT NULL,
+                        detail_digest TEXT NOT NULL)""")
+                ensure_chain_columns(
+                    db, FEDERATION_AUDIT_TABLE, FEDERATION_AUDIT_FIELDS)
+                # 写前校验：链本身 + 检查点锚点。旧库有行无
+                # 检查点且无密钥时允许迁移（校验链后写后建
+                # 检查点）；其余不一致一律拒绝追加。
+                before = verify_chain(
+                    db, FEDERATION_AUDIT_TABLE, FEDERATION_AUDIT_FIELDS)
+                if not before["ok"]:
+                    raise FederationError(
+                        "联邦审计链校验失败，拒绝追加："
+                        + "；".join(before["issues"][:3]))
+                issues = self._checkpoint_issues(before)
+                checkpoint_path, key_path = checkpoint_paths(
+                    self.db_path)
+                migrating = bool(issues) and before["rows"] > 0 \
+                    and not checkpoint_path.exists() \
+                    and not checkpoint_path.is_symlink() \
+                    and not key_path.exists() \
+                    and not key_path.is_symlink()
+                if issues and not migrating:
+                    raise FederationError(
+                        "联邦审计链与检查点不一致，拒绝追加："
+                        + "；".join(issues[:3]))
+                try:
+                    seq, prev, row_hash = chain_values(
+                        db, FEDERATION_AUDIT_TABLE, payload)
+                except ValueError as exc:
+                    raise FederationError(str(exc)) from exc
+                db.execute(
+                    "INSERT INTO federation_audit(audit_id,at,event,"
+                    "peer_instance,decision,detail_preview,"
+                    "detail_digest,chain_seq,prev_hash,row_hash) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (payload["audit_id"], payload["at"], event, peer,
+                     decision, preview, payload["detail_digest"],
+                     seq, prev, row_hash))
+                db.commit()
+            except BaseException:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        # 写后更新检查点：在独立写事务内重读链头再写，串行化
+        # 并发 record 的检查点顺序（检查点只前进不回退）。
+        try:
+            with closing(sqlite3.connect(
+                    self.db_path, isolation_level=None,
+                    timeout=10)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    after = verify_chain(
+                        db, FEDERATION_AUDIT_TABLE,
+                        FEDERATION_AUDIT_FIELDS)
+                    if not after["ok"]:
+                        raise FederationError(
+                            "联邦审计链写后校验失败："
+                            + "；".join(after["issues"][:3]))
+                    write_audit_checkpoint(
+                        self.db_path, table=FEDERATION_AUDIT_TABLE,
+                        rows=after["rows"],
+                        head_seq=after["head_seq"],
+                        head_hash=after["head_hash"])
+                    db.commit()
+                except BaseException:
+                    try:
+                        db.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
+        except FederationError:
+            raise
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise FederationError(
+                f"联邦审计检查点更新失败（{type(exc).__name__}），"
+                "链与检查点将不一致，后续校验/追加 fail-closed"
+            ) from exc
         return {**payload, "chain_seq": seq, "prev_hash": prev,
                 "row_hash": row_hash}
 
     def record_delegation_evaluation(self, envelope: Any,
                                      verdict: dict) -> dict:
-        """委托受理判定留痕（只记信封 ID/能力/判定，不记任务原文）。"""
+        """委托受理判定留痕（只记校验过的 ID/能力/判定码）。
+
+        delegation_id/capability 格式不合法占位，reason 原文
+        不入链（只记 decision 派生的 reason_code）。
+        """
         body = envelope if isinstance(envelope, dict) else {}
         decision = str(verdict.get("decision") or "rejected")
         if decision not in FEDERATION_AUDIT_DECISIONS:
             decision = "rejected"
+        delegation = body.get("delegation_id")
+        capability = body.get("capability")
         return self.record(
             "delegation_evaluated", decision=decision,
             peer_instance=str(body.get("from_instance") or "")
             if _INSTANCE_ID_RE.match(
                 str(body.get("from_instance") or "")) else "",
-            detail=(f"delegation={body.get('delegation_id', '')} "
-                    f"capability={body.get('capability', '')} "
-                    f"reason={verdict.get('reason', '')}"))
+            detail=(
+                "delegation="
+                + (delegation if isinstance(delegation, str)
+                   and _DELEGATION_ID_RE.match(delegation)
+                   else "<invalid>")
+                + " capability="
+                + (capability if isinstance(capability, str)
+                   and capability in DELEGABLE_CAPABILITIES
+                   else "<invalid>")
+                + f" reason_code={decision}"))
 
     def record_share_evaluation(self, instance_id: str,
                                 namespace: str,
                                 verdict: dict) -> dict:
-        """记忆共享判定留痕（只记命名空间/判定，不记记忆内容）。"""
+        """记忆共享判定留痕（只记校验过的命名空间/判定码）。"""
+        decision = "allowed" if verdict.get("allowed") else "denied"
+        ns = namespace if isinstance(namespace, str) \
+            and _NAMESPACE_VALUE_RE.match(namespace) \
+            and not _contains_secret(namespace) else "<invalid>"
         return self.record(
-            "share_evaluated",
-            decision="allowed" if verdict.get("allowed") else "denied",
+            "share_evaluated", decision=decision,
             peer_instance=instance_id
             if _INSTANCE_ID_RE.match(instance_id or "") else "",
-            detail=(f"namespace={namespace} "
-                    f"reason={verdict.get('reason', '')}"))
+            detail=f"namespace={ns} reason_code={decision}")
 
     def list(self, limit: int = 20) -> list[dict]:
+        """只读列最近审计行；DB/表缺失返回 []，不建库。"""
         if not isinstance(limit, int) or isinstance(limit, bool) \
                 or not 1 <= limit <= 200:
             raise FederationError("limit 必须在 [1, 200]")
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db:
-            db.row_factory = sqlite3.Row
-            rows = db.execute(
-                "SELECT audit_id,at,event,peer_instance,decision,"
-                "detail_preview,detail_digest,chain_seq,prev_hash,"
-                "row_hash FROM federation_audit "
-                "ORDER BY chain_seq DESC LIMIT ?", (limit,)).fetchall()
+        if not self.db_path.is_file():
+            return []
+        try:
+            with closing(sqlite3.connect(
+                    readonly_uri(self.db_path), uri=True,
+                    timeout=10)) as db:
+                db.row_factory = sqlite3.Row
+                tables = {r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table'")}
+                if FEDERATION_AUDIT_TABLE not in tables:
+                    return []
+                columns = {r[1] for r in db.execute(
+                    f"PRAGMA table_info({FEDERATION_AUDIT_TABLE})")}
+                if not {"chain_seq", "prev_hash", "row_hash"} <= columns:
+                    rows = db.execute(
+                        "SELECT audit_id,at,event,peer_instance,"
+                        "decision,detail_preview,detail_digest "
+                        f"FROM {FEDERATION_AUDIT_TABLE} "
+                        "ORDER BY rowid DESC LIMIT ?",
+                        (limit,)).fetchall()
+                    return [{**dict(r), "chain_seq": None,
+                             "prev_hash": None, "row_hash": None}
+                            for r in rows]
+                rows = db.execute(
+                    "SELECT audit_id,at,event,peer_instance,decision,"
+                    "detail_preview,detail_digest,chain_seq,prev_hash,"
+                    f"row_hash FROM {FEDERATION_AUDIT_TABLE} "
+                    "ORDER BY chain_seq DESC LIMIT ?",
+                    (limit,)).fetchall()
+        except sqlite3.Error as exc:
+            raise FederationError(
+                f"联邦审计链只读打开失败（{type(exc).__name__}）"
+            ) from exc
         return [dict(r) for r in rows]
 
+    def has_event(self, event: str, peer_instance: str = "") -> bool:
+        """只读查某事件（可选对端）是否已有审计行；缺失 False。"""
+        if event not in FEDERATION_AUDIT_EVENTS:
+            raise FederationError(f"未知联邦审计事件 {event!r}")
+        if peer_instance:
+            _check_instance_id(peer_instance, "peer_instance")
+        if not self.db_path.is_file():
+            return False
+        try:
+            with closing(sqlite3.connect(
+                    readonly_uri(self.db_path), uri=True,
+                    timeout=10)) as db:
+                tables = {r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table'")}
+                if FEDERATION_AUDIT_TABLE not in tables:
+                    return False
+                if peer_instance:
+                    row = db.execute(
+                        f"SELECT 1 FROM {FEDERATION_AUDIT_TABLE} "
+                        "WHERE event=? AND peer_instance=? LIMIT 1",
+                        (event, peer_instance)).fetchone()
+                else:
+                    row = db.execute(
+                        f"SELECT 1 FROM {FEDERATION_AUDIT_TABLE} "
+                        "WHERE event=? LIMIT 1", (event,)).fetchone()
+        except sqlite3.Error as exc:
+            raise FederationError(
+                f"联邦审计链只读打开失败（{type(exc).__name__}）"
+            ) from exc
+        return row is not None
+
     def verify(self) -> dict:
-        """只读校验哈希链完整性（序号/链接/重算一致）。"""
-        with closing(sqlite3.connect(
-                f"file:{self.db_path}?mode=ro", uri=True)) as db:
-            result = verify_chain(
-                db, FEDERATION_AUDIT_TABLE, FEDERATION_AUDIT_FIELDS)
+        """只读校验哈希链+检查点锚点；不建库不 ensure。
+
+        DB 缺失：检查点/密钥残留（删库）ok=False；全无文件
+        （未初始化）available=False、ok=True、rows=0。
+        """
+        if not self.db_path.is_file():
+            result = {"table": FEDERATION_AUDIT_TABLE,
+                      "available": False, "ok": True, "rows": 0,
+                      "issues": [], "head_seq": 0,
+                      "head_hash": "0" * 64}
+            issues = self._checkpoint_issues(result)
+            result["issues"] = issues
+            result["ok"] = not issues
+            result["database"] = FEDERATION_AUDIT_DB
+            return result
+        try:
+            with closing(sqlite3.connect(
+                    readonly_uri(self.db_path), uri=True)) as db:
+                result = verify_chain(
+                    db, FEDERATION_AUDIT_TABLE, FEDERATION_AUDIT_FIELDS)
+        except sqlite3.Error as exc:
+            result = {"table": FEDERATION_AUDIT_TABLE,
+                      "available": True, "ok": False, "rows": 0,
+                      "issues": [f"读取失败 {type(exc).__name__}"],
+                      "head_seq": 0, "head_hash": "0" * 64}
+        issues = self._checkpoint_issues(result)
+        if issues:
+            result["issues"] = list(result["issues"]) + issues
+            result["ok"] = False
         result["database"] = FEDERATION_AUDIT_DB
         return result

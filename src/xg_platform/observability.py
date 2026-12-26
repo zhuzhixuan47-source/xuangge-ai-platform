@@ -7,19 +7,31 @@
 console_audit / federation_audit 每行带
 chain_seq（连续序号）、prev_hash（前条 row_hash）、row_hash
 （sha256(prev_hash + seq + 不可变字段规范 JSON)）。校验可发现
-篡改、删除、插入与重排。历史行在首次 ensure 时按 rowid 顺序
-回填建链（回填前的篡改不可追溯，此后全程可验）。
+篡改、中间删除、插入与重排。历史行只在链列新建（首次迁移）
+时按 rowid 顺序一次性回填建链；链列已存在时出现的 NULL 哈希
+行不回填（防插入后洗白），校验报 issue 且拒绝继续追加。
+尾部删除/整链重算对无锚点链不可检出：仅 federation_audit 有
+DB 外 HMAC 检查点锚点（链头 rows/head_seq/head_hash，密钥与
+检查点均为独立文件），其尾删/删库/重算可检出；其余链不宣称
+尾删可检出。
 tool_audit 的 status/finished_at/output_chars 为完成时更新字段，
 不纳入哈希（纳入不可变字段：audit_id/at/agent/tool/capability/
-arguments_digest）；其余两表全字段纳入。
+arguments_digest）；其余表全字段纳入。
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import math
+import os
+import re
+import secrets
 import shutil
 import sqlite3
+import stat
 import uuid
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,27 +77,64 @@ def _row_hash(prev_hash: str, seq: int, payload: dict) -> str:
 
 
 # ------------------------------------------------------------ 哈希链
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _check_ident(name: str) -> str:
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise ValueError(f"非法表/列名 {name!r}")
+    return name
+
+
+def readonly_uri(path: str | Path) -> str:
+    """只读 SQLite URI：Path.as_uri 正确转义特殊字符（# ? 空格等）。"""
+    return Path(path).expanduser().resolve().as_uri() + "?mode=ro"
+
+
 def ensure_chain_columns(db: sqlite3.Connection, table: str,
-                         hash_fields: tuple[str, ...]) -> None:
-    """加链列并回填历史行（幂等）。调用方负责事务/提交。"""
+                         hash_fields: tuple[str, ...]) -> bool:
+    """加链列；仅链列新建时一次性回填历史行（幂等）。
+
+    链列已全部存在时 NULL 哈希行不回填——那是迁移后插入的
+    未入链行，回填等于洗白；verify_chain 报 issue，chain_values
+    拒绝追加。调用方负责事务/提交。返回是否发生迁移回填。
+    """
+    _check_ident(table)
+    for field_name in hash_fields:
+        _check_ident(field_name)
     columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
     if not columns:
-        return
+        return False
+    newly_added = False
     for name, kind in (("chain_seq", "INTEGER"),
                        ("prev_hash", "TEXT"), ("row_hash", "TEXT")):
         if name not in columns:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            newly_added = True
+    # chain_seq 唯一索引：存量重复时建索引失败不崩溃（verify 报
+    # 序号问题、chain_values 拒绝追加），修复重复后下次 ensure
+    # 自动补建。NULL 不受唯一约束，NULL 行由校验口径处理。
+    try:
+        db.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS "
+            f"idx_{table}_chain_seq_unique ON {table}(chain_seq)")
+    except sqlite3.Error:
+        pass
+    if not newly_added:
+        return False
     rows = db.execute(
         f"SELECT rowid, {', '.join(hash_fields)} FROM {table} "
         "WHERE row_hash IS NULL ORDER BY rowid").fetchall()
     if not rows:
-        return
+        return True
     last = db.execute(
         f"SELECT chain_seq, row_hash FROM {table} "
         "WHERE row_hash IS NOT NULL ORDER BY chain_seq DESC LIMIT 1"
     ).fetchone()
-    seq = int(last[0]) if last else 0
-    prev = str(last[1]) if last else GENESIS_HASH
+    seq = int(last[0]) if last and type(last[0]) is int else 0
+    prev = str(last[1]) if last and isinstance(last[1], str) \
+        else GENESIS_HASH
     for row in rows:
         seq += 1
         payload = {f: row[i + 1] for i, f in enumerate(hash_fields)}
@@ -94,70 +143,375 @@ def ensure_chain_columns(db: sqlite3.Connection, table: str,
             f"UPDATE {table} SET chain_seq=?, prev_hash=?, row_hash=? "
             "WHERE rowid=?", (seq, prev, digest, row[0]))
         prev = digest
+    return True
 
 
 def chain_values(db: sqlite3.Connection, table: str,
                  payload: dict) -> tuple[int, str, str]:
-    """为新行计算 (chain_seq, prev_hash, row_hash)。须在写事务内调用。"""
+    """为新行计算 (chain_seq, prev_hash, row_hash)。须在写事务内调用。
+
+    发现 NULL 哈希行/序号断裂/坏类型一律拒绝追加（fail-closed），
+    不在被篡改或未入链行之后继续建链洗白。
+    """
+    _check_ident(table)
+    stats = db.execute(
+        f"SELECT COUNT(*), "
+        f"SUM(CASE WHEN chain_seq IS NULL OR prev_hash IS NULL "
+        f"OR row_hash IS NULL THEN 1 ELSE 0 END), "
+        f"MIN(chain_seq), MAX(chain_seq) FROM {table}").fetchone()
+    count, null_rows = int(stats[0]), int(stats[1] or 0)
+    if null_rows:
+        raise ValueError(
+            f"{table} 存在 {null_rows} 行 NULL 哈希未入链行，"
+            "拒绝追加（疑似插入洗白）")
+    if count:
+        low, high = stats[2], stats[3]
+        if type(low) is not int or type(high) is not int \
+                or low != 1 or high != count:
+            raise ValueError(
+                f"{table} chain_seq 不连续（rows={count} "
+                f"min={low!r} max={high!r}），拒绝追加")
     last = db.execute(
         f"SELECT chain_seq, row_hash FROM {table} "
-        "WHERE row_hash IS NOT NULL ORDER BY chain_seq DESC LIMIT 1"
-    ).fetchone()
-    seq = (int(last[0]) + 1) if last else 1
-    prev = str(last[1]) if last else GENESIS_HASH
+        "ORDER BY chain_seq DESC LIMIT 1").fetchone()
+    if last is None:
+        seq, prev = 1, GENESIS_HASH
+    else:
+        if type(last[0]) is not int or not isinstance(last[1], str) \
+                or not _HASH_RE.match(last[1]):
+            raise ValueError(f"{table} 链头类型损坏，拒绝追加")
+        seq, prev = int(last[0]) + 1, str(last[1])
     return seq, prev, _row_hash(prev, seq, payload)
 
 
 def verify_chain(db: sqlite3.Connection, table: str,
                  hash_fields: tuple[str, ...]) -> dict:
-    """校验哈希链：序号连续、prev 链接、row_hash 重算一致。"""
+    """校验哈希链：序号连续、prev 链接、row_hash 重算一致。
+
+    坏行类型（NULL/文本序号/非哈希字符串等）报 issue 不崩溃。
+    无 DB 外锚点时尾部删除与整链重算不可检出（见模块 docstring，
+    检查点锚点仅 federation_audit）。
+    """
+    _check_ident(table)
+    for field_name in hash_fields:
+        _check_ident(field_name)
     columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
     if not columns:
         return {"table": table, "available": False, "ok": True,
-                "rows": 0, "issues": []}
+                "rows": 0, "issues": [], "head_seq": 0,
+                "head_hash": GENESIS_HASH}
     if not {"chain_seq", "prev_hash", "row_hash"} <= columns:
         count = db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         return {"table": table, "available": True, "ok": count == 0,
                 "rows": count,
-                "issues": ["哈希链列缺失（旧库未迁移）"] if count else []}
+                "issues": ["哈希链列缺失（旧库未迁移）"] if count else [],
+                "head_seq": 0, "head_hash": GENESIS_HASH}
     rows = db.execute(
         f"SELECT chain_seq, prev_hash, row_hash, "
         f"{', '.join(hash_fields)} FROM {table} "
         "ORDER BY chain_seq").fetchall()
     issues: list[str] = []
     prev = GENESIS_HASH
+    head_seq, head_hash = 0, GENESIS_HASH
     for index, row in enumerate(rows, start=1):
         seq, prev_hash, row_hash = row[0], row[1], row[2]
-        if seq != index:
+        if seq is None or prev_hash is None or row_hash is None:
+            issues.append(
+                f"第 {index} 行哈希链字段为 NULL（未入链行，"
+                "疑似插入洗白）")
+        if type(seq) is not int:
+            issues.append(f"序号类型损坏：期望整数 {index} "
+                          f"实际 {type(seq).__name__} {seq!r}")
+        elif seq != index:
             issues.append(f"序号不连续：期望 {index} 实际 {seq}")
-        if prev_hash != prev:
+        if not isinstance(prev_hash, str) \
+                or not _HASH_RE.match(prev_hash or ""):
+            issues.append(f"seq={seq!r} prev_hash 类型/格式损坏")
+        elif prev_hash != prev:
             issues.append(f"seq={seq} prev_hash 链接断裂")
         payload = {f: row[i + 3] for i, f in enumerate(hash_fields)}
-        if row_hash != _row_hash(prev_hash or "", int(seq or 0), payload):
+        if not isinstance(row_hash, str) \
+                or not _HASH_RE.match(row_hash or ""):
+            issues.append(f"seq={seq!r} row_hash 类型/格式损坏")
+        elif type(seq) is int and isinstance(prev_hash, str) \
+                and row_hash != _row_hash(prev_hash, seq, payload):
             issues.append(f"seq={seq} row_hash 不匹配（疑似篡改）")
-        prev = row_hash or prev
+        if isinstance(row_hash, str) and _HASH_RE.match(row_hash):
+            prev = row_hash
+            head_hash = row_hash
+        if type(seq) is int:
+            head_seq = seq
         if len(issues) >= 10:
             break
     return {"table": table, "available": True, "ok": not issues,
-            "rows": len(rows), "issues": issues}
+            "rows": len(rows), "issues": issues,
+            "head_seq": head_seq, "head_hash": head_hash}
+
+
+# ---------------------------------------------- 联邦链检查点锚点
+# 检查点与密钥均在 DB 外独立文件：<stem>.checkpoint.json /
+# <stem>.checkpoint.key（同目录）。HMAC-SHA256 签名覆盖
+# rows/head_seq/head_hash；尾删、删库（检查点尚在）、整链重算
+# 都会与检查点不一致而校验失败。密钥与检查点同时被删则锚点
+# 失效（残余风险，须靠文件权限/备份策略）。
+_CHECKPOINT_MAX_BYTES = 16 * 1024
+_CHECKPOINT_KEYS = frozenset({
+    "version", "table", "rows", "head_seq", "head_hash",
+    "updated_at", "hmac"})
+
+
+def checkpoint_paths(db_path: str | Path) -> tuple[Path, Path]:
+    db_path = Path(db_path)
+    stem = db_path.name
+    for suffix in (".sqlite3", ".db"):
+        if stem.endswith(suffix):
+            stem = stem[:-len(suffix)]
+            break
+    return (db_path.parent / f"{stem}.checkpoint.json",
+            db_path.parent / f"{stem}.checkpoint.key")
+
+
+def _checkpoint_key_valid(key: bytes) -> bool:
+    """低熵密钥拒绝：长度/可打印文本/熵/重复/顺序模式。"""
+    if not 32 <= len(key) <= 1024:
+        return False
+    if all(32 <= b <= 126 for b in key):
+        return False
+    counts = Counter(key)
+    entropy = -sum((n / len(key)) * math.log2(n / len(key))
+                   for n in counts.values())
+    if len(counts) < 18 or entropy < 4.0 \
+            or max(counts.values()) > max(4, len(key) // 8):
+        return False
+    for period in range(1, len(key) // 2 + 1):
+        if all(key[i] == key[i % period] for i in range(len(key))):
+            return False
+    diffs = {(key[i + 1] - key[i]) % 256 for i in range(len(key) - 1)}
+    return len(diffs) != 1
+
+
+def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
+    """单次 fd 限长读：拒链接/非普通文件/超限（只读路径用）。"""
+    if path.is_symlink():
+        raise ValueError("链接文件拒绝")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("不是普通文件")
+        if info.st_size > max_bytes:
+            raise ValueError("文件过大")
+        chunks, remaining = [], max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError("文件过大")
+    return raw
+
+
+def _load_checkpoint_key(key_path: Path) -> bytes:
+    if key_path.is_symlink():
+        raise ValueError("检查点密钥是链接，拒绝")
+    raw = _read_bounded_file(key_path, 1024)
+    if os.name == "posix":
+        mode = key_path.stat().st_mode
+        if mode & 0o077:
+            raise ValueError("检查点密钥权限过宽（应为 0600）")
+    if not _checkpoint_key_valid(raw):
+        raise ValueError("检查点密钥低熵/损坏，拒绝")
+    return raw
+
+
+def _ensure_checkpoint_key(key_path: Path) -> bytes:
+    """密钥不存在时 O_EXCL/0600 生成随机密钥；存在则校验加载。"""
+    if key_path.is_symlink():
+        raise ValueError("检查点密钥是链接，拒绝")
+    if key_path.exists():
+        return _load_checkpoint_key(key_path)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_bytes(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL \
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(key_path, flags, 0o600)
+    except FileExistsError:
+        return _load_checkpoint_key(key_path)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        view = memoryview(key)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.name == "posix":
+        os.chmod(key_path, 0o600)
+    return key
+
+
+def _checkpoint_payload(table: str, rows: int, head_seq: int,
+                        head_hash: str) -> dict:
+    return {"version": 1, "table": table, "rows": rows,
+            "head_seq": head_seq, "head_hash": head_hash,
+            "updated_at": _now().isoformat(timespec="seconds")}
+
+
+def _checkpoint_hmac(payload: dict, key: bytes) -> str:
+    body = {k: v for k, v in payload.items() if k != "hmac"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=False).encode("utf-8")
+    return hmac.new(key, raw, hashlib.sha256).hexdigest()
+
+
+def write_audit_checkpoint(db_path: str | Path, *, table: str,
+                           rows: int, head_seq: int,
+                           head_hash: str) -> Path:
+    """原子写检查点（临时文件 0600 + replace）；密钥按需生成。"""
+    checkpoint_path, key_path = checkpoint_paths(db_path)
+    if checkpoint_path.is_symlink():
+        raise ValueError("检查点文件是链接，拒绝落盘")
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    key = _ensure_checkpoint_key(key_path)
+    payload = _checkpoint_payload(table, rows, head_seq, head_hash)
+    payload["hmac"] = _checkpoint_hmac(payload, key)
+    data = json.dumps(payload, ensure_ascii=False,
+                      indent=2).encode("utf-8")
+    tmp = checkpoint_path.parent / (
+        f".{checkpoint_path.name}.{secrets.token_hex(16)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL \
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        if checkpoint_path.is_symlink():
+            raise ValueError("检查点文件是链接，拒绝落盘")
+        os.replace(tmp, checkpoint_path)
+        if os.name == "posix":
+            os.chmod(checkpoint_path, 0o600)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            if tmp.exists() and not tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
+    return checkpoint_path
+
+
+def checkpoint_issues(db_path: str | Path, *, table: str, rows: int,
+                      head_seq: int, head_hash: str) -> list[str]:
+    """只读比对检查点锚点；不创建任何文件。
+
+    口径：有行无检查点报 issue（旧库迁移由下次 record 在校验
+    链后建检查点）；检查点在而 DB 行数/链头不一致（尾删/删库/
+    整链重算）报 issue；密钥在而检查点缺失同样报 issue（防删
+    检查点+删库洗白）；两者皆无且无行视为未初始化，不报。
+    """
+    checkpoint_path, key_path = checkpoint_paths(db_path)
+    checkpoint_exists = checkpoint_path.is_symlink() \
+        or checkpoint_path.exists()
+    key_exists = key_path.is_symlink() or key_path.exists()
+    if not checkpoint_exists:
+        if rows > 0:
+            return ["审计链有行但无检查点锚点（旧库未迁移或"
+                    "检查点被删）"]
+        if key_exists:
+            return ["检查点密钥存在但检查点文件缺失"
+                    "（疑似删检查点/删库）"]
+        return []
+    if not key_exists:
+        return ["检查点存在但密钥缺失，无法核验锚点"]
+    try:
+        key = _load_checkpoint_key(key_path)
+        raw = _read_bounded_file(checkpoint_path,
+                                 _CHECKPOINT_MAX_BYTES)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        return [f"检查点不可读/损坏（{exc}）"]
+    if not isinstance(payload, dict) \
+            or set(payload.keys()) != set(_CHECKPOINT_KEYS) \
+            or payload.get("version") != 1 \
+            or payload.get("table") != table \
+            or type(payload.get("rows")) is not int \
+            or type(payload.get("head_seq")) is not int \
+            or not isinstance(payload.get("head_hash"), str) \
+            or not _HASH_RE.match(payload.get("head_hash") or "") \
+            or not isinstance(payload.get("hmac"), str) \
+            or not _HASH_RE.match(payload.get("hmac") or ""):
+        return ["检查点格式不合法"]
+    if not hmac.compare_digest(payload["hmac"],
+                               _checkpoint_hmac(payload, key)):
+        return ["检查点 HMAC 不匹配（疑似篡改检查点）"]
+    issues = []
+    if payload["rows"] != rows or payload["head_seq"] != head_seq \
+            or payload["head_hash"] != head_hash:
+        issues.append(
+            "审计链与检查点锚点不一致"
+            f"（检查点 rows={payload['rows']} "
+            f"head_seq={payload['head_seq']}，实际 rows={rows} "
+            f"head_seq={head_seq}；疑似尾删/删库/整链重算）")
+    return issues
 
 
 def verify_audit_chains(data_dir: Path) -> list[dict]:
+    """只读校验全部审计链；federation 同步检查点锚点口径。
+
+    其余链无锚点：中间删除/篡改/重排可检出，尾删/整链重算
+    不可检出（不宣称）。federation 删库而检查点尚在时
+    available=False 但 ok=False。
+    """
     results = []
     for table, (filename, fields) in AUDIT_CHAINS.items():
         path = Path(data_dir) / filename
         if not path.is_file():
-            results.append({"table": table, "available": False,
-                            "ok": True, "rows": 0, "issues": [],
-                            "database": filename})
+            result = {"table": table, "available": False,
+                      "ok": True, "rows": 0, "issues": [],
+                      "database": filename, "head_seq": 0,
+                      "head_hash": GENESIS_HASH}
+            if table == "federation_audit":
+                issues = checkpoint_issues(
+                    path, table=table, rows=0, head_seq=0,
+                    head_hash=GENESIS_HASH)
+                # 密钥/检查点残留而 DB 缺失 = 删库口径，报失败；
+                # 全无文件才是未初始化。
+                result["issues"] = issues
+                result["ok"] = not issues
+            results.append(result)
             continue
         try:
             with closing(sqlite3.connect(
-                    f"file:{path}?mode=ro", uri=True)) as db:
+                    readonly_uri(path), uri=True)) as db:
                 result = verify_chain(db, table, fields)
         except sqlite3.Error as exc:
             result = {"table": table, "available": True, "ok": False,
-                      "rows": 0, "issues": [f"读取失败 {type(exc).__name__}"]}
+                      "rows": 0, "issues": [f"读取失败 {type(exc).__name__}"],
+                      "head_seq": 0, "head_hash": GENESIS_HASH}
+        if table == "federation_audit":
+            issues = checkpoint_issues(
+                path, table=table, rows=result["rows"],
+                head_seq=result.get("head_seq", 0),
+                head_hash=result.get("head_hash", GENESIS_HASH))
+            if issues:
+                result["issues"] = list(result["issues"]) + issues
+                result["ok"] = False
         result["database"] = filename
         results.append(result)
     return results
@@ -253,7 +607,7 @@ def collect_alerts(data_dir: Path, limit: int = 20) -> dict:
     if state_db.is_file():
         try:
             with closing(sqlite3.connect(
-                    f"file:{state_db}?mode=ro", uri=True)) as db:
+                    readonly_uri(state_db), uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 tables = {r[0] for r in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -337,7 +691,7 @@ def collect_health(root: Path | None = None,
     for path in db_files:
         try:
             with closing(sqlite3.connect(
-                    f"file:{path}?mode=ro", uri=True)) as db:
+                    readonly_uri(path), uri=True)) as db:
                 result = db.execute(
                     "PRAGMA integrity_check").fetchone()[0]
             checks.append(_check(
@@ -350,7 +704,12 @@ def collect_health(root: Path | None = None,
 
     # 审计链
     for chain in verify_audit_chains(data_dir):
-        if not chain["available"] \
+        if not chain["available"] and not chain["ok"]:
+            # DB 缺失但检查点锚点残留（联邦删库口径）：失败。
+            checks.append(_check(f"审计链 {chain['table']}", "fail",
+                                 "；".join(chain["issues"][:3])
+                                 or "审计库缺失但锚点残留"))
+        elif not chain["available"] \
                 and chain["table"] in ("console_audit",
                                        "federation_audit"):
             # 控制台手动运行、联邦离线骨架：未运行过不扣分。
@@ -375,7 +734,7 @@ def collect_health(root: Path | None = None,
         if path.is_file():
             try:
                 with closing(sqlite3.connect(
-                        f"file:{path}?mode=ro", uri=True)) as db:
+                        readonly_uri(path), uri=True)) as db:
                     count = db.execute(
                         f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             except sqlite3.Error:

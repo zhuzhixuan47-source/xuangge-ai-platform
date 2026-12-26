@@ -15,8 +15,10 @@
 只生成本地签名清单/信封 JSON；外部实例默认不信任，记忆默认
 不共享。HMAC 无法核验对端签名，委托受理永不 acceptable，
 一律 needs_confirmation 人工确认（fail-closed）。委托/共享等
-决策写入 federation_audit 哈希链留痕（audit-list/audit-verify
-查看与校验，任务原文/记忆内容/密钥永不入链）。
+决策写入 federation_audit 哈希链+DB 外检查点锚点留痕
+（audit-list/audit-verify 查看与校验，任务原文/记忆内容/密钥
+永不入链）。status/audit-list/audit-verify 真只读，不建库；
+identity 初始化先审计后落盘，已有身份无审计行时补记。
 """
 from __future__ import annotations
 
@@ -76,11 +78,9 @@ def _load_or_none(data_dir: Path):
 
 
 def _audit_summary(data_dir: Path) -> dict:
-    path = data_dir / FEDERATION_AUDIT_DB
-    if not path.is_file():
-        return {"available": False, "ok": True, "rows": 0,
-                "issues": []}
-    return FederationAuditLog(path).verify()
+    # 真只读：构造不建库；DB 缺失按检查点联动口径（检查点残留
+    # = 删库 ok=False，全无文件 = 未初始化 ok=True）。
+    return FederationAuditLog(data_dir / FEDERATION_AUDIT_DB).verify()
 
 
 def _cmd_status(data_dir: Path, as_json: bool) -> int:
@@ -113,10 +113,20 @@ def _cmd_identity(data_dir: Path, args) -> int:
                   "（密钥只存 data/federation/，切勿外发）。")
             return 2
         identity = create_identity(args.name)
-        save_identity(identity, _identity_path(data_dir))
+        # M1 fail-closed：先审计后落盘。审计失败则身份文件
+        # 不落盘；落盘失败则审计行留痕未持久化身份，下次
+        # --init 生成新身份并再记一行，绝不出现无审计身份。
         _record(data_dir, "identity_initialized", decision="recorded",
                 peer_instance=identity.instance_id,
-                detail=f"display_name={identity.display_name}")
+                detail="identity=initialized")
+        save_identity(identity, _identity_path(data_dir))
+    elif not _audit(data_dir).has_event(
+            "identity_initialized", identity.instance_id):
+        # 已存在身份无审计行（旧版先落盘后审计的残留/审计库
+        # 丢失）：补记一行再放行，补记失败 fail-closed。
+        _record(data_dir, "identity_initialized", decision="recorded",
+                peer_instance=identity.instance_id,
+                detail="identity=backfilled")
     payload = {"instance_id": identity.instance_id,
                "display_name": identity.display_name,
                "created_at": identity.created_at,
@@ -145,7 +155,7 @@ def _cmd_advertise(data_dir: Path, as_json: bool) -> int:
     manifest = build_capability_advertisement(identity)
     _record(data_dir, "advertisement_built", decision="recorded",
             peer_instance=identity.instance_id,
-            detail="capability advertisement built (not sent)")
+            detail="advertisement=built")
     _print_json(manifest)
     if not as_json:
         print("（本地签名能力广告，未发送；对端默认不信任本实例）")
@@ -188,9 +198,9 @@ def _cmd_share_check(data_dir: Path, args) -> int:
 
 
 def _cmd_audit_list(data_dir: Path, args) -> int:
-    path = data_dir / FEDERATION_AUDIT_DB
-    rows = FederationAuditLog(path).list(args.limit) \
-        if path.is_file() else []
+    # 真只读：DB 缺失 list 返回 []，不建库。
+    rows = FederationAuditLog(
+        data_dir / FEDERATION_AUDIT_DB).list(args.limit)
     if args.json:
         _print_json({"rows": rows})
     elif not rows:

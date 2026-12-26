@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,13 +25,56 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from xg_platform.candle_data import load_candles  # noqa: E402
+from xg_platform.candle_data import (  # noqa: E402
+    CandleDataError, load_candles)
 from xg_platform.paper_trading import generate_sample_candles  # noqa: E402
 from xg_platform.quant_research import (  # noqa: E402
-    DISCLAIMER, QuantResearchError, detect_strategy_decay,
+    BAR_MINUTES, DISCLAIMER, QuantResearchError, detect_strategy_decay,
     kelly_fraction, multi_timeframe, risk_budget_report,
     run_portfolio_backtest, run_strategy_combo_backtest,
     volatility_target_weight)
+
+# R4 DoS 上限：校验在生成/加载之前完成。
+MAX_CLI_CANDLES = 20_000
+MAX_CLI_FILES = 16
+MAX_CLI_FILE_BYTES = 8 * 1024 * 1024
+MAX_CLI_TOTAL_CANDLES = 100_000
+MAX_CLI_EQUITIES = 20_000
+
+
+def _check_candles_arg(candles: int, seed: int) -> None:
+    if type(candles) is not int \
+            or not 30 <= candles <= MAX_CLI_CANDLES:
+        raise QuantResearchError(
+            f"--candles must be within 30..{MAX_CLI_CANDLES}")
+    if type(seed) is not int or not -2 ** 31 <= seed < 2 ** 31:
+        raise QuantResearchError("--seed out of range")
+
+
+def _check_file_arg(raw: str) -> Path:
+    path = Path(raw.strip())
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise QuantResearchError(
+            f"candle file unreadable: {raw}") from exc
+    if size > MAX_CLI_FILE_BYTES:
+        raise QuantResearchError(
+            f"candle file too large (>{MAX_CLI_FILE_BYTES} bytes): "
+            f"{raw}")
+    return path
+
+
+def _load_checked(raw: str):
+    _meta, candles = load_candles(_check_file_arg(raw))
+    if len(candles) > MAX_CLI_TOTAL_CANDLES:
+        raise QuantResearchError("candle count exceeds CLI limit")
+    return _meta, candles
+
+
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2,
+                      allow_nan=False)
 
 
 def _utf8_stdio() -> None:
@@ -141,6 +185,8 @@ def _render_risk_budget(result: dict[str, Any]) -> str:
         f"{result['suggested_scale']:.2%} → 总敞口 "
         f"{result['suggested_gross_exposure']:.2%}",
     ]
+    if result.get("leveraged"):
+        lines.append("杠杆敞口（gross > 100%，已显式标注）")
     if result["warnings"]:
         lines.append("告警: " + ", ".join(result["warnings"]))
     for sleeve in result["sleeves"]:
@@ -175,19 +221,28 @@ def _render_decay(result: dict[str, Any]) -> str:
 
 
 def _parse_allocations(raw: str) -> list[dict[str, Any]]:
+    if len(raw) > 4096:
+        raise QuantResearchError("allocations string too long")
+    parts = [part for part in raw.split(",") if part.strip()]
+    if not parts or len(parts) > MAX_CLI_FILES:
+        raise QuantResearchError(
+            f"allocations must contain 1..{MAX_CLI_FILES} entries")
     allocations = []
-    for part in raw.split(","):
+    for part in parts:
         fields = part.strip().split(":")
         if len(fields) != 3:
             raise QuantResearchError(
                 "allocations format: name:weight:volatility,...")
         try:
             weight, vol = float(fields[1]), float(fields[2])
-        except ValueError:
+        except (ValueError, OverflowError):
             raise QuantResearchError(
                 "allocation weight/volatility must be numbers") from None
-        allocations.append({"name": fields[0], "weight": weight,
-                            "volatility": vol})
+        if not math.isfinite(weight) or not math.isfinite(vol):
+            raise QuantResearchError(
+                "allocation weight/volatility must be finite")
+        allocations.append({"name": fields[0].strip(),
+                            "weight": weight, "volatility": vol})
     return allocations
 
 
@@ -252,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="name:weight:volatility,...")
     budget.add_argument("--target-vol", type=float, default=None)
     budget.add_argument("--max-gross", type=float, default=1.0)
+    budget.add_argument("--allow-leverage", action="store_true",
+                        help="explicitly label max-gross > 1 leveraged")
     budget.add_argument("--max-single-weight", type=float, default=0.5)
     budget.add_argument("--daily-loss-limit-pct", type=float, default=2.0)
     budget.add_argument("--drawdown-limit-pct", type=float, default=10.0)
@@ -271,13 +328,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "resample":
+            targets = [part.strip() for part in args.to.split(",")
+                       if part.strip()]
+            if not targets or len(targets) > len(BAR_MINUTES) \
+                    or len(set(targets)) != len(targets) \
+                    or any(target not in BAR_MINUTES
+                           for target in targets) \
+                    or args.from_bar not in BAR_MINUTES:
+                raise QuantResearchError("invalid resample bars")
             if args.sample:
+                _check_candles_arg(args.candles, args.seed)
                 candles = generate_sample_candles(
                     count=args.candles, seed=args.seed)
             else:
-                _meta, candles = load_candles(args.file)
-            targets = [part.strip() for part in args.to.split(",")
-                       if part.strip()]
+                _meta, candles = _load_checked(args.file)
             frames = multi_timeframe(candles, args.from_bar, targets)
             payload = {
                 "simulated": True, "disclaimer": DISCLAIMER,
@@ -289,18 +353,35 @@ def main(argv: list[str] | None = None) -> int:
                           for c in rows]
                     for bar, rows in frames.items()},
             }
-            print(json.dumps(payload, ensure_ascii=False, indent=2)
-                  if args.json else _render_resample(payload))
+            print(_dumps(payload) if args.json
+                  else _render_resample(payload))
             return 0
 
         if args.command == "portfolio":
             if args.sample:
+                _check_candles_arg(args.candles, args.seed)
                 series = _sample_series(args.candles, args.seed)
             else:
+                raws = [raw.strip() for raw in args.files.split(",")
+                        if raw.strip()]
+                if not raws or len(raws) > MAX_CLI_FILES:
+                    raise QuantResearchError(
+                        f"--files must contain 1..{MAX_CLI_FILES} files")
+                # 全部文件大小先校验，再逐个加载并累计根数。
+                paths = [_check_file_arg(raw) for raw in raws]
                 series = {}
-                for raw in args.files.split(","):
-                    meta, candles = load_candles(raw.strip())
+                total = 0
+                for raw, path in zip(raws, paths):
+                    meta, candles = load_candles(path)
+                    total += len(candles)
+                    if total > MAX_CLI_TOTAL_CANDLES:
+                        raise QuantResearchError(
+                            "total candle count exceeds CLI limit "
+                            f"({MAX_CLI_TOTAL_CANDLES})")
                     symbol = str(meta.get("inst_id") or Path(raw).stem)
+                    if symbol in series:
+                        raise QuantResearchError(
+                            f"duplicate candle file symbol: {symbol}")
                     series[symbol] = candles
             result = run_portfolio_backtest(
                 series, weighting=args.weighting,
@@ -312,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {key: value for key, value in result.items()
                            if key != "points"}
                 payload["points_tail"] = result["points"][-5:]
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                print(_dumps(payload))
             else:
                 print(_render_portfolio(result))
             return 0
@@ -320,10 +401,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "combo" or (
                 args.command == "decay" and not args.equities):
             if args.sample:
+                _check_candles_arg(args.candles, args.seed)
                 candles = generate_sample_candles(
                     count=args.candles, seed=args.seed)
             else:
-                _meta, candles = load_candles(args.file)
+                _meta, candles = _load_checked(args.file)
             if args.command == "combo":
                 result = run_strategy_combo_backtest(
                     candles, source_bar=args.from_bar,
@@ -335,8 +417,7 @@ def main(argv: list[str] | None = None) -> int:
                     payload = {key: value for key, value
                                in result.items() if key != "points"}
                     payload["points_tail"] = result["points"][-5:]
-                    print(json.dumps(payload, ensure_ascii=False,
-                                     indent=2))
+                    print(_dumps(payload))
                 else:
                     print(_render_combo(result))
                 return 0
@@ -346,22 +427,29 @@ def main(argv: list[str] | None = None) -> int:
             result = detect_strategy_decay(
                 equities, window=args.window,
                 max_drawdown_pct=args.max_drawdown_pct)
-            print(json.dumps(result, ensure_ascii=False, indent=2)
-                  if args.json else _render_decay(result))
+            print(_dumps(result) if args.json
+                  else _render_decay(result))
             return 0
 
         if args.command == "decay":
+            parts = [part for part in args.equities.split(",")
+                     if part.strip()]
+            if not parts or len(parts) > MAX_CLI_EQUITIES:
+                raise QuantResearchError(
+                    f"--equities must contain 1..{MAX_CLI_EQUITIES} "
+                    "values")
             try:
-                equities = [float(part) for part
-                            in args.equities.split(",") if part.strip()]
-            except ValueError:
+                equities = [float(part) for part in parts]
+            except (ValueError, OverflowError):
                 raise QuantResearchError(
                     "equities must be comma-separated numbers") from None
+            if any(not math.isfinite(value) for value in equities):
+                raise QuantResearchError("equities must be finite")
             result = detect_strategy_decay(
                 equities, window=args.window,
                 max_drawdown_pct=args.max_drawdown_pct)
-            print(json.dumps(result, ensure_ascii=False, indent=2)
-                  if args.json else _render_decay(result))
+            print(_dumps(result) if args.json
+                  else _render_decay(result))
             return 0
 
         if args.command == "risk-budget":
@@ -370,9 +458,10 @@ def main(argv: list[str] | None = None) -> int:
                 target_vol=args.target_vol, max_gross=args.max_gross,
                 max_single_weight=args.max_single_weight,
                 daily_loss_limit_pct=args.daily_loss_limit_pct,
-                drawdown_limit_pct=args.drawdown_limit_pct)
-            print(json.dumps(result, ensure_ascii=False, indent=2)
-                  if args.json else _render_risk_budget(result))
+                drawdown_limit_pct=args.drawdown_limit_pct,
+                allow_leverage=args.allow_leverage)
+            print(_dumps(result) if args.json
+                  else _render_risk_budget(result))
             return 0
 
         vol_weight = volatility_target_weight(
@@ -380,15 +469,17 @@ def main(argv: list[str] | None = None) -> int:
         kelly = kelly_fraction(
             args.win_rate, args.avg_win, args.avg_loss,
             fraction=args.kelly_fraction, cap=args.kelly_cap)
+        # 建议仓位向下舍入，不放大。
+        floor4 = lambda value: math.trunc(value * 10_000) / 10_000  # noqa: E731
         payload = {
             "simulated": True, "disclaimer": DISCLAIMER,
-            "volatility_target_weight": round(vol_weight, 4),
-            "kelly_fraction_capped": round(kelly, 4),
-            "suggested_weight_cap": round(min(vol_weight, kelly), 4),
+            "volatility_target_weight": floor4(vol_weight),
+            "kelly_fraction_capped": floor4(kelly),
+            "suggested_weight_cap": floor4(min(vol_weight, kelly)),
             "note": "仓位公式仅供模拟研究，只降不升、不构成投资建议。",
         }
         if args.json:
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            print(_dumps(payload))
         else:
             print("仓位管理公式（模拟）")
             print(DISCLAIMER)
@@ -399,7 +490,8 @@ def main(argv: list[str] | None = None) -> int:
                   f"{payload['suggested_weight_cap']:.2%}")
             print(payload["note"])
         return 0
-    except (QuantResearchError, ValueError, OSError) as exc:
+    except (QuantResearchError, CandleDataError, ValueError, OSError,
+            OverflowError, TypeError, RecursionError) as exc:
         print(f"量化研究拒绝执行: {exc}", file=sys.stderr)
         return 2
 

@@ -122,7 +122,7 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 - [docs/USER_MANUAL.md](docs/USER_MANUAL.md)：用户手册（命令速查+安全边界）
 - `docs/AGENT_RUNTIME.md`：智能体运行时逐轮记录
 - `docs/SECURITY_AUDIT_R1.md` / `docs/SECURITY_AUDIT_R2.md` /
-  `docs/SECURITY_AUDIT_R3.md`：安全审计报告
+  `docs/SECURITY_AUDIT_R3.md` / `docs/SECURITY_AUDIT_R4.md`：安全审计报告
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录
 - `docs/RELEASE_CHECKLIST.md`：发布检查清单
 - `docs/H2D_ACCEPTANCE_R1.md`：H2-D 隔离验收记录

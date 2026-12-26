@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
                 lifetime_max_steps=args.lifetime_max_steps,
                 lifetime_max_cost_usd=args.lifetime_max_cost)
             if args.json:
-                print(json.dumps(goal.to_dict(), ensure_ascii=False))
+                print(json.dumps(goal.to_dict(), ensure_ascii=False, allow_nan=False))
             else:
                 _print_goal(goal, store)
                 print(f"验收标准：{'；'.join(goal.acceptance)}")
@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(
                     [{**g.to_dict(),
                       "lifetime_usage": store.lifetime_usage(g.goal_id)}
-                     for g in goals], ensure_ascii=False))
+                     for g in goals], ensure_ascii=False, allow_nan=False))
             elif not goals:
                 print("暂无目标。用 create 创建。")
             else:
@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
                      "lifetime_usage": store.lifetime_usage(args.goal_id),
                      "steps": steps,
                      "audit": store.audit_events(args.goal_id)},
-                    ensure_ascii=False))
+                    ensure_ascii=False, allow_nan=False))
             else:
                 _print_goal(goal, store)
                 print(f"描述：{goal.description}")
@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             recovered = store.recover_interrupted(
                 stale_after_seconds=args.stale_seconds)
             if args.json:
-                print(json.dumps(recovered, ensure_ascii=False))
+                print(json.dumps(recovered, ensure_ascii=False, allow_nan=False))
             elif not recovered:
                 print("无中断遗留目标（新鲜 running 不动）。")
             else:
@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
                 autonomy=True)
             plan = runner.build_plan(goal)
             if args.json:
-                print(json.dumps(plan.to_dict(), ensure_ascii=False))
+                print(json.dumps(plan.to_dict(), ensure_ascii=False, allow_nan=False))
             else:
                 print(plan.render_tree())
             return 0
@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
                 data_dir / "agent_state.sqlite3").list()
             if args.json:
                 print(json.dumps([t.to_dict() for t in templates],
-                                 ensure_ascii=False))
+                                 ensure_ascii=False, allow_nan=False))
             elif not templates:
                 print("暂无成功路径模板（目标完成审计 PASS 后沉淀）。")
             else:
@@ -227,18 +227,21 @@ def main(argv: list[str] | None = None) -> int:
 
         def executor(task, _goal, _index) -> StepResult:
             reply = service.handle_text(task, source=f"goal:{goal.goal_id}")
+            # 技能放大计量：命中技能按实际技能步数回报，
+            # 目标预算按实扣减，不以一步冒充多步。
             return StepResult(
                 status="completed" if reply.status == "completed"
                 else reply.status,
                 output=reply.output, summary=reply.summary,
-                audit_id=reply.audit_id)
+                audit_id=reply.audit_id,
+                step_units=max(1, reply.skill_steps))
 
         runner = GoalRunner(store, executor, memory=service.memory,
                             improvement=service.improvement,
                             autonomy=not args.no_autonomy)
         result = runner.run(args.goal_id)
         if args.json:
-            print(json.dumps(result.to_dict(), ensure_ascii=False))
+            print(json.dumps(result.to_dict(), ensure_ascii=False, allow_nan=False))
         else:
             print(f"目标 {result.goal_id}：{result.status}"
                   + (f" · 审计 {result.verdict}" if result.verdict
@@ -258,7 +261,8 @@ def main(argv: list[str] | None = None) -> int:
                     for score in result.self_check_scores))
             print(result.summary)
         return 0 if result.status == "completed" else 1
-    except (GoalError, AutonomyError) as exc:
+    except (GoalError, AutonomyError, ValueError, OverflowError,
+            TypeError) as exc:
         print(f"目标错误：{exc}")
         return 2
 

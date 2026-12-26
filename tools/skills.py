@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = Path(args.data_dir) if args.data_dir else ROOT / "data"
     try:
         if args.command == "catalog":
-            entries = load_catalog(skills_dir)
+            entries = load_catalog(skills_dir, data_dir=data_dir)
             if not entries:
                 print("技能目录为空。")
                 return 0
@@ -94,7 +94,10 @@ def main(argv: list[str] | None = None) -> int:
                       f"\t{origin}\t{risk}\t{mark}")
             return 0
         if args.command == "search":
-            hits = search_catalog(args.query, load_catalog(skills_dir))
+            if len(args.query) > 200:
+                raise SkillError("search query too long")
+            hits = search_catalog(
+                args.query, load_catalog(skills_dir, data_dir=data_dir))
             if not hits:
                 print(f"目录中无匹配「{args.query}」的技能。")
                 return 0
@@ -144,9 +147,17 @@ def main(argv: list[str] | None = None) -> int:
         payload = skill.to_dict()
         payload["enabled"] = skill_enabled(skill.name, state, skill)
         payload["builtin"] = skill.name not in state["installed"]
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, indent=2,
+                         allow_nan=False))
         return 0
-    # run：启用门——未启用技能不执行
+    # run：启用门——未启用技能不执行（执行前新鲜重读复验，
+    # SkillRunner 内另有启用判定注入双重 fail-closed）
+    skills = load_skills(skills_dir)
+    state = load_skill_state(data_dir)
+    skill = skills.get(args.name)
+    if skill is None:
+        print(f"未知技能 {args.name!r}，用 list 查看。")
+        return 2
     if not skill_enabled(skill.name, state, skill):
         reason = "高风险技能默认禁用" if not skill.default_enabled \
             else "未启用"
@@ -160,6 +171,22 @@ def main(argv: list[str] | None = None) -> int:
     if not service.session_executor_enabled:
         print("engineering 只读执行器未启用，技能不执行。")
         return 2
+    if skills_dir is not None:
+        # 自定义技能目录：runner 复验改绑该目录新鲜状态。
+        from xg_platform.skills import skill_content_hash
+
+        def _check(candidate, _dir=skills_dir, _data=data_dir):
+            try:
+                current = load_skills(_dir).get(candidate.name)
+                if current is None or skill_content_hash(current) \
+                        != skill_content_hash(candidate):
+                    return False
+                return skill_enabled(
+                    candidate.name, load_skill_state(_data), current)
+            except SkillError:
+                return False
+
+        service.skill_runner.enabled_check = _check
     try:
         params = _parse_params(args.param)
         result = service.skill_runner.run(

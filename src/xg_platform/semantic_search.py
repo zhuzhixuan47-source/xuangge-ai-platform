@@ -243,39 +243,67 @@ class HybridHit:
     snippet: str
     score: float
     tags: tuple[str, ...] = field(default_factory=tuple)
+    ref_id: str = ""  # knowledge:<doc_id> | memory:<memory_id>
+    version: int | None = None
+    is_current: bool | None = None
 
     def citation(self, index: int) -> str:
         label = "知识库" if self.kind == "knowledge" else "长期记忆"
-        return f"[{index}]（{label}）{self.title or '（无标题）'} — {self.source}"
+        version = ""
+        if self.version is not None:
+            version = f" v{self.version}"
+            if self.is_current is False:
+                version += "（历史版）"
+        return (f"[{index}]（{label}）{self.title or '（无标题）'} — "
+                f"{self.source}{version}")
 
     def to_dict(self) -> dict:
         return {"kind": self.kind, "title": self.title,
                 "source": self.source, "snippet": self.snippet,
-                "score": self.score, "tags": list(self.tags)}
+                "score": self.score, "tags": list(self.tags),
+                "ref_id": self.ref_id, "version": self.version,
+                "is_current": self.is_current}
 
 
 def hybrid_search(query: str, *, knowledge_base: Any = None,
                   memory_store: Any = None, limit: int = 5,
-                  namespace: str | None = "shared") -> list[HybridHit]:
+                  namespace: str | None = "shared",
+                  include_history: bool = False) -> list[HybridHit]:
     """知识库 + 长期记忆语义混合召回，统一按相似度排序。
 
     任一来源缺失/损坏/抛错只降级该来源，不拖垮整体；
-    记忆命名空间隔离由 memory_store.semantic_recall 保证。
+    记忆命名空间隔离由 memory_store.semantic_recall 保证；
+    知识默认只召当前版，历史版须显式 include_history。
+    每条带 ref_id（knowledge:<id>/memory:<id>）供引用溯源
+    与检索质量评估对齐标注。
     """
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("limit must be within [1, 50]")
+    if type(include_history) is not bool:
+        raise ValueError("include_history must be bool")
     if not isinstance(query, str) or not query.strip():
         return []
     hits: list[HybridHit] = []
     if knowledge_base is not None:
         try:
-            for hit in knowledge_base.semantic_search(
-                    query, limit=limit):
+            try:
+                found = knowledge_base.semantic_search(
+                    query, limit=limit,
+                    include_history=include_history)
+            except TypeError:
+                # 旧接口替身/外部实现不支持历史参数时降级调用。
+                found = knowledge_base.semantic_search(
+                    query, limit=limit)
+            for hit in found:
                 hits.append(HybridHit(
                     kind="knowledge", title=hit.title,
                     source=hit.source, snippet=hit.snippet[:500],
                     score=float(hit.score),
-                    tags=tuple(getattr(hit, "tags", ()) or ())))
+                    tags=tuple(getattr(hit, "tags", ()) or ()),
+                    ref_id=getattr(hit, "ref_id", "")
+                    or f"knowledge:{hit.doc_id}",
+                    version=getattr(hit, "version", None),
+                    is_current=getattr(hit, "is_current", None)))
         except Exception:
             pass  # 降级：知识来源不可用不影响记忆召回
     if memory_store is not None:
@@ -289,7 +317,8 @@ def hybrid_search(query: str, *, knowledge_base: Any = None,
                     source=f"记忆/{record.namespace}",
                     snippet=record.content[:500],
                     score=float(record.score),
-                    tags=tuple(record.tags)))
+                    tags=tuple(record.tags),
+                    ref_id=f"memory:{record.memory_id}"))
         except Exception:
             pass
     hits.sort(key=lambda hit: (-hit.score, hit.kind, hit.title))

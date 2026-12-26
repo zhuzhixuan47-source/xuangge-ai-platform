@@ -59,6 +59,17 @@ def _utf8_stdio() -> None:
             pass
 
 
+def _safe_echo(value) -> str:
+    """文件名/条目名回显净化：控制字符替换，防终端注入。"""
+    return "".join(
+        ch if ch.isprintable() else "�"
+        for ch in str(value))[:200]
+
+
+def _name_list(names) -> str:
+    return ", ".join(_safe_echo(name) for name in names) or "（无）"
+
+
 def _print(data, as_json: bool, text: str) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2)
           if as_json else text)
@@ -123,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
                 keep=keep, encrypt=encrypt, passphrase=passphrase)
             manifest = result["manifest"]
             _print(result, args.json,
-                   f"备份完成：{result['path']}\n"
+                   f"备份完成：{_safe_echo(result['path'])}\n"
                    f"文件 {manifest['file_count']} 个 / "
                    f"{manifest['total_bytes']} 字节"
                    f"（HMAC 签名 key_id={result['key_id']}，"
@@ -141,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                       "path": str(p)} for p in list_backups(folder)]
             _print({"backups": items}, args.json,
                    "\n".join(
-                       f"- {i['name']}（{i['size_bytes']} 字节"
+                       f"- {_safe_echo(i['name'])}（{i['size_bytes']} 字节"
                        + ("，口令加密" if i["encrypted"] else "")
                        + "）" for i in items)
                    or "尚无备份（py tools\\backup.py create 生成）。")
@@ -157,7 +168,9 @@ def main(argv: list[str] | None = None) -> int:
                    + ("，签名已验" if result["signature_verified"]
                       else "")
                    + ("；" + "；".join(result["issues"])
-                      if result["issues"] else "，清单哈希全对"))
+                      if result["issues"] else "，清单哈希全对")
+                   + ("；警告：" + "；".join(result["warnings"])
+                      if result.get("warnings") else ""))
             return 0 if result["ok"] else 1
         if command == "drill":
             result = restore_drill(
@@ -183,12 +196,16 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.zip), root, passphrase=passphrase,
                 allow_unsigned_legacy=args.allow_unsigned_legacy)
             if not args.confirm:
+                # 预览打印 overwrite/new 全名单（R4 M10），
+                # 不只报数量，确认码绑定清单摘要。
                 _print(plan, args.json,
                        "恢复预览（未执行）：覆盖 "
                        f"{len(plan['overwrite'])} / 新增 "
                        f"{len(plan['new'])} / 不变 "
-                       f"{len(plan['unchanged'])}；敏感文件 "
-                       f"{plan['sensitive']}；"
+                       f"{len(plan['unchanged'])}\n"
+                       f"覆盖文件：{_name_list(plan['overwrite'])}\n"
+                       f"新增文件：{_name_list(plan['new'])}\n"
+                       f"敏感文件：{_name_list(plan['sensitive'])}；"
                        + ("签名已验" if plan["signature_verified"]
                           else "无签名旧备份（已显式放行）")
                        + ("，口令加密" if plan["encrypted"] else "")
