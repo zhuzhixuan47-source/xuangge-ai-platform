@@ -233,3 +233,9 @@
 - 全量耗时分析（Linux 1570 例 408s，节流环境）：慢例以 CLI 子进程启动+导入为主，保留真实入口覆盖不删减；优化热路径——`route_task` 双重 NLU 归一改单次、模糊纠正改等价快速判定（旧算法 oracle 对拍），route_task 平均 3.35ms→1.00ms。
 - 新增 `tests/test_performance_reliability.py` 7 例：并发打开账本（新库首开/既有库重开）、模糊纠正等价对拍、route_task 单次归一、6 线程混合负载长稳计数精确、fd/线程/文件句柄泄漏检查（有界迭代、无墙钟断言）。
 - 残留：其余 store 旧库迁移 ALTER TABLE 并发窗口、节流环境负载敏感超时，见报告 §4。安全边界不变：不启动 Listener/SCM、不发真实请求。
+
+## 发布打包准备 v0.2.0（2026-12-26，零成本、里程碑）
+- 版本号统一 0.2.0：`src/xg_platform/__init__.py` `__version__` 为唯一版本源，pyproject/README/控制台页脚（注入）/doctor/发布包清单同口径；README 基线更新为发布前 Windows 1577/1577。`CHANGELOG.md` 汇总 0.1.0-dev 以来历轮能力与已知未开启项；`docs/RELEASE_CHECKLIST.md` 发布前逐项清单（版本/测试/安全门/打包校验/备份回滚）。
+- 一键自检 `doctor`（`src/xg_platform/doctor.py` + `tools/doctor.py [--json|--strict]`）：环境（Python/版本一致/必需文件）、配置（JSON+注册表/技能目录/模型路由语义，transport 改 true 被拒如实 fail）、数据（磁盘/SQLite integrity 只读/审计哈希链/健康分不入告警）、安全门（写策略范围、web.fetch/沙箱禁用态、凭据环境变量只报存在、插件启用、Listener/SCM 未启动）四类全检，非 ok 项带修复建议；严格只读（不建目录文件、SQLite mode=ro、不联网），空目录如实 fail 且零写入。
+- 可移植包 `release_package`（`tools/export_package.py [verify <zip>]`）：白名单打包 src/tools/tests 的 .py、config/skills/plugins/pipelines 的 .json、docs 顶层 .md 与 README/CHANGELOG/pyproject/.gitignore 到 `data/releases/xuangge-ai-platform-0.2.0.zip`（输出目录强制在 data/ 内、原子写、旁置 .sha256）；data/ 运行数据、隐藏/符号链接、.env/私钥/证书/.local_token、含密钥值 JSON 一律排除并计数（密钥文件扩展名不在白名单也计数；credential_store.py/CREDENTIAL_STORE_DESIGN.md 等正常源码文档不误伤）；包内 `RELEASE_MANIFEST.json` 逐文件 sha256+大小+secrets/data_included=false，verify 独立校验哈希与排除口径、篡改/数据/密钥条目检出；不执行安装。
+- 手册/quickstart 命令目录同步 doctor/export_package。安全边界不变：不启动 Listener/SCM、不发真实请求、真实模型/交易仍硬禁用待 Cameron 单独批准。

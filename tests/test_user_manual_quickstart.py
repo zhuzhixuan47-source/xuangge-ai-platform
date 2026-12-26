@@ -70,7 +70,8 @@ class UserManualTests(unittest.TestCase):
                               f"quickstart 命令未进手册：{tool}")
 
     def test_readme_current_status_and_quickstart(self):
-        self.assertIn("1444/1444", self.readme)
+        self.assertIn("1577/1577", self.readme)
+        self.assertIn("0.2.0", self.readme)
         self.assertIn("quickstart", self.readme)
         self.assertIn("USER_MANUAL", self.readme)
         self.assertIn("能力清单", self.readme)

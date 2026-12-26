@@ -60,6 +60,8 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\backup.py list", "备份清单"),
         ("py tools\\platform_status.py", "平台状态自检"),
         ("py tools\\model.py status", "模型 provider/路由/预算状态（不发请求）"),
+        ("py tools\\doctor.py", "一键自检：环境/配置/数据/安全门（只读）"),
+        ("py tools\\export_package.py", "导出可移植包（不含数据/密钥）"),
         ("py tools\\benchmark.py --quick", "性能基准（隔离数据）"),
     )),
 )

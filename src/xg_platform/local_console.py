@@ -575,7 +575,7 @@ Listener/SCM、不接真实交易。控制台仅绑定 127.0.0.1 并须 token �
 </section>
 </section>
 
-<footer>轩哥AI智能体平台 · 本地控制台 · 关闭运行窗口即停止服务</footer>
+<footer>轩哥AI智能体平台 v__XG_VERSION__ · 本地控制台 · 关闭运行窗口即停止服务</footer>
 </main>
 
 <nav class="bottom-nav" aria-label="底部导航">
@@ -1073,6 +1073,10 @@ refresh();setInterval(refresh,30000);
 })();
 </script></body></html>
 """
+# 页脚版本号以包 __version__ 为唯一版本源注入。
+from . import __version__ as _XG_VERSION  # noqa: E402
+
+_PAGE = _PAGE.replace("__XG_VERSION__", _XG_VERSION)
 
 _UNAUTHORIZED_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">

@@ -1,7 +1,8 @@
 # 轩哥 AI 智能体平台
 
-> 当前版本：0.1.0-dev（本地优先、零成本离线运行）
-> 测试基线：1444/1444（Windows 全量验证，2026-12-26）
+> 当前版本：0.2.0（本地优先、零成本离线运行）
+> 测试基线：1577/1577（Windows 全量验证，2026-12-26；v0.2 发布前基线）
+> 变更记录：[CHANGELOG.md](CHANGELOG.md)；发布前检查：[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)
 > 新手入口：`py tools\quickstart.py` 一键体检+演示；完整说明见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 
 ## 项目目标
@@ -22,6 +23,8 @@ py tools\agent_chat.py 查看项目结构  # 一次性任务
 py tools\console.py               # 本地 Web 控制台（仅 127.0.0.1 + token）
 py tools\dashboard.py             # 生成仪表盘 data\dashboard.html
 py tools\health.py                # 健康分与问题清单
+py tools\doctor.py                # 一键自检：环境/配置/数据/安全门（只读）
+py tools\export_package.py        # 导出可移植包到 data\releases\（不含数据/密钥）
 ```
 
 跑全部测试：
@@ -93,6 +96,8 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 
 - [docs/USER_MANUAL.md](docs/USER_MANUAL.md)：用户手册（命令速查+安全边界）
 - `docs/AGENT_RUNTIME.md`：智能体运行时逐轮记录
-- `docs/SECURITY_AUDIT_R1.md`：安全审计报告
+- `docs/SECURITY_AUDIT_R1.md` / `docs/SECURITY_AUDIT_R2.md`：安全审计报告
+- [CHANGELOG.md](CHANGELOG.md)：版本变更记录
+- `docs/RELEASE_CHECKLIST.md`：发布检查清单
 - `docs/H2D_ACCEPTANCE_R1.md`：H2-D 隔离验收记录
 - 其余 `docs/` 为 Guardian/Gateway 设计与契约文档

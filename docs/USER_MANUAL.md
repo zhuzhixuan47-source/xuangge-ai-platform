@@ -197,11 +197,23 @@ py tools\health.py verify-chains  # 审计哈希链校验（防篡改）
 py tools\evaluate.py              # 任务成功率/审计通过率/技能表现
 py tools\evaluate.py --reviews    # 最近任务复盘
 py tools\platform_status.py       # 平台状态自检
+py tools\doctor.py                # 一键自检：环境/配置/数据/安全门（只读）
+py tools\export_package.py        # 导出可移植包到 data\releases\
 py tools\benchmark.py --quick     # 性能基准（隔离数据）
 ```
 
-健康检查覆盖磁盘、配置、数据库完整性、三条审计哈希链、记忆/知识库、
+健康检查覆盖磁盘、配置、数据库完整性、审计哈希链、记忆/知识库、
 未确认告警；问题自动入告警中心。审计记录带哈希链，事后篡改会被发现。
+
+`doctor` 是一键全检（严格只读，不改任何东西）：版本号一致、配置
+可解析、数据库完整性、安全门状态（网页抓取/沙箱/模型传输是否
+禁用、写策略范围、凭据只报存在与否），每项警告/失败都带修复建议。
+`--json` 机器可读，`--strict` 警告也算失败。
+
+发布打包：`py tools\export_package.py` 把核心代码打成可移植 zip
+到 `data\releases\`（不含运行数据与任何密钥，包内附逐文件
+sha256 清单），`py tools\export_package.py verify <zip>` 校验；
+发布前逐项过 `docs/RELEASE_CHECKLIST.md`，版本记录看 `CHANGELOG.md`。
 智能体每次任务自动复盘，同类任务老失败会自动加验证步骤、允许重试。
 
 ## 11. 审批与写文件（approvals）
@@ -331,6 +343,8 @@ py tools\model.py route-test      # Mock 故障注入验证路由切换
 | 文档/数据 | `py tools\documents.py parse\|analyze\|report` |
 | 评估/复盘 | `py tools\evaluate.py [--reviews]` |
 | 平台状态 | `py tools\platform_status.py` |
+| 一键自检 | `py tools\doctor.py [--json\|--strict]` |
+| 导出发布包 | `py tools\export_package.py [verify <zip>]` |
 | 模型状态 | `py tools\model.py status\|estimate\|route-test` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
