@@ -352,34 +352,154 @@ def detect_negation(text: str) -> Negation | None:
 
 
 # ------------------------------------------------------------ 复合拆分
-def split_compound(text: str) -> list[str]:
-    """拆复合指令为有序子指令；非复合返回单元素列表。
+@dataclass(frozen=True)
+class CompoundSegment:
+    """复合子指令：文本 + 与上一步的依赖关系（顺序永不重排）。"""
+    text: str
+    connector: str = ""            # 连接词（然后/还有/顺便/之后…）
+    depends_on_previous: bool = False  # 明确依赖上一步产出/结果
 
-    支持：先A再B / A，然后B / A接着B / A；B / A，最后B。
-    运行代码：… 整体不拆（代码内可能含分号）。
+
+# 子指令意图线索：连接词两侧都须像任务才拆，防误拆搜索词/问句。
+_INTENT_HINTS = (
+    "查看", "读取", "解析", "搜索", "查找", "巡检", "生成", "审计",
+    "分析", "总结", "系统信息", "git", "状态", "结构", "报告",
+    "知识库", "测试", "目录", "文件", "瞅瞅", "查查", "看看",
+    "检查", "审查", "排查", "周报", "健康",
+)
+_DEPENDENCY_RE = re.compile(
+    r"^(?:基于|根据|用|拿|按)(?:上一步|刚才|上面|前面|前一步)"
+    r"(?:的)?(?:结果|产出|输出)?|上一步(?:的)?(?:结果|产出)")
+# 强连接词：出现即按顺序拆（两侧仍须非空）。
+_STRONG_CONNECTORS = (
+    "然后", "接着", "随后", "最后", "完了再", "之后再", "完了",
+    "之后", "再然后",
+)
+# 弱连接词：两侧都带意图线索才拆（如「查看结构和系统信息」拆，
+# 「搜索包含 A 和 B 的文件」不拆）。
+_WEAK_CONNECTORS = ("还有", "另外", "同时", "顺便", "以及", "和", "、")
+
+
+def _looks_like_task(fragment: str) -> bool:
+    lowered = fragment.casefold()
+    return bool(_PATH_RE.search(fragment)) or any(
+        hint in lowered for hint in _INTENT_HINTS)
+
+
+def _split_weak(chunk: str) -> list[tuple[str, str]]:
+    """弱连接词拆分：递归找第一个两侧都像任务的连接点。"""
+    for connector in _WEAK_CONNECTORS:
+        index = chunk.find(connector)
+        while index > 0:
+            left = chunk[:index].strip(" ，,")
+            right = chunk[index + len(connector):].strip(" ，,")
+            # 「包含 X 和 Y 的文件」：左段是搜索参数未闭合，不拆。
+            if left and right and "包含" not in left \
+                    and _looks_like_task(left) \
+                    and _looks_like_task(right):
+                return _split_weak(left) + [
+                    (text, connector if i == 0 else conn)
+                    for i, (text, conn) in enumerate(
+                        _split_weak(right))]
+            index = chunk.find(connector, index + 1)
+    return [(chunk, "")]
+
+
+def split_compound_detailed(text: str) -> list[CompoundSegment]:
+    """拆复合指令为有序子指令（含连接词与依赖标记）。
+
+    支持：先A再B / A，然后B / A接着B / A；B / A，最后B /
+    A完了再B / A之后B / A还有B / A顺便B / 查看结构和系统信息 /
+    编号列表 1.A 2.B。依赖上一步的子指令（基于刚才的结果…）
+    标记 depends_on_previous，执行顺序严格按原文，永不重排。
+    运行代码：… 整体不拆（代码内可能含分号）；引号内连接词不拆。
     """
     stripped = (text or "").strip()
     if not stripped:
         return []
     if re.match(r"^(?:运行代码|执行代码|跑代码|run code)\s*[:：]",
                 stripped, re.I):
-        return [stripped]
-    segments: list[str] = []
-    for chunk in re.split(r"[；;]", stripped):
-        chunk = chunk.strip()
-        if not chunk:
+        return [CompoundSegment(stripped)]
+    # 编号列表：1. A 2. B / ①A ②B
+    numbered = re.split(r"(?:^|\s)(?:\d{1,2}[.、)]|[①②③④⑤])\s*",
+                        stripped)
+    chunks = [c.strip() for c in numbered if c.strip()] \
+        if len([c for c in numbered if c.strip()]) > 1 \
+        and re.match(r"^(?:\d{1,2}[.、)]|[①②③④⑤])", stripped) \
+        else [stripped]
+    raw: list[tuple[str, str]] = []
+    for chunk in chunks:
+        for piece in re.split(r"[；;]", chunk):
+            piece = piece.strip()
+            if not piece:
+                continue
+            first_then = re.match(
+                r"^先(.+?)[，,]?\s*再(.+)$", piece)
+            if first_then:
+                raw.append((first_then.group(1).strip(" ，,"), ""))
+                piece = first_then.group(2).strip()
+                raw.extend((t, "再" if i == 0 else c)
+                           for i, (t, c) in enumerate(
+                               _split_strong(piece)))
+            else:
+                raw.extend(_split_strong(piece))
+    segments: list[CompoundSegment] = []
+    for fragment, connector in raw:
+        fragment = fragment.strip(" ，,。")
+        if len(fragment) < 2:
             continue
-        # 先A再B（可带逗号）
-        first_then = re.match(r"^先(.+?)[，,]?\s*再(.+)$", chunk)
-        if first_then:
-            segments.append(first_then.group(1).strip(" ，,"))
-            chunk = first_then.group(2).strip()
-        # A，然后B / A接着B / A，最后B / A，再B
-        parts = re.split(r"[，,]?\s*(?:然后|接着|随后|最后|再)\s*",
-                         chunk)
-        segments.extend(p.strip(" ，,") for p in parts if p.strip())
-    segments = [s for s in segments if len(s) >= 2]
-    return segments or [stripped]
+        segments.append(CompoundSegment(
+            fragment, connector,
+            depends_on_previous=bool(
+                segments and _DEPENDENCY_RE.search(fragment))))
+    return segments or [CompoundSegment(stripped)]
+
+
+def _split_strong(chunk: str) -> list[tuple[str, str]]:
+    """强连接词拆分后，再对每段做弱连接词拆分。"""
+    pattern = r"[，,]?\s*(" + "|".join(_STRONG_CONNECTORS) \
+        + r"|再)\s*"
+    parts = re.split(pattern, chunk)
+    # re.split 带捕获组：[段, 连接词, 段, 连接词, …]
+    pieces: list[tuple[str, str]] = []
+    connector = ""
+    for index, part in enumerate(parts):
+        if index % 2 == 1:
+            connector = part
+            continue
+        part = part.strip(" ，,")
+        if not part:
+            continue
+        # 「再」作连接词须两侧像任务，防「再来一次/再看看」误拆；
+        # 强连接词同样要求右段像任务或带依赖标记。
+        pieces.append((part, connector))
+        connector = ""
+    if pieces and pieces[0][1]:
+        # 句首连接词无前段（如「再来一次」）：拼回原文不误拆。
+        first_text, first_conn = pieces[0]
+        pieces[0] = (f"{first_conn}{first_text}", "")
+    if len(pieces) > 1:
+        merged: list[tuple[str, str]] = [pieces[0]]
+        for fragment, conn in pieces[1:]:
+            if conn == "再" and not _looks_like_task(fragment):
+                prev_text, prev_conn = merged[-1]
+                merged[-1] = (f"{prev_text}再{fragment}", prev_conn)
+            else:
+                merged.append((fragment, conn))
+        pieces = merged
+    result: list[tuple[str, str]] = []
+    for fragment, conn in pieces:
+        weak = _split_weak(fragment)
+        result.extend(
+            (t, conn if i == 0 else c)
+            for i, (t, c) in enumerate(weak))
+    return result
+
+
+def split_compound(text: str) -> list[str]:
+    """拆复合指令为有序子指令文本；非复合返回单元素列表。"""
+    return [segment.text
+            for segment in split_compound_detailed(text)]
 
 
 # ------------------------------------------------------------ 澄清
@@ -426,7 +546,7 @@ def detect_clarification(text: str) -> Clarification | None:
         return Clarification(
             "file_path", "要处理哪个文件？"
             "（如 README.md、docs/AGENT_RUNTIME.md）", stripped)
-    if re.match(r"^(帮我)?(搜索|查找|找一下|grep|搜一下)"
+    if re.match(r"^(帮我)?(搜索|查找|找一下|grep|搜一下|查查|搜搜|查一查)"
                 r"(一下)?(文件|代码)?\s*$", lowered) or \
             stripped in ("搜索文件", "查找文件", "搜索", "查找"):
         return Clarification(
@@ -439,7 +559,9 @@ def detect_clarification(text: str) -> Clarification | None:
             "knowledge_query", "想在知识库里查什么？把问题发我。",
             stripped)
     if stripped in ("帮我看看", "看一下", "查看一下", "帮我看一下",
-                    "处理一下", "弄一下", "看看", "查看"):
+                    "处理一下", "弄一下", "看看", "查看",
+                    "帮我瞅瞅", "瞅瞅", "瞧瞧", "搞一下", "搞一搞",
+                    "弄一弄", "整一下"):
         return Clarification(
             "vague", "想让我看什么？比如「查看项目结构」"
             "「读取 README.md」「查看 git 状态」「做一次项目巡检」。",

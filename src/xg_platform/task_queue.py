@@ -57,6 +57,7 @@ class QueuedTask:
     output: str
     audit_id: str | None
     verdict: str | None
+    available_at: str | None = None  # 延迟可用时刻（未来任务）
 
     def to_dict(self) -> dict:
         return {
@@ -71,7 +72,8 @@ class QueuedTask:
             "attempts": self.attempts,
             "result_status": self.result_status,
             "summary": self.summary, "output": self.output,
-            "audit_id": self.audit_id, "verdict": self.verdict}
+            "audit_id": self.audit_id, "verdict": self.verdict,
+            "available_at": self.available_at}
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,12 @@ class TaskQueue:
                     attempts INTEGER NOT NULL DEFAULT 0,
                     result_status TEXT, summary TEXT NOT NULL DEFAULT '',
                     output TEXT NOT NULL DEFAULT '',
-                    audit_id TEXT, verdict TEXT)""")
+                    audit_id TEXT, verdict TEXT, available_at TEXT)""")
+            columns = {r[1] for r in db.execute(
+                "PRAGMA table_info(task_queue)")}
+            if "available_at" not in columns:
+                db.execute(
+                    "ALTER TABLE task_queue ADD COLUMN available_at TEXT")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_task_queue_claim "
                 "ON task_queue(status, priority DESC, seq ASC)")
@@ -132,6 +139,7 @@ class TaskQueue:
     def submit(self, payload: str, *, title: str | None = None,
                priority: int = 0, source: str = "cli",
                idempotency_key: str | None = None,
+               available_at: datetime | None = None,
                now: datetime | None = None) -> QueuedTask:
         moment = _aware(now)
         if not isinstance(payload, str) or not payload.strip():
@@ -154,6 +162,11 @@ class TaskQueue:
                 or not idempotency_key.strip()
                 or len(idempotency_key) > 128):
             raise ValueError("idempotency_key must be 1..128 chars")
+        if available_at is not None:
+            _aware(available_at)
+            if available_at > moment + timedelta(days=366):
+                raise ValueError(
+                    "available_at must be within one year")
         stamp = moment.isoformat()
         queue_id = f"q-{uuid.uuid4().hex[:12]}"
         with closing(self._connect()) as db:
@@ -177,10 +190,11 @@ class TaskQueue:
             db.execute(
                 "INSERT INTO task_queue (queue_id, title, payload, "
                 "priority, status, source, idempotency_key, "
-                "created_at, updated_at) VALUES "
-                "(?,?,?,?,'queued',?,?,?,?)",
+                "created_at, updated_at, available_at) VALUES "
+                "(?,?,?,?,'queued',?,?,?,?,?)",
                 (queue_id, title, payload, priority, source,
-                 idempotency_key, stamp, stamp))
+                 idempotency_key, stamp, stamp,
+                 available_at.isoformat() if available_at else None))
             db.commit()
         task = self.get(queue_id)
         assert task is not None
@@ -198,7 +212,9 @@ class TaskQueue:
             finished_at=row["finished_at"], attempts=row["attempts"],
             result_status=row["result_status"], summary=row["summary"],
             output=row["output"], audit_id=row["audit_id"],
-            verdict=row["verdict"])
+            verdict=row["verdict"],
+            available_at=row["available_at"]
+            if "available_at" in row.keys() else None)
 
     def get(self, queue_id: str) -> QueuedTask | None:
         with closing(self._connect()) as db:
@@ -275,9 +291,28 @@ class TaskQueue:
         stamp = _aware(now).isoformat()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT * FROM task_queue WHERE status='queued' "
-                "ORDER BY priority DESC, seq ASC LIMIT 1").fetchone()
+            # 延迟任务（available_at 在未来）不认领，到点才可消费；
+            # 时刻在 Python 侧解析比较（防时区偏移字符串误判），
+            # 坏 available_at 按不可用处理（fail-closed 不提前执行）。
+            moment = _aware(now)
+            row = None
+            for candidate in db.execute(
+                    "SELECT * FROM task_queue WHERE status='queued' "
+                    "ORDER BY priority DESC, seq ASC LIMIT ?",
+                    (MAX_QUEUED,)):
+                raw = candidate["available_at"] \
+                    if "available_at" in candidate.keys() else None
+                if raw is None:
+                    row = candidate
+                    break
+                try:
+                    available = datetime.fromisoformat(str(raw))
+                except ValueError:
+                    continue
+                if available.tzinfo is not None \
+                        and available <= moment:
+                    row = candidate
+                    break
             if row is None:
                 db.rollback()
                 return None

@@ -37,8 +37,9 @@ from .automation_rules import (
 from .conversation import (
     Clarification, ConversationStore, build_from_clarification_answer,
     detect_clarification, detect_negation, is_repeat_request,
-    is_task_recall, resolve_references, split_compound,
-    suggest_next_steps)
+    is_task_recall, resolve_references,
+    split_compound_detailed, suggest_next_steps)
+from .nlu import extract_entities, normalize_text
 from .data_backup import collect_backups, create_backup
 from .knowledge_base import KnowledgeBase
 from .semantic_search import hybrid_search
@@ -49,7 +50,8 @@ from .plugins import (
     PluginError, collect_plugins, enabled_plugins,
     plugin_tool_registrations)
 from .readonly_agent_loop import (
-    ReadOnlyAgentLoop, create_offline_readonly_tool_gateway,
+    READONLY_TOOL_IDS, ReadOnlyAgentLoop,
+    create_offline_readonly_tool_gateway,
 )
 from .registry import load_registry
 from .skills import (
@@ -64,8 +66,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MAX_INPUT_CHARS = 4000
 
 # 领域关键词 -> orchestrator 领域。顺序即优先级：写意图与交易先拦。
-_WRITE_WORDS = ("写文件", "写入", "修改文件", "改代码", "删除", "新建文件",
-                "创建文件", "覆盖", "编辑文件", "write file", "delete ")
+_WRITE_WORDS = ("写文件", "写入", "修改文件", "改代码", "改文件",
+                "删除", "新建文件", "创建文件", "覆盖", "编辑文件",
+                "保存到文件", "write file", "delete ")
 _QUANT_WORDS = ("btc", "eth", "okx", "行情", "交易", "下单", "做多",
                 "做空", "回测", "k线", "k 线", "合约", "仓位")
 _COMPUTER_WORDS = ("打开应用", "点击", "鼠标", "键盘", "桌面操作",
@@ -104,6 +107,8 @@ class RoutedTask:
     arguments: dict[str, Any]
     action: str             # execute | greet | blocked_write | planned_only
     reason: str
+    normalized_goal: str = ""   # 口语/错别字归一后的任务文本
+    nlu_notes: tuple = ()       # 理解层说明（透明展示）
 
 
 def _extract_path(text: str) -> str | None:
@@ -132,7 +137,7 @@ def _extract_query(text: str) -> str | None:
     return None
 
 
-def route_task(text: str) -> RoutedTask:
+def _route_task_inner(text: str) -> RoutedTask:
     """确定性规则理解层：领域路由 + 只读工具选择。"""
     if not isinstance(text, str):
         raise ValueError("task text must be a string")
@@ -141,7 +146,15 @@ def route_task(text: str) -> RoutedTask:
         raise ValueError("task text must not be empty")
     if len(goal) > MAX_INPUT_CHARS:
         raise ValueError("task text exceeds size limit")
-    lowered = goal.casefold()
+    # 理解层归一：口语同义词+错别字纠正后再路由；代码/插件
+    # 指令的载荷是字面量，不归一。goal 保留用户原文。
+    if re.match(r"^(?:运行代码|执行代码|跑代码|run code|"
+                r"字数统计|统计字数|提取关键词|关键词提取)\s*[:：]",
+                goal, re.I):
+        normalized, nlu_notes = goal, []
+    else:
+        normalized, nlu_notes = normalize_text(goal)
+    lowered = normalized.casefold()
     if lowered in _GREETINGS:
         return RoutedTask(goal, "general", "commander", "engineering",
                           None, {}, "greet", "问候，不执行任务")
@@ -190,12 +203,12 @@ def route_task(text: str) -> RoutedTask:
             "report.generate", {}, "report",
             "汇总任务/评估/回测生成 Markdown 报告，"
             "写入经写审批门（始终允许范围内自动执行）")
-    doc_path = _extract_path(goal)
+    doc_path = _extract_path(normalized)
     if doc_path and doc_path.lower().endswith(".csv") and any(
             w in lowered for w in ("分析", "统计", "趋势", "异常",
                                    "analyze", "数据")):
         column_match = re.search(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*列", goal)
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*列", normalized)
         return RoutedTask(
             goal, "engineering", "engineering", "engineering",
             "data.analyze",
@@ -216,7 +229,7 @@ def route_task(text: str) -> RoutedTask:
             "blocked_write",
             "写意图不在对话层自动执行：须提交写请求并经人工审批"
             "（tools/approvals.py），未批准一律不写")
-    url_match = _URL_RE.search(goal)
+    url_match = _URL_RE.search(normalized)
     if url_match and any(w in lowered for w in _FETCH_WORDS):
         return RoutedTask(
             goal, "intelligence", "global_intelligence", "engineering",
@@ -235,7 +248,7 @@ def route_task(text: str) -> RoutedTask:
                 f"已路由到 {agent}，该专业智能体当前未启用，"
                 "只规划不执行（交易/外部能力需单独批准开启）")
     audit_focus = any(word in lowered for word in _AUDIT_WORDS)
-    path = _extract_path(goal)
+    path = _extract_path(normalized)
     if "git" in lowered:
         tool, args = "project.git_status", {"path": ""}
     elif any(w in lowered for w in ("系统信息", "电脑配置", "系统状态",
@@ -245,7 +258,7 @@ def route_task(text: str) -> RoutedTask:
             and path:
         tool, args = "project.read_test_result", {"path": path}
     elif any(w in lowered for w in ("grep", "包含", "关键词")):
-        query = _extract_query(goal)
+        query = _extract_query(normalized)
         if query:
             tool, args = "project.grep_files", \
                 {"query": query, "path": "src"}
@@ -253,7 +266,7 @@ def route_task(text: str) -> RoutedTask:
             tool, args = "project.list_directory", {"path": ""}
     elif any(w in lowered for w in ("搜索文件", "查找文件", "找文件",
                                     "glob")):
-        pattern = _extract_query(goal) or "*.py"
+        pattern = _extract_query(normalized) or "*.py"
         if "*" not in pattern and "." not in pattern:
             pattern = f"*{pattern}*"
         tool, args = "project.search_files", \
@@ -280,6 +293,21 @@ def route_task(text: str) -> RoutedTask:
         if routed != "engineering" else
         "engineering 只读执行 → 审计员复核")
 
+
+
+def route_task(text: str) -> RoutedTask:
+    """确定性规则理解层：口语/错别字归一后领域路由+工具选择。"""
+    routed = _route_task_inner(text)
+    if routed.normalized_goal:
+        return routed
+    # 内层已归一匹配，wrapper 只补归一文本与说明供上层使用。
+    if re.match(r"^(?:运行代码|执行代码|跑代码|run code|"
+                r"字数统计|统计字数|提取关键词|关键词提取)\s*[:：]",
+                routed.goal, re.I):
+        return replace(routed, normalized_goal=routed.goal)
+    normalized, notes = normalize_text(routed.goal)
+    return replace(routed, normalized_goal=normalized,
+                   nlu_notes=tuple(notes))
 
 # ------------------------------------------------------------ 任务历史
 class AgentTaskStore:
@@ -642,7 +670,7 @@ class AgentChatService:
                 reply, summary=f"（重复上一个任务"
                 f"「{last_goal}」）" + reply.summary)
         # 4) 复合指令：拆分后逐个执行，澄清/失败即停。
-        segments = split_compound(text)
+        segments = split_compound_detailed(text)
         if len(segments) > 1:
             return self._run_compound(segments, source, text,
                                       _depth=_depth)
@@ -664,28 +692,45 @@ class AgentChatService:
     def _run_compound(self, segments: list, source: str,
                       original: str = "",
                       _depth: int = 0) -> ChatReply:
+        # segments 可为 CompoundSegment 或旧式字符串，统一成文本+依赖。
+        detailed = [
+            seg if hasattr(seg, "text") else type(
+                "Seg", (), {"text": seg, "connector": "",
+                            "depends_on_previous": False})()
+            for seg in segments]
         replies = []
-        truncated = len(segments) > 5
-        for index, segment in enumerate(segments[:5]):
+        truncated = len(detailed) > 5
+        for index, segment in enumerate(detailed[:5]):
+            if segment.depends_on_previous and replies and \
+                    replies[-1][1].status not in (
+                        "completed", "cancelled", "queued",
+                        "scheduled"):
+                # 依赖上一步产出：上一步没成功就不跑这步，不伪造。
+                replies.append((segment.text, self._cancelled_reply(
+                    "依赖上一步结果，上一步未完成，本步跳过。")))
+                break
             reply = self._handle_conversation_text(
-                segment, source, _depth + 1)
-            replies.append((segment, reply))
+                segment.text, source, _depth + 1)
+            replies.append((segment.text, reply))
             if reply.clarification:
                 # 剩余步骤挂到待澄清上，回答后自动续跑。
                 if self.context.pending_clarification is not None:
                     self.context.pending_clarification[
-                        "remaining_segments"] = segments[index + 1:5]
+                        "remaining_segments"] = [
+                            seg.text
+                            for seg in detailed[index + 1:5]]
                 break
             if reply.status == "failed":
                 break
         statuses = [r.status for _, r in replies]
         if any(r.clarification for _, r in replies):
             status = "needs_clarification"
-        elif all(s in ("completed", "cancelled") for s in statuses):
+        elif all(s in ("completed", "cancelled", "queued",
+                       "scheduled") for s in statuses):
             status = "completed"
         else:
             status = "partial"
-        lines = [f"复合指令拆为 {len(segments)} 步，"
+        lines = [f"复合指令拆为 {len(detailed)} 步，"
                  f"已执行 {len(replies)} 步："]
         for index, (segment, reply) in enumerate(replies, 1):
             lines.append(f"{index}. 「{segment}」→ {reply.status}"
@@ -696,7 +741,8 @@ class AgentChatService:
         if status == "needs_clarification":
             lines.append("下一步需要你补充信息，回答后我继续剩余步骤。")
         # 上一个任务记整条复合指令，「再来一次」可整条重跑。
-        self.context.last_goal = original or "；".join(segments)
+        self.context.last_goal = original or "；".join(
+            seg.text for seg in detailed)
         self.context.last_status = status
         last = replies[-1][1]
         output = "\n\n".join(
@@ -793,10 +839,20 @@ class AgentChatService:
                 "直接说任务（如「查看项目结构」「读取 README.md」"
                 "「搜索包含 Guardian 的文件」），或用 /help 看命令。",
                 "", None)
+        # 实体（时间/优先级/数量/排队）只在对话入口生效；队列/
+        # 调度回放时 payload 已是剥掉实体词的任务，不重复排期。
+        entities = extract_entities(routed.normalized_goal) \
+            if source == "chat" else None
+        if entities is not None and (
+                entities.schedule_kind or entities.queue_requested):
+            scheduled = self._schedule_from_entities(
+                routed, entities, task_id, source)
+            if scheduled is not None:
+                return scheduled
         if routed.action == "report":
             return self._report_reply(routed, task_id, source)
         if routed.action != "blocked_write" and any(
-                w in routed.goal for w in _KNOWLEDGE_WORDS):
+                w in routed.normalized_goal for w in _KNOWLEDGE_WORDS):
             return self._knowledge_reply(routed, task_id, source)
         if routed.action != "execute":
             status = "blocked_write" if routed.action == "blocked_write" \
@@ -809,6 +865,23 @@ class AgentChatService:
             return ChatReply(
                 task_id, routed.action, status, routed.routed_agent,
                 None, None, routed.reason, "", None)
+        if entities is not None and entities.quantity is not None \
+                and "任务" in entities.cleaned_text \
+                and routed.action == "execute":
+            limit = min(entities.quantity, 100)
+            rows = self.tasks.recent(limit)
+            output = "\n".join(
+                f"- [{t['created_at'][:19]}] {t['goal'][:60]} "
+                f"→ {t['status']}" for t in rows) or "暂无任务历史。"
+            summary = f"最近 {limit} 条任务（数量实体解析）。"
+            self.tasks.record(
+                task_id=task_id, source=source, goal=routed.goal,
+                routed_agent="commander", executor_agent=None,
+                tool_id=None, status="completed", verdict=None,
+                summary=summary, output=output)
+            return ChatReply(
+                task_id, "execute", "completed", "commander", None,
+                None, summary, output, None)
         if not self.session_executor_enabled:
             summary = ("engineering 执行器未启用（会话级只读执行未开启），"
                        "任务只规划不执行。")
@@ -821,10 +894,10 @@ class AgentChatService:
                 task_id, "planned_only", "planned_not_executable",
                 routed.routed_agent, routed.tool_id, None, summary,
                 "", None)
-        skill = match_skill(routed.goal, self.skills)
+        skill = match_skill(routed.normalized_goal, self.skills)
         if skill is not None:
             return self._run_skill(skill, routed, task_id, source)
-        disabled = match_skill(routed.goal, self.disabled_skills)
+        disabled = match_skill(routed.normalized_goal, self.disabled_skills)
         if disabled is not None:
             summary = (f"匹配技能「{disabled.title}」({disabled.name}) "
                        "但未启用，不执行。显式启用："
@@ -868,6 +941,105 @@ class AgentChatService:
             routed.tool_id, result.verdict, summary, result.output,
             result.audit_id,
             recalled_memories=len(result.recalled_memory_ids))
+
+
+    def _schedule_from_entities(self, routed, entities, task_id,
+                                source) -> ChatReply | None:
+        """时间/排队实体接入队列与调度器；不构成授权。
+
+        - 一次性未来时刻/显式排队 → 任务队列（available_at 延迟
+          可用 + 优先级），到点由 tick 消费，执行仍走既有安全门。
+        - 每日/间隔周期 → 调度器只读巡检（工具须在只读白名单，
+          技能/报告等复合动作不支持周期化，明确拒绝不立即执行）。
+        - 写意图/未启用领域/问候不排期，返回 None 走原拦截路径。
+        """
+        if routed.action not in ("execute", "report"):
+            return None
+        cleaned = entities.cleaned_text.strip()
+        if not cleaned:
+            return ChatReply(
+                task_id, "clarify", "needs_clarification",
+                "commander", None, None,
+                "时间/优先级我记下了，但要做什么任务？"
+                "比如「明天9点查看项目结构」。", "", None,
+                clarification="要做什么任务？")
+        notes = "；".join(routed.nlu_notes)
+        prefix = f"（{notes}）" if notes else ""
+        if entities.schedule_kind in ("daily", "interval"):
+            skill = match_skill(cleaned, self.all_skills) \
+                if hasattr(self, "all_skills") else None
+            if routed.action != "execute" or skill is not None \
+                    or routed.tool_id not in READONLY_TOOL_IDS:
+                summary = (
+                    f"{prefix}周期定时只支持单个只读工具巡检"
+                    "（如「每天9点查看项目结构」）；技能/报告等"
+                    "复合动作请用一次性排队或自动化规则，"
+                    "本次未执行、未排期。")
+                self.tasks.record(
+                    task_id=task_id, source=source, goal=routed.goal,
+                    routed_agent=routed.routed_agent,
+                    executor_agent=None, tool_id=routed.tool_id,
+                    status="planned_not_executable", verdict=None,
+                    summary=summary)
+                return ChatReply(
+                    task_id, "schedule", "planned_not_executable",
+                    routed.routed_agent, routed.tool_id, None,
+                    summary, "", None)
+            try:
+                job = self.scheduler.add_job(
+                    name=cleaned[:60], goal=cleaned,
+                    tool_id=routed.tool_id or "",
+                    arguments=dict(routed.arguments),
+                    daily_time=entities.daily_time
+                    if entities.schedule_kind == "daily" else None,
+                    interval_seconds=entities.interval_seconds
+                    if entities.schedule_kind == "interval" else None)
+            except ValueError as exc:
+                summary = f"定时任务被拒绝：{exc}。本次未执行。"
+                return ChatReply(
+                    task_id, "schedule", "failed",
+                    routed.routed_agent, routed.tool_id, None,
+                    summary, "", None)
+            summary = (
+                f"{prefix}已创建定时巡检 {job.job_id}「{cleaned}」"
+                f"（{entities.describe()}，下次 {job.next_run_at}）。"
+                "调度 tick 推进时执行，仍走 ticket/审计安全门；"
+                "/schedule 查看。")
+            self.tasks.record(
+                task_id=task_id, source=source, goal=routed.goal,
+                routed_agent=routed.routed_agent, executor_agent=None,
+                tool_id=routed.tool_id, status="scheduled",
+                verdict=None, summary=summary)
+            return ChatReply(
+                task_id, "schedule", "scheduled",
+                routed.routed_agent, routed.tool_id, None, summary,
+                "", None)
+        # 一次性未来 / 显式排队 → 队列（延迟可用 + 优先级）。
+        try:
+            task = self.queue.submit(
+                cleaned, priority=entities.priority, source="chat",
+                available_at=entities.scheduled_at)
+        except ValueError as exc:
+            return ChatReply(
+                task_id, "queue", "failed", routed.routed_agent,
+                routed.tool_id, None,
+                f"入队被拒绝：{exc}。本次未执行。", "", None)
+        when = (f"，{entities.scheduled_at.strftime('%Y-%m-%d %H:%M')}"
+                " 后可执行" if entities.scheduled_at else "")
+        summary = (
+            f"{prefix}已入队 {task.queue_id}「{cleaned}」"
+            f"（优先级 {entities.priority_label or '普通'}"
+            f"({entities.priority}){when}）。"
+            "到点后 /queue tick 或调度 tick 消费，"
+            "执行仍走写意图拦截/ticket/审计安全门。")
+        self.tasks.record(
+            task_id=task_id, source=source, goal=routed.goal,
+            routed_agent=routed.routed_agent, executor_agent=None,
+            tool_id=routed.tool_id, status="queued", verdict=None,
+            summary=summary)
+        return ChatReply(
+            task_id, "queue", "queued", routed.routed_agent,
+            routed.tool_id, None, summary, "", None)
 
     def _report_reply(self, routed, task_id, source) -> ChatReply:
         from .document_tools import submit_report
@@ -925,7 +1097,7 @@ class AgentChatService:
         return f"已沉淀知识库（doc {doc_id}，来源标注保留）。"
 
     def _knowledge_reply(self, routed, task_id, source) -> ChatReply:
-        query = routed.goal
+        query = routed.normalized_goal or routed.goal
         for word in _KNOWLEDGE_WORDS:
             query = query.replace(word, " ")
         query = query.strip(" ：:？?。") or routed.goal
@@ -964,7 +1136,7 @@ class AgentChatService:
 
     def _run_skill(self, skill, routed, task_id, source) -> ChatReply:
         params = {}
-        path = _extract_path(routed.goal)
+        path = _extract_path(routed.normalized_goal or routed.goal)
         if path and "path" in skill.parameters:
             params["path"] = path
         run = self.skill_runner.run(
@@ -1393,9 +1565,17 @@ class AgentChatService:
             if action == "submit":
                 if not rest:
                     return "用法：/queue submit <任务>（入队待执行）"
-                task = self.queue.submit(rest, source="chat")
+                entities = extract_entities(
+                    normalize_text(rest)[0])
+                payload = entities.cleaned_text.strip() or rest
+                task = self.queue.submit(
+                    payload, source="chat",
+                    priority=entities.priority,
+                    available_at=entities.scheduled_at)
+                when = (f"，{task.available_at} 后可执行"
+                        if task.available_at else "")
                 return (f"已入队 {task.queue_id}「{task.title}」"
-                        f"（优先级 {task.priority}，queued）。"
+                        f"（优先级 {task.priority}{when}，queued）。"
                         "用 /queue tick 单步执行，或挂调度 tick。")
             if action == "tick":
                 outcome = self.tick_queue()
