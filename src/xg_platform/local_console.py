@@ -151,10 +151,12 @@ def collect_overview(root: Path | None = None,
 
     from .agent_chat import pending_approvals
     from .agent_improvement import collect_evaluation
+    from .automation_rules import collect_rules
     from .metrics_history import collect_topology, collect_trends
     from .observability import collect_alerts, collect_health
     from .plugins import collect_plugins
     from .skills import load_skills
+    from .task_queue import collect_queue
 
     def _skills():
         skills = load_skills(root / "skills")
@@ -180,19 +182,62 @@ def collect_overview(root: Path | None = None,
         data_dir / "agent_memory.sqlite3",
         "SELECT content, importance, created_at FROM agent_memories "
         "ORDER BY created_at DESC LIMIT 5") or []
+    health = _safe(lambda: collect_health(root, data_dir),
+                   {"score": None, "status": "unknown",
+                    "checks": [], "issues": []})
+    alerts = _safe(lambda: collect_alerts(data_dir),
+                   {"alerts": [], "unacknowledged": 0,
+                    "critical_unacknowledged": 0})
+    evaluation = _safe(lambda: collect_evaluation(data_dir),
+                       {"available": False,
+                        "tasks": {"total": 0, "completed": 0,
+                                  "success_rate": None}})
+    queue = _safe(lambda: collect_queue(data_dir),
+                  {"available": False, "counts": {}, "tasks": []})
+    # 首页运行状态：全部真实聚合，逐项降级为 0/None 不编造。
+    now_local = datetime.now().astimezone()
+    today = now_local.date().isoformat()
+    today_rows = _ro_query(
+        state_db,
+        "SELECT COUNT(*) AS n FROM agent_tasks "
+        "WHERE status = 'completed' AND substr(created_at, 1, 10) = ?",
+        (today,))
+    goals_running = _ro_query(
+        state_db,
+        "SELECT COUNT(*) AS n FROM agent_goals "
+        "WHERE status = 'running'")
+    queue_counts = queue.get("counts") or {}
+    hour = now_local.hour
+    greeting = ("早上好" if 5 <= hour < 12 else
+                "下午好" if 12 <= hour < 18 else "晚上好")
+    home = {
+        "greeting": f"{greeting}，兄弟！",
+        "today_completed": today_rows[0]["n"] if today_rows else 0,
+        "in_progress": (int(queue_counts.get("queued") or 0)
+                        + int(queue_counts.get("running") or 0)
+                        + (goals_running[0]["n"]
+                           if goals_running else 0)),
+        "success_rate": (evaluation.get("tasks") or {}).get(
+            "success_rate"),
+        "health_score": health.get("score"),
+        "health_status": health.get("status"),
+        "system_ok": health.get("status") == "healthy",
+        "unacknowledged_alerts": alerts.get("unacknowledged") or 0,
+        "critical_alerts": alerts.get(
+            "critical_unacknowledged") or 0,
+    }
     return {
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
-        "health": _safe(lambda: collect_health(root, data_dir),
-                        {"score": None, "status": "unknown",
-                         "checks": [], "issues": []}),
-        "alerts": _safe(lambda: collect_alerts(data_dir),
-                        {"alerts": [], "unacknowledged": 0,
-                         "critical_unacknowledged": 0}),
-        "evaluation": _safe(lambda: collect_evaluation(data_dir),
-                            {"available": False,
-                             "tasks": {"total": 0, "completed": 0,
-                                       "success_rate": None}}),
+        "home": home,
+        "health": health,
+        "alerts": alerts,
+        "evaluation": evaluation,
+        "queue": queue,
+        "rules": _safe(lambda: collect_rules(data_dir),
+                       {"available": False, "rules": [],
+                        "enabled_count": 0, "total": 0,
+                        "executions": []}),
         "approvals": _safe(lambda: pending_approvals(data_dir),
                            {"queue_exists": False, "pending": 0,
                             "requests": []}),
@@ -218,98 +263,306 @@ def collect_overview(root: Path | None = None,
 # ------------------------------------------------------------------ 页面
 _PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>轩哥AI智能体平台 · 本地控制台</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>轩哥AI智能体平台</title>
 <style>
-:root{color-scheme:dark;--cyan:#00e5ff;--violet:#8b5cff;--green:#00ffa3;
---red:#ff4d6d;--amber:#ffb020;--ink:#d7f3ff;--dim:#7d93ad}
-*{box-sizing:border-box}
+:root{color-scheme:dark;--cyan:#00b7ff;--blue:#0a84ff;--violet:#8b5cff;
+--green:#00d68f;--red:#ff4d6d;--amber:#ffb020;--ink:#eaf6ff;--dim:#8fa8c8;
+--card:rgba(13,28,56,.78);--line:rgba(0,183,255,.25)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;color:var(--ink);min-height:100vh;
 font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;
-background:radial-gradient(900px 500px at 15% -10%,rgba(0,229,255,.16),transparent),
-radial-gradient(800px 500px at 90% 0,rgba(139,92,255,.16),transparent),
-linear-gradient(rgba(0,229,255,.05) 1px,transparent 1px),
-linear-gradient(90deg,rgba(0,229,255,.05) 1px,transparent 1px),#050a14;
-background-size:auto,auto,36px 36px,36px 36px,auto}
-main{max-width:1180px;margin:0 auto;padding:22px 16px 40px}
-.card{background:rgba(10,22,40,.72);border:1px solid rgba(0,229,255,.28);
-border-radius:14px;padding:16px 18px;margin:14px 0;
-box-shadow:0 0 24px rgba(0,229,255,.08);backdrop-filter:blur(6px)}
-.eyebrow{letter-spacing:.35em;color:var(--cyan);font-size:12px}
-h1{margin:6px 0;font-size:26px;background:linear-gradient(90deg,var(--cyan),var(--violet));
--webkit-background-clip:text;background-clip:text;color:transparent}
-h2{margin:0 0 10px;font-size:16px;color:var(--cyan);letter-spacing:.12em}
-.sub,.dim{color:var(--dim);font-size:13px}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.kpi{background:rgba(10,22,40,.72);border:1px solid rgba(0,229,255,.28);
-border-radius:14px;padding:14px}
-.kpi .k{color:var(--dim);font-size:12px;letter-spacing:.15em}
-.kpi .v{font-size:28px;font-weight:700;color:var(--cyan);
-text-shadow:0 0 14px rgba(0,229,255,.55)}
-table{width:100%;border-collapse:collapse;font-size:13px}
-td,th{padding:6px 8px;border-bottom:1px solid rgba(125,147,173,.22);
+background:radial-gradient(700px 420px at 50% -8%,rgba(0,132,255,.35),transparent),
+radial-gradient(500px 360px at 95% 18%,rgba(139,92,255,.22),transparent),
+linear-gradient(180deg,#04102e 0,#030a1e 55%,#02061a 100%)}
+main{max-width:480px;margin:0 auto;padding:16px 14px 104px}
+@media(min-width:760px){main{max-width:560px}}
+.view{display:none}.view.active{display:block;animation:fade .25s ease}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1}}
+.topbar{display:flex;align-items:center;gap:12px;padding:6px 2px 12px}
+.xlogo{flex:0 0 auto;filter:drop-shadow(0 0 10px rgba(0,183,255,.8))}
+.topbar h1{margin:0;font-size:21px;letter-spacing:.02em}
+.topbar .slogan{color:var(--dim);font-size:12.5px;margin-top:2px}
+.icon-btn{margin-left:auto;position:relative;width:42px;height:42px;
+border-radius:50%;border:1px solid var(--line);background:rgba(10,24,52,.8);
+color:var(--ink);font-size:19px;cursor:pointer;display:grid;place-items:center}
+.icon-btn+.icon-btn{margin-left:8px}
+.badge{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;
+padding:0 5px;border-radius:9px;background:var(--red);color:#fff;
+font-size:11px;font-weight:700;display:grid;place-items:center;
+box-shadow:0 0 10px rgba(255,77,109,.8)}
+.badge[hidden]{display:none}
+.hero{display:flex;align-items:flex-end;gap:4px;margin:2px 0 14px;
+border-radius:20px;padding:14px 12px 12px;position:relative;overflow:hidden;
+background:radial-gradient(320px 200px at 22% 70%,rgba(0,183,255,.35),transparent),
+linear-gradient(135deg,rgba(8,32,76,.9),rgba(5,14,40,.92));
+border:1px solid var(--line);box-shadow:0 8px 32px rgba(0,90,255,.25)}
+.robot{flex:0 0 38%;max-width:170px;filter:drop-shadow(0 6px 18px rgba(0,150,255,.55))}
+.bubble{flex:1;background:rgba(10,34,80,.72);border:1px solid rgba(0,183,255,.45);
+border-radius:16px;padding:14px 14px 12px;position:relative;margin-bottom:10px}
+.bubble:before{content:"";position:absolute;left:-9px;bottom:34px;width:16px;
+height:16px;background:inherit;border-left:1px solid rgba(0,183,255,.45);
+border-bottom:1px solid rgba(0,183,255,.45);transform:rotate(45deg)}
+.bubble .hi{font-size:21px;font-weight:700}
+.bubble .ready{color:#c7e4ff;font-size:13.5px;margin:5px 0 12px}
+.start-btn{display:flex;align-items:center;justify-content:center;gap:8px;
+width:100%;border:0;border-radius:999px;padding:12px;cursor:pointer;
+background:linear-gradient(90deg,#0a84ff,#00b7ff);color:#fff;
+font-size:16px;font-weight:700;box-shadow:0 6px 20px rgba(0,132,255,.55)}
+.start-btn:active{transform:scale(.98)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px}
+.tile{display:flex;align-items:center;gap:12px;text-align:left;cursor:pointer;
+background:var(--card);border:1px solid var(--line);border-radius:16px;
+padding:16px 14px;color:var(--ink);width:100%}
+.tile:active{transform:scale(.98)}
+.tile .ic{flex:0 0 auto;width:46px;height:46px;border-radius:13px;
+display:grid;place-items:center}
+.tile .t{font-size:16.5px;font-weight:700}
+.tile .d{color:var(--dim);font-size:12px;margin-top:3px}
+.tile .chev{margin-left:auto;color:var(--dim);font-size:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;
+padding:15px 16px;margin:12px 0;backdrop-filter:blur(6px)}
+.card h2{margin:0 0 10px;font-size:16px;display:flex;align-items:center;gap:8px}
+.card h2 .more{margin-left:auto;color:var(--dim);font-size:12.5px;
+background:none;border:0;cursor:pointer}
+.sys-ok{margin-left:auto;font-size:12.5px;color:var(--green);
+background:rgba(0,214,143,.14);border-radius:999px;padding:4px 10px}
+.sys-bad{color:var(--amber);background:rgba(255,176,32,.14)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);text-align:center}
+.stat+.stat{border-left:1px solid rgba(143,168,200,.22)}
+.stat .v{font-size:23px;font-weight:800}
+.stat .k{color:var(--dim);font-size:11.5px;margin-top:3px}
+.task-row{display:flex;align-items:center;gap:10px;padding:9px 0;
+border-top:1px solid rgba(143,168,200,.16);font-size:14px}
+.task-row:first-of-type{border-top:0}
+.task-row .when{margin-left:auto;color:var(--dim);font-size:12px;white-space:nowrap}
+.tag{flex:0 0 auto;font-size:11.5px;border-radius:999px;padding:3px 9px}
+.tag.done{background:rgba(0,214,143,.18);color:var(--green)}
+.tag.run{background:rgba(0,183,255,.18);color:var(--cyan)}
+.tag.fail{background:rgba(255,77,109,.18);color:var(--red)}
+.tag.wait{background:rgba(255,176,32,.18);color:var(--amber)}
+.bottom-nav{position:fixed;left:50%;transform:translateX(-50%);bottom:0;
+width:min(480px,100%);display:grid;grid-template-columns:repeat(5,1fr);
+background:rgba(4,12,34,.94);border-top:1px solid var(--line);
+padding:8px 4px calc(8px + env(safe-area-inset-bottom));z-index:20;
+backdrop-filter:blur(10px)}
+@media(min-width:760px){.bottom-nav{width:560px}}
+.nav-btn{background:none;border:0;color:var(--dim);cursor:pointer;
+font-size:11.5px;display:flex;flex-direction:column;align-items:center;
+gap:3px;position:relative;padding:2px 0}
+.nav-btn svg{width:24px;height:24px}
+.nav-btn.active{color:var(--cyan)}
+.nav-btn .badge{top:-2px;right:calc(50% - 24px)}
+.nav-plus{width:52px;height:52px;border-radius:50%;margin-top:-26px;
+background:linear-gradient(180deg,#19c2ff,#0a84ff);color:#fff;font-size:30px;
+display:grid;place-items:center;box-shadow:0 6px 22px rgba(0,150,255,.65);
+border:2px solid rgba(160,225,255,.8)}
+.kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px}
+.kpi .k{color:var(--dim);font-size:11.5px;letter-spacing:.1em}
+.kpi .v{font-size:25px;font-weight:800;color:var(--cyan)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{padding:6px 6px;border-bottom:1px solid rgba(143,168,200,.18);
 text-align:left;vertical-align:top;word-break:break-word}
 .ok{color:var(--green)} .bad{color:var(--red)} .warn{color:var(--amber)}
-button{background:rgba(0,229,255,.12);color:var(--ink);
-border:1px solid rgba(0,229,255,.5);border-radius:8px;
-padding:6px 14px;cursor:pointer;font-size:13px}
-button:hover{background:rgba(0,229,255,.28)}
+.dim{color:var(--dim);font-size:12.5px}
+button.act{background:rgba(0,183,255,.14);color:var(--ink);
+border:1px solid rgba(0,183,255,.5);border-radius:8px;padding:6px 13px;
+cursor:pointer;font-size:13px}
 button.danger{border-color:rgba(255,77,109,.6);background:rgba(255,77,109,.12)}
-textarea{width:100%;min-height:64px;background:rgba(5,10,20,.8);
-color:var(--ink);border:1px solid rgba(0,229,255,.4);border-radius:10px;
-padding:10px;font-size:14px}
-pre{white-space:pre-wrap;word-break:break-word;background:rgba(5,10,20,.8);
-border:1px solid rgba(125,147,173,.3);border-radius:10px;padding:10px;
-font-size:13px;max-height:420px;overflow:auto}
-.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-details summary{cursor:pointer;color:var(--cyan)}
+textarea{width:100%;min-height:84px;background:rgba(3,10,28,.85);
+color:var(--ink);border:1px solid rgba(0,183,255,.45);border-radius:13px;
+padding:12px;font-size:15px}
+pre{white-space:pre-wrap;word-break:break-word;background:rgba(3,10,28,.85);
+border:1px solid rgba(143,168,200,.3);border-radius:12px;padding:11px;
+font-size:13px;max-height:460px;overflow:auto}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 svg.chart{width:100%;height:auto;display:block;margin-top:8px;
-background:rgba(2,8,20,.55);border:1px solid rgba(0,229,255,.18);
-border-radius:10px}
-.gridline{stroke:rgba(0,229,255,.14);stroke-width:1}
+background:rgba(2,8,24,.55);border:1px solid rgba(0,183,255,.18);
+border-radius:12px}
+.gridline{stroke:rgba(0,183,255,.14)}
 .svg-label{fill:var(--dim);font-size:11px;font-family:Consolas,monospace}
 .topo-name{fill:#fff;font-size:13px;font-weight:600}
 .topo-edge{stroke-dasharray:5 5;animation:dashflow 1.6s linear infinite}
 @keyframes dashflow{to{stroke-dashoffset:-20}}
 .halo{animation:halo 2.4s ease-in-out infinite;transform-origin:center;
 transform-box:fill-box}
-@keyframes halo{0%,100%{opacity:.25;transform:scale(.92)}
-50%{opacity:.8;transform:scale(1.08)}}
+@keyframes halo{0%,100%{opacity:.25}50%{opacity:.8}}
 .trend-line{stroke-dasharray:1400;stroke-dashoffset:1400;
 animation:drawline 1.8s ease-out forwards}
 @keyframes drawline{to{stroke-dashoffset:0}}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;
 background:var(--green);box-shadow:0 0 10px var(--green);
-animation:pulse 1.8s ease-in-out infinite;vertical-align:middle}
+animation:pulse 1.8s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.view-title{font-size:20px;font-weight:800;margin:8px 2px 4px}
+footer{color:var(--dim);font-size:12px;text-align:center;margin-top:16px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 </style></head><body><main>
-<header class="card"><div class="eyebrow">XG PLATFORM · LOCAL CONSOLE</div>
-<h1>轩哥AI智能体平台 · 本地控制台</h1>
-<div class="sub">仅 127.0.0.1 · token 鉴权 · 手动运行（非生产 Listener/SCM）
-· <span id="generated">加载中…</span>
-<button id="refresh" type="button">刷新</button></div></header>
+
+<!-- 首页 -->
+<section class="view active" id="view-home">
+<div class="topbar">
+<svg class="xlogo" width="46" height="40" viewBox="0 0 46 40" aria-hidden="true">
+<defs><linearGradient id="xg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#19c2ff"/><stop offset="1" stop-color="#0a5cff"/>
+</linearGradient></defs>
+<path d="M4 3 L20 17 L12 37 L2 37 L11 20 L3 3 Z" fill="url(#xg)"/>
+<path d="M42 3 L26 17 L34 37 L44 37 L35 20 L43 3 Z" fill="url(#xg)" opacity=".85"/>
+</svg>
+<div><h1>轩哥AI智能体平台</h1>
+<div class="slogan">让AI为你工作，创造更大价值</div></div>
+<button class="icon-btn" type="button" data-goto="messages" aria-label="消息">🔔
+<span class="badge" id="bell-badge" hidden></span></button>
+<button class="icon-btn" type="button" data-goto="mine" aria-label="设置">⚙️</button>
+</div>
+
+<div class="hero">
+<svg class="robot" viewBox="0 0 170 190" role="img" aria-label="轩哥AI机器人吉祥物">
+<defs><linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#f4fbff"/><stop offset="1" stop-color="#9fd4ff"/>
+</linearGradient>
+<radialGradient id="visor" cx=".5" cy=".4" r=".8">
+<stop offset="0" stop-color="#123a7a"/><stop offset="1" stop-color="#020b26"/>
+</radialGradient></defs>
+<ellipse cx="85" cy="176" rx="62" ry="10" fill="rgba(0,150,255,.35)"/>
+<path d="M38 128 Q85 108 132 128 L126 172 Q85 184 44 172 Z" fill="url(#body)"/>
+<path d="M72 138 L84 150 L76 164 L68 164 L76 151 L68 138 Z" fill="#0a84ff"/>
+<path d="M98 138 L86 150 L94 164 L102 164 L94 151 L102 138 Z" fill="#0a84ff" opacity=".85"/>
+<path d="M40 132 Q14 124 18 100" stroke="url(#body)" stroke-width="15"
+fill="none" stroke-linecap="round"/>
+<circle cx="19" cy="94" r="12" fill="url(#body)"/>
+<rect x="13" y="70" width="11" height="20" rx="5.5" fill="url(#body)"/>
+<rect x="26" y="18" width="118" height="92" rx="42" fill="url(#body)"/>
+<rect x="38" y="30" width="94" height="68" rx="32" fill="url(#visor)"/>
+<path d="M56 66 Q66 52 76 66" stroke="#19e3ff" stroke-width="6" fill="none"
+stroke-linecap="round"/>
+<path d="M94 66 Q104 52 114 66" stroke="#19e3ff" stroke-width="6" fill="none"
+stroke-linecap="round"/>
+<path d="M74 82 Q85 90 96 82" stroke="#19e3ff" stroke-width="4" fill="none"
+stroke-linecap="round"/>
+<circle cx="24" cy="64" r="13" fill="#0a84ff"/>
+<circle cx="24" cy="64" r="6" fill="#19e3ff"/>
+<circle cx="146" cy="64" r="13" fill="#0a84ff"/>
+<circle cx="146" cy="64" r="6" fill="#19e3ff"/>
+<path d="M52 22 Q85 4 118 22" stroke="#19c2ff" stroke-width="5" fill="none"
+stroke-linecap="round" opacity=".8"/>
+</svg>
+<div class="bubble">
+<div class="hi" id="greeting">你好，兄弟！</div>
+<div class="ready">我已准备就绪，随时为你服务 🚀</div>
+<button class="start-btn" type="button" id="start-task">▶ 开始任务</button>
+</div></div>
+
+<div class="grid2">
+<button class="tile" type="button" data-goto="publish">
+<span class="ic" style="background:rgba(0,183,255,.2)">
+<svg width="28" height="28" viewBox="0 0 24 24"><path d="M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4V5a2 2 0 0 1 2-2z" fill="#19c2ff"/><circle cx="8" cy="10" r="1.4" fill="#04224d"/><circle cx="12.5" cy="10" r="1.4" fill="#04224d"/><circle cx="17" cy="10" r="1.4" fill="#04224d"/></svg></span>
+<span><span class="t">智能对话</span><div class="d">与轩哥AI自由交流</div></span>
+<span class="chev">›</span></button>
+<button class="tile" type="button" data-goto="workbench" data-anchor="sec-queue">
+<span class="ic" style="background:rgba(0,214,143,.18)">
+<svg width="28" height="28" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2" fill="#00d68f"/><path d="M8.5 12l2 2 3.5-4M8.5 17l2 2 3.5-4" stroke="#04331f" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg></span>
+<span><span class="t">任务管理</span><div class="d">查看与管理任务</div></span>
+<span class="chev">›</span></button>
+<button class="tile" type="button" data-goto="workbench" data-anchor="sec-topology">
+<span class="ic" style="background:rgba(139,92,255,.2)">
+<svg width="28" height="28" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.4" fill="#a884ff"/><circle cx="5" cy="10" r="2.6" fill="#8b5cff"/><circle cx="19" cy="10" r="2.6" fill="#8b5cff"/><path d="M5 20c0-3.4 3.1-5 7-5s7 1.6 7 5z" fill="#a884ff"/></svg></span>
+<span><span class="t">智能体团队</span><div class="d">多智能体协同工作</div></span>
+<span class="chev">›</span></button>
+<button class="tile" type="button" data-goto="workbench" data-anchor="sec-rules">
+<span class="ic" style="background:rgba(255,176,32,.16)">
+<svg width="28" height="28" viewBox="0 0 24 24"><path d="M13 2L4 14h6l-1 8 9-12h-6z" fill="#ffb020"/></svg></span>
+<span><span class="t">自动化控制</span><div class="d">管理工作流与工具</div></span>
+<span class="chev">›</span></button>
+</div>
+
+<section class="card"><h2>💚 运行状态
+<span class="sys-ok" id="sys-state">● 加载中</span></h2>
+<div class="stats">
+<div class="stat"><div class="v" id="st-today">-</div><div class="k">今日完成任务</div></div>
+<div class="stat"><div class="v" id="st-running">-</div><div class="k">进行中任务</div></div>
+<div class="stat"><div class="v" id="st-rate">-</div><div class="k">成功率</div></div>
+<div class="stat"><div class="v" id="st-health">-</div><div class="k">健康分</div></div>
+</div></section>
+
+<section class="card"><h2>🗂 最近任务
+<button class="more" type="button" data-goto="workbench"
+data-anchor="sec-tasks">查看全部 ›</button></h2>
+<div id="recent-tasks"><p class="dim">加载中…</p></div></section>
+</section>
+
+<!-- 工作台 -->
+<section class="view" id="view-workbench">
+<div class="view-title">工作台</div>
+<p class="dim">本地控制台 · 仅 127.0.0.1 · token 鉴权 · 手动运行
+（非生产 Listener/SCM）· <span id="generated">加载中…</span>
+<button class="act" id="refresh" type="button">刷新</button></p>
 <section class="kpis" id="kpis"></section>
-<section class="card"><h2>对话 COMMAND</h2>
-<textarea id="chat-text" placeholder="例如：查看项目结构 / 生成报告 / 查看系统信息（写操作仍走审批门）"></textarea>
-<div class="row"><button id="chat-send" type="button">发送</button>
-<span class="dim" id="chat-state"></span></div>
-<pre id="chat-out" hidden></pre></section>
 <section class="card"><h2><span class="dot"></span> 指标趋势 TRENDS</h2>
 <div id="trends"></div></section>
-<section class="card"><h2>智能体拓扑 TOPOLOGY</h2>
+<section class="card" id="sec-topology"><h2>智能体拓扑 TOPOLOGY</h2>
 <div id="topology"></div></section>
-<section class="card"><h2>健康与告警 HEALTH &amp; ALERTS</h2>
-<div id="health"></div><div id="alerts"></div></section>
-<section class="card"><h2>待审批 APPROVALS</h2><div id="approvals"></div></section>
-<section class="card"><h2>最近任务 TASKS</h2><div id="tasks"></div></section>
+<section class="card"><h2>健康检查 HEALTH</h2><div id="health"></div></section>
+<section class="card" id="sec-queue"><h2>任务队列 QUEUE</h2>
+<div id="queue"></div></section>
+<section class="card" id="sec-rules"><h2>自动化规则 RULES</h2>
+<div id="rules"></div></section>
+<section class="card" id="sec-tasks"><h2>最近任务 TASKS</h2>
+<div id="tasks"></div></section>
 <section class="card"><h2>自主目标 GOALS</h2><div id="goals"></div></section>
 <section class="card"><h2>长期记忆 MEMORY</h2><div id="memory"></div></section>
 <section class="card"><h2>技能 SKILLS</h2><div id="skills"></div></section>
 <section class="card"><h2>插件 PLUGINS</h2><div id="plugins"></div></section>
-<footer class="dim">本地控制台 · 全部为模拟/纸面状态，非实盘，不构成投资建议 ·
-关闭运行窗口即停止服务</footer>
+</section>
+
+<!-- 发布任务 / 对话 -->
+<section class="view" id="view-publish">
+<div class="view-title">智能对话</div>
+<section class="card"><h2>对话 COMMAND</h2>
+<textarea id="chat-text" placeholder="例如：查看项目结构 / 生成报告 / 查看系统信息（写操作仍走审批门）"></textarea>
+<div class="row"><button class="start-btn" style="width:auto;padding:11px 30px"
+id="chat-send" type="button">发送</button>
+<span class="dim" id="chat-state"></span></div>
+<pre id="chat-out" hidden></pre></section>
+</section>
+
+<!-- 消息 -->
+<section class="view" id="view-messages">
+<div class="view-title">消息</div>
+<section class="card"><h2>告警 ALERTS</h2><div id="alerts"></div></section>
+<section class="card"><h2>待审批 APPROVALS</h2><div id="approvals"></div></section>
+</section>
+
+<!-- 我的 -->
+<section class="view" id="view-mine">
+<div class="view-title">我的</div>
+<section class="card"><h2>平台状态</h2><div id="mine-status"></div></section>
+<section class="card"><h2>安全边界</h2>
+<p class="dim">默认零成本离线运行：不发真实模型请求、不启动生产
+Listener/SCM、不接真实交易。控制台仅绑定 127.0.0.1 并须 token 鉴权；
+写文件走审批门，批准仅作决定、执行仍由智能体工具一次性完成；
+全部为模拟/纸面状态，非实盘，不构成投资建议。关闭运行窗口即停止服务。</p>
+</section>
+</section>
+
+<footer>轩哥AI智能体平台 · 本地控制台 · 关闭运行窗口即停止服务</footer>
 </main>
+
+<nav class="bottom-nav" aria-label="底部导航">
+<button class="nav-btn active" type="button" data-goto="home">
+<svg viewBox="0 0 24 24"><path d="M12 3l9 8h-3v9h-4v-6H10v6H6v-9H3z" fill="currentColor"/></svg>首页</button>
+<button class="nav-btn" type="button" data-goto="workbench">
+<svg viewBox="0 0 24 24"><path d="M4 20V10h3v10zm6.5 0V4h3v16zm6.5 0v-7h3v7z" fill="currentColor"/></svg>工作台</button>
+<button class="nav-btn" type="button" data-goto="publish" aria-label="发布任务">
+<span class="nav-plus">+</span>发布任务</button>
+<button class="nav-btn" type="button" data-goto="messages">
+<svg viewBox="0 0 24 24"><path d="M12 22a2.4 2.4 0 0 0 2.4-2.4H9.6A2.4 2.4 0 0 0 12 22zm7-6v-1l-2-2v-5a5 5 0 0 0-4-4.9V2.5a1 1 0 0 0-2 0v.6a5 5 0 0 0-4 4.9v5l-2 2v1z" fill="currentColor"/></svg>
+<span class="badge" id="nav-badge" hidden></span>消息</button>
+<button class="nav-btn" type="button" data-goto="mine">
+<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="currentColor"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6z" fill="currentColor"/></svg>我的</button>
+</nav>
+
 <script>
 (function(){
 var params=new URLSearchParams(location.search);
@@ -331,10 +584,26 @@ if(!rows.length)return '<p class="dim">暂无数据</p>';
 return '<table><tr>'+headers.map(function(h){
 return '<th>'+esc(h)+'</th>';}).join('')+'</tr>'+rows.join('')+'</table>';}
 function num(v){var n=Number(v);return isFinite(n)?n:null;}
+function showView(name,anchor){
+document.querySelectorAll('.view').forEach(function(v){
+v.classList.toggle('active',v.id==='view-'+name);});
+document.querySelectorAll('.nav-btn').forEach(function(b){
+b.classList.toggle('active',b.getAttribute('data-goto')===name);});
+window.scrollTo(0,0);
+if(anchor){var el=document.getElementById(anchor);
+if(el)setTimeout(function(){el.scrollIntoView({behavior:'smooth'});},60);}
+if(name==='publish')setTimeout(function(){
+document.getElementById('chat-text').focus();},80);}
+document.body.addEventListener('click',function(ev){
+var go=ev.target.closest('[data-goto]');
+if(go)showView(go.getAttribute('data-goto'),
+go.getAttribute('data-anchor'));});
+document.getElementById('start-task').addEventListener('click',
+function(){showView('publish');});
 function trendSvg(points){
-var series=[['健康分','#00e5ff',points.map(function(p){
+var series=[['健康分','#00b7ff',points.map(function(p){
 return num(p.health_score);})],
-['任务成功率%','#00ffa3',points.map(function(p){
+['任务成功率%','#00d68f',points.map(function(p){
 var v=num(p.task_success_rate);return v==null?null:v*100;})],
 ['审计通过率%','#8b5cff',points.map(function(p){
 var v=num(p.audit_pass_rate);return v==null?null:v*100;})]]
@@ -387,7 +656,7 @@ var out='';
 ((topo&&topo.edges)||[]).forEach(function(e){
 var a=pos[e.from],b=pos[e.to];if(!a||!b)return;
 var color=(e.label==='复核'||e.label==='送审'||e.label==='裁决')?
-'#8b5cff':'#00e5ff';
+'#8b5cff':'#00b7ff';
 out+='<line class="topo-edge" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+
 b[0]+'" y2="'+b[1]+'" stroke="'+color+
 '" stroke-opacity=".45" stroke-width="1.4"/>'+
@@ -395,14 +664,14 @@ b[0]+'" y2="'+b[1]+'" stroke="'+color+
 '" text-anchor="middle" class="svg-label">'+esc(e.label)+'</text>';});
 nodes.forEach(function(n){
 var p=pos[n.id];
-var color=n.kind==='commander'?'#00e5ff':
-(n.kind==='auditor'?'#8b5cff':'#00ffa3');
+var color=n.kind==='commander'?'#00b7ff':
+(n.kind==='auditor'?'#8b5cff':'#00d68f');
 var r=(n.kind==='commander'||n.kind==='auditor')?34:27;
 out+='<g opacity="'+(n.enabled?'1':'.45')+'">'+
 '<circle class="halo" cx="'+p[0]+'" cy="'+p[1]+'" r="'+(r+7)+
 '" fill="none" stroke="'+color+'" stroke-opacity=".35"/>'+
 '<circle cx="'+p[0]+'" cy="'+p[1]+'" r="'+r+
-'" fill="rgba(6,16,34,.92)" stroke="'+color+'" stroke-width="1.8"/>'+
+'" fill="rgba(6,16,40,.94)" stroke="'+color+'" stroke-width="1.8"/>'+
 '<text x="'+p[0]+'" y="'+(p[1]-2)+
 '" text-anchor="middle" class="topo-name">'+esc(n.name)+'</text>'+
 '<text x="'+p[0]+'" y="'+(p[1]+13)+
@@ -411,7 +680,60 @@ out+='<g opacity="'+(n.enabled?'1':'.45')+'">'+
 return '<p class="dim">总经理派单 · 专业智能体执行 · 审计员独立复核裁决</p>'+
 '<svg class="chart" viewBox="0 0 '+W+' '+H+
 '" role="img" aria-label="智能体拓扑图">'+out+'</svg>';}
+function statusTag(status){
+if(status==='completed'||status==='done')
+return '<span class="tag done">已完成</span>';
+if(status==='running')return '<span class="tag run">执行中</span>';
+if(status==='queued'||status==='pending')
+return '<span class="tag wait">排队中</span>';
+if(status==='failed')return '<span class="tag fail">失败</span>';
+return '<span class="tag wait">'+esc(status||'-')+'</span>';}
+function whenText(iso){
+var s=String(iso||'');if(s.length<16)return s;
+var today=new Date(),pad=function(n){return (n<10?'0':'')+n;};
+var todayStr=today.getFullYear()+'-'+pad(today.getMonth()+1)+'-'+
+pad(today.getDate());
+return (s.slice(0,10)===todayStr?'今天 ':'')+s.slice(5,16).replace('T',' ');}
+function renderHome(d){
+var home=d.home||{};
+document.getElementById('greeting').textContent=
+home.greeting||'你好，兄弟！';
+var sys=document.getElementById('sys-state');
+sys.textContent=home.system_ok?'● 系统正常运行中':
+'● 健康状态 '+esc(home.health_status||'unknown');
+sys.className='sys-ok'+(home.system_ok?'':' sys-bad');
+document.getElementById('st-today').textContent=
+home.today_completed==null?'-':home.today_completed;
+document.getElementById('st-running').textContent=
+home.in_progress==null?'-':home.in_progress;
+document.getElementById('st-rate').textContent=
+home.success_rate==null?'-':Math.round(home.success_rate*100)+'%';
+document.getElementById('st-health').textContent=
+home.health_score==null?'-':home.health_score;
+var unack=home.unacknowledged_alerts||0;
+['bell-badge','nav-badge'].forEach(function(id){
+var b=document.getElementById(id);
+b.hidden=!unack;b.textContent=unack>99?'99+':unack;});
+var rows=(d.tasks||[]).slice(0,5).map(function(t){
+var icon=t.status==='completed'?'✅':
+(t.status==='failed'?'⛔':'🔄');
+return '<div class="task-row"><span>'+icon+'</span><span>'+
+esc(String(t.goal||'').slice(0,42))+'</span>'+
+'<span class="when">'+esc(whenText(t.created_at))+'</span>'+
+statusTag(t.status)+'</div>';});
+document.getElementById('recent-tasks').innerHTML=rows.length?
+rows.join(''):'<p class="dim">暂无任务，点「开始任务」派第一单。</p>';
+document.getElementById('mine-status').innerHTML=table(['项','值'],[
+['健康分',home.health_score==null?'-':home.health_score],
+['健康状态',home.health_status||'unknown'],
+['今日完成任务',home.today_completed||0],
+['进行中任务',home.in_progress||0],
+['未确认告警',unack],
+['待审批',(d.approvals||{}).pending||0],
+['数据生成时间',d.generated_at||'-']].map(function(r){
+return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}));}
 function render(d){
+renderHome(d);
 document.getElementById('generated').textContent='生成时间 '+d.generated_at;
 var health=d.health||{},alerts=d.alerts||{},ev=d.evaluation||{},
 tasks=(ev.tasks||{}),rate=tasks.success_rate;
@@ -438,11 +760,31 @@ document.getElementById('health').innerHTML=table(['检查项','状态','详情'
 var cls=c.status==='ok'?'ok':(c.status==='warn'?'warn':'bad');
 return '<tr><td>'+esc(c.name)+'</td><td class="'+cls+'">'+
 esc(c.status)+'</td><td>'+esc(c.detail)+'</td></tr>';}));
+var queue=d.queue||{},qc=queue.counts||{};
+document.getElementById('queue').innerHTML=
+'<p class="dim">排队 '+esc(qc.queued||0)+' · 执行中 '+esc(qc.running||0)+
+' · 已完成 '+esc(qc.done||0)+' · 失败 '+esc(qc.failed||0)+
+'（管理用 tools/queue.py）</p>'+table(['任务','优先级','状态','入队'],
+(queue.tasks||[]).map(function(t){
+return '<tr><td>'+esc(String(t.title||t.text||'').slice(0,42))+
+'</td><td>'+esc(t.priority)+'</td><td>'+statusTag(t.status)+
+'</td><td>'+esc(whenText(t.created_at))+'</td></tr>';}));
+var rules=d.rules||{};
+document.getElementById('rules').innerHTML=
+'<p class="dim">规则 '+esc(rules.enabled_count||0)+'/'+
+esc(rules.total||0)+' 启用（管理用 tools/rules.py）</p>'+
+table(['规则','事件','动作','状态','已触发'],
+(rules.rules||[]).map(function(r){
+return '<tr><td>'+esc(r.name)+'</td><td>'+esc(r.event_type)+
+'</td><td>'+esc(r.action_type)+'</td><td>'+
+(r.enabled?'<span class="ok">已启用</span>':'已禁用')+
+'</td><td>'+esc(r.trigger_count||0)+'</td></tr>';}));
 document.getElementById('alerts').innerHTML=table(
 ['级别','来源','消息','次数','操作'],
 (alerts.alerts||[]).map(function(a){
 var act=a.acknowledged?'<span class="dim">已确认</span>':
-'<button type="button" data-ack="'+esc(a.alert_id)+'">确认</button>';
+'<button class="act" type="button" data-ack="'+esc(a.alert_id)+
+'">确认</button>';
 return '<tr><td>'+esc(a.severity)+'</td><td>'+esc(a.source)+'/'+
 esc(a.category)+'</td><td>'+esc(a.message)+'</td><td>'+
 esc(a.occurrences||1)+'</td><td>'+act+'</td></tr>';}));
@@ -452,8 +794,9 @@ table(['智能体','路径','摘要','过期','操作'],
 d.approvals.requests.map(function(r){
 return '<tr><td>'+esc(r.agent_id)+'</td><td>'+esc(r.path)+
 '</td><td>'+esc(r.summary)+'</td><td>'+esc(r.expires_at)+
-'</td><td><button type="button" data-approve="'+esc(r.request_id)+
-'">批准</button> <button type="button" class="danger" data-reject="'+
+'</td><td><button class="act" type="button" data-approve="'+
+esc(r.request_id)+'">批准</button> '+
+'<button class="act danger" type="button" data-reject="'+
 esc(r.request_id)+'">拒绝</button></td></tr>';}))
 :'<p class="dim">审批队列为空（批准仅作决定，执行仍由智能体工具一次性完成）</p>';
 document.getElementById('tasks').innerHTML=table(

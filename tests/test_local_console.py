@@ -262,6 +262,45 @@ class LocalConsoleTests(unittest.TestCase):
                         chains["console_audit"])
         self.assertGreaterEqual(chains["console_audit"]["rows"], 3)
 
+    # ------------------------------------------------- 手机端首页
+    def test_mobile_home_page_elements(self):
+        status, page = self._request(
+            "GET", f"/?token={TOKEN}", token=None)
+        self.assertEqual(status, 200)
+        for marker in ("轩哥AI智能体平台", "让AI为你工作，创造更大价值",
+                       "兄弟", "开始任务", "智能对话", "任务管理",
+                       "智能体团队", "自动化控制", "运行状态",
+                       "今日完成任务", "进行中任务", "成功率",
+                       "最近任务", "底部导航", "首页", "工作台",
+                       "发布任务", "消息", "我的", "机器人吉祥物",
+                       'name="viewport"'):
+            self.assertIn(marker, page)
+        # 零外部资源：无外链脚本/样式/图片/字体
+        for forbidden in ("http://", "https://", "<link", "src=\"//",
+                          "@import", "url(http", "url(//", "src=\"http"):
+            self.assertNotIn(forbidden, page)
+
+    def test_overview_home_queue_rules_fields(self):
+        AlertStore(self.data / "agent_state.sqlite3").raise_alert(
+            source="test", severity="warning", category="demo",
+            message="角标告警")
+        status, payload = self._request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        home = payload["home"]
+        for key in ("greeting", "today_completed", "in_progress",
+                    "success_rate", "health_score", "health_status",
+                    "system_ok", "unacknowledged_alerts"):
+            self.assertIn(key, home)
+        self.assertTrue(home["greeting"].endswith("，兄弟！"))
+        self.assertIn(home["greeting"][:3],
+                      ("早上好", "下午好", "晚上好"))
+        self.assertEqual(home["unacknowledged_alerts"], 1)
+        self.assertEqual(home["today_completed"], 0)
+        self.assertIn("counts", payload["queue"])
+        self.assertIn("tasks", payload["queue"])
+        self.assertIn("rules", payload["rules"])
+        self.assertIn("enabled_count", payload["rules"])
+
     # ----------------------------------------------------------- CLI
     def test_console_cli_help(self):
         result = subprocess.run(
