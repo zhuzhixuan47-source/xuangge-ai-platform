@@ -438,7 +438,15 @@ py tools\federation.py advertise  # 本地签名能力广告（不发送）
   做 BTC+ETH 多品种组合回测（等权/风险平价、波动率目标仓位、
   凯利上限、回撤熔断、月度收益/滚动夏普/相关性矩阵）；
   `resample --sample` 多周期重采样（1H→4H/1D）；
-  `sizing` 算波动率目标与凯利仓位上限。全部本地模拟、非实盘。
+  `sizing` 算波动率目标与凯利仓位上限；
+  `combo --sample` 多周期策略组合回测（4H 趋势袖套+1H 均值回归
+  袖套，权重和 ≤1、余量现金，完整桶才生效防重绘，含袖套贡献与
+  失效检测）；`risk-budget --equity 10000 --allocations
+  trend:0.6:0.5,meanrev:0.4:0.3 --target-vol 0.2` 风险预算与
+  仓位建议（风险贡献、日亏/回撤预算拆分，建议只降不升）；
+  `decay --sample` 策略失效检测（滚动夏普/收益衰减/回撤告警，
+  只告警供人工复核、不自动动作）。全部本地模拟、非实盘、
+  非投资建议。
 
 ## 16. 命令速查表
 
@@ -470,7 +478,7 @@ py tools\federation.py advertise  # 本地签名能力广告（不发送）
 | 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image` |
 | 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
-| 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing --sample` |
+| 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing\|combo\|risk-budget\|decay --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
 | 整合验收 | `py tools\acceptance.py [--json\|--in-place]` |
 | 跑全部测试 | `set PYTHONPATH=src&& py -m unittest discover -s tests` |

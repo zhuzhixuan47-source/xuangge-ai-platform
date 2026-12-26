@@ -537,3 +537,529 @@ def run_portfolio_backtest(
         "correlation": correlation_matrix(closes),
         "points": points,
     }
+
+
+# ------------------------------------------- strategy combo (multi-TF)
+def _int_param(value: Any, name: str, *, minimum: int,
+               maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not minimum <= value <= maximum:
+        raise QuantResearchError(
+            f"{name} must be an integer within "
+            f"{minimum}..{maximum}")
+    return value
+
+
+def _trend_exposures(rows: list[Candle], source_bar: str,
+                     trend_bar: str, fast: int,
+                     slow: int) -> list[float]:
+    """Higher-timeframe MA trend sign, known only after a bucket closes.
+
+    A resampled bucket contributes its signal from the first base bar
+    at/after the bucket's close time, so a still-forming higher-TF bar
+    never repaints into earlier base bars (no lookahead).
+    """
+    if trend_bar == source_bar:
+        closes = [c.close for c in rows]
+        out: list[float] = []
+        for index in range(len(rows)):
+            if index + 1 < slow:
+                out.append(0.0)
+                continue
+            fast_ma = statistics.fmean(closes[index + 1 - fast:index + 1])
+            slow_ma = statistics.fmean(closes[index + 1 - slow:index + 1])
+            out.append(1.0 if fast_ma > slow_ma
+                       else -1.0 if fast_ma < slow_ma else 0.0)
+        return out
+    buckets = resample_candles(rows, source_bar, trend_bar)
+    ratio = BAR_MINUTES[trend_bar] // BAR_MINUTES[source_bar]
+    bucket_ms = BAR_MINUTES[trend_bar] * 60_000
+    signals: list[tuple[int, float]] = []  # (known_from_ts, exposure)
+    closes = [c.close for c in buckets]
+    for index, bucket in enumerate(buckets):
+        if index + 1 < slow:
+            exposure = 0.0
+        else:
+            fast_ma = statistics.fmean(closes[index + 1 - fast:index + 1])
+            slow_ma = statistics.fmean(closes[index + 1 - slow:index + 1])
+            exposure = (1.0 if fast_ma > slow_ma
+                        else -1.0 if fast_ma < slow_ma else 0.0)
+        known_from = bucket.ts + (bucket_ms if _is_ms_ts(bucket.ts)
+                                  else ratio)
+        signals.append((known_from, exposure))
+    out = []
+    cursor = 0
+    current = 0.0
+    for candle in rows:
+        while cursor < len(signals) and signals[cursor][0] <= candle.ts:
+            current = signals[cursor][1]
+            cursor += 1
+        out.append(current)
+    return out
+
+
+def _mean_reversion_exposures(closes: list[float], window: int,
+                              entry_z: float) -> list[float]:
+    """Fade z-score extremes: exposure = clamp(-z/entry_z, -1, 1).
+
+    Uses only closes up to and including the current bar; a deadband
+    (|z| < 0.5) keeps the sleeve flat near the mean to limit churn.
+    """
+    out: list[float] = []
+    for index in range(len(closes)):
+        if index + 1 < window:
+            out.append(0.0)
+            continue
+        sample = closes[index + 1 - window:index + 1]
+        deviation = statistics.pstdev(sample)
+        if deviation == 0:
+            out.append(0.0)
+            continue
+        z_score = (closes[index] - statistics.fmean(sample)) / deviation
+        if abs(z_score) < 0.5:
+            out.append(0.0)
+        else:
+            # Quantize to 0.1 steps so tiny z wiggles do not churn
+            # fees every bar.
+            raw = max(-1.0, min(1.0, -z_score / entry_z))
+            out.append(round(raw * 10) / 10)
+    return out
+
+
+def run_strategy_combo_backtest(
+        candles: Sequence[Candle], *,
+        source_bar: str = "1H", trend_bar: str = "4H",
+        trend_weight: float = 0.6, mean_reversion_weight: float = 0.4,
+        trend_fast: int = 3, trend_slow: int = 8,
+        mean_reversion_window: int = 20, mean_reversion_entry_z: float = 2.0,
+        initial_cash: float = 10_000.0, fee_rate: float = 0.0005,
+        slippage_bps: float = 2.0,
+        periods_per_year: float = 8760.0) -> dict[str, Any]:
+    """Trend + mean-reversion sleeve combination, simulated locally.
+
+    The trend sleeve follows a moving-average sign on a coarser
+    timeframe (complete buckets only); the mean-reversion sleeve fades
+    z-score extremes on the base timeframe.  Sleeve weights are fixed
+    capital allocations summing to at most 1 (remainder is cash, never
+    levered).  Exposure decided at bar *i* earns the *i -> i+1* return;
+    exposure changes pay fee + slippage.  Pure simulation: no network,
+    no credentials, no real-order path.
+    """
+    if source_bar not in BAR_MINUTES or trend_bar not in BAR_MINUTES:
+        raise QuantResearchError(
+            f"bar must be one of {sorted(BAR_MINUTES)}")
+    if BAR_MINUTES[trend_bar] < BAR_MINUTES[source_bar] \
+            or BAR_MINUTES[trend_bar] % BAR_MINUTES[source_bar]:
+        raise QuantResearchError(
+            "trend bar must be the source bar or an integer multiple")
+    trend_w = _finite(trend_weight, "trend_weight")
+    mr_w = _finite(mean_reversion_weight, "mean_reversion_weight")
+    if trend_w < 0 or mr_w < 0 or trend_w + mr_w <= 0 \
+            or trend_w + mr_w > 1.0 + 1e-9:
+        raise QuantResearchError(
+            "sleeve weights must be >= 0 and sum to within (0, 1]")
+    fast = _int_param(trend_fast, "trend_fast", minimum=1, maximum=500)
+    slow = _int_param(trend_slow, "trend_slow", minimum=2, maximum=1000)
+    if fast >= slow:
+        raise QuantResearchError("trend_fast must be < trend_slow")
+    mr_window = _int_param(mean_reversion_window,
+                           "mean_reversion_window",
+                           minimum=5, maximum=1000)
+    entry_z = _finite(mean_reversion_entry_z, "mean_reversion_entry_z")
+    if not 0.5 <= entry_z <= 10:
+        raise QuantResearchError(
+            "mean_reversion_entry_z must be within 0.5..10")
+    cash0 = _finite(initial_cash, "initial_cash")
+    if cash0 <= 0:
+        raise QuantResearchError("initial_cash must be positive")
+    fee = _finite(fee_rate, "fee_rate")
+    slippage = _finite(slippage_bps, "slippage_bps") / 10_000.0
+    if fee < 0 or slippage < 0 or fee + slippage >= 1:
+        raise QuantResearchError("fee/slippage out of range")
+    periods = _finite(periods_per_year, "periods_per_year")
+    if periods <= 0:
+        raise QuantResearchError("periods_per_year must be positive")
+
+    rows = _validate_candles(candles, minimum=30)
+    closes = [c.close for c in rows]
+    trend = _trend_exposures(rows, source_bar, trend_bar, fast, slow)
+    mean_rev = _mean_reversion_exposures(closes, mr_window, entry_z)
+
+    equity = cash0
+    peak = equity
+    max_drawdown = 0.0
+    fees_paid = 0.0
+    turnover_total = 0.0
+    exposure_changes = 0
+    previous_exposure = 0.0
+    trend_contribution = 0.0
+    mr_contribution = 0.0
+    trend_returns: list[float] = []
+    mr_returns: list[float] = []
+    points: list[dict[str, Any]] = []
+
+    for index, candle in enumerate(rows):
+        exposure = trend_w * trend[index] + mr_w * mean_rev[index]
+        exposure = max(-1.0, min(1.0, exposure))
+        turnover = abs(exposure - previous_exposure)
+        if turnover > 1e-12:
+            cost = equity * turnover * (fee + slippage)
+            equity -= cost
+            fees_paid += cost
+            turnover_total += turnover
+            exposure_changes += 1
+        previous_exposure = exposure
+        peak = max(peak, equity)
+        drawdown = (peak - equity) / peak if peak > 0 else 0.0
+        max_drawdown = max(max_drawdown, drawdown)
+        points.append({
+            "index": index, "ts": candle.ts,
+            "equity": round(equity, 4),
+            "drawdown_pct": round(drawdown * 100, 4),
+            "exposure": round(exposure, 4),
+            "trend_exposure": round(trend_w * trend[index], 4),
+            "mean_reversion_exposure": round(mr_w * mean_rev[index], 4),
+        })
+        if index + 1 < len(rows):
+            asset_return = closes[index + 1] / closes[index] - 1
+            trend_leg = trend_w * trend[index] * asset_return
+            mr_leg = mr_w * mean_rev[index] * asset_return
+            trend_contribution += trend_leg
+            mr_contribution += mr_leg
+            trend_returns.append(trend_leg)
+            mr_returns.append(mr_leg)
+            equity *= 1 + trend_leg + mr_leg
+            if equity <= 0:  # unreachable at gross <= 1, fail closed
+                raise QuantResearchError("simulated equity exhausted")
+
+    equities = [point["equity"] for point in points]
+    returns = log_returns(equities)
+    sharpe = 0.0
+    if len(returns) >= 2 and statistics.stdev(returns) > 0:
+        sharpe = round(statistics.fmean(returns)
+                       / statistics.stdev(returns)
+                       * math.sqrt(periods), 4)
+    sleeve_correlation: float | None = None
+    if len(trend_returns) >= 3 \
+            and statistics.pstdev(trend_returns) > 0 \
+            and statistics.pstdev(mr_returns) > 0:
+        sleeve_correlation = round(max(-1.0, min(1.0,
+            statistics.covariance(trend_returns, mr_returns)
+            / (statistics.stdev(trend_returns)
+               * statistics.stdev(mr_returns)))), 4)
+    gross = [abs(point["exposure"]) for point in points]
+    decay_window = min(168, max(10, len(equities) // 4))
+    return {
+        "simulated": True,
+        "disclaimer": DISCLAIMER,
+        "source_bar": source_bar,
+        "trend_bar": trend_bar,
+        "bars": len(rows),
+        "weights": {"trend": round(trend_w, 4),
+                    "mean_reversion": round(mr_w, 4),
+                    "cash": round(max(0.0, 1.0 - trend_w - mr_w), 4)},
+        "initial_cash": cash0,
+        "final_equity": round(equity, 4),
+        "total_return_pct": round((equity / cash0 - 1) * 100, 4),
+        "buy_hold_pct": round((closes[-1] / closes[0] - 1) * 100, 4),
+        "max_drawdown_pct": round(max_drawdown * 100, 4),
+        "sharpe": sharpe,
+        "fees_paid": round(fees_paid, 4),
+        "turnover": round(turnover_total, 4),
+        "exposure_changes": exposure_changes,
+        "avg_gross_exposure": round(statistics.fmean(gross), 4),
+        "max_gross_exposure": round(max(gross), 4),
+        "sleeve_contribution_pct_points": {
+            "trend": round(trend_contribution * 100, 4),
+            "mean_reversion": round(mr_contribution * 100, 4),
+        },
+        "sleeve_return_correlation": sleeve_correlation,
+        "monthly_returns": monthly_returns(points),
+        "decay": detect_strategy_decay(equities, window=decay_window,
+                                       periods_per_year=periods),
+        "points": points,
+    }
+
+
+# ------------------------------------------------------------ risk budget
+def risk_budget_report(
+        equity: float, allocations: Sequence[Mapping[str, Any]], *,
+        target_vol: float | None = None, max_gross: float = 1.0,
+        max_single_weight: float = 0.5,
+        daily_loss_limit_pct: float = 2.0,
+        drawdown_limit_pct: float = 10.0) -> dict[str, Any]:
+    """Risk-budget and position-sizing advice (simulation only).
+
+    Each allocation is ``{name, weight, volatility}`` with a signed
+    weight (long/short) and annualized volatility.  Portfolio vol is
+    approximated conservatively as the gross-weighted sum of sleeve
+    vols (perfect-correlation assumption, labelled as such).  The
+    suggested scale only ever reduces exposure (never increases it)
+    to satisfy target vol / gross / single-name caps, and per-sleeve
+    loss budgets are split by risk contribution.  Advice only: this
+    never places or authorizes a real order.
+    """
+    capital = _finite(equity, "equity")
+    if capital <= 0:
+        raise QuantResearchError("equity must be positive")
+    gross_cap = _finite(max_gross, "max_gross")
+    single_cap = _finite(max_single_weight, "max_single_weight")
+    if not 0 < gross_cap <= 4 or not 0 < single_cap <= 1:
+        raise QuantResearchError("max_gross/max_single_weight out of range")
+    daily_pct = _finite(daily_loss_limit_pct, "daily_loss_limit_pct")
+    drawdown_pct = _finite(drawdown_limit_pct, "drawdown_limit_pct")
+    if not 0 < daily_pct < 100 or not 0 < drawdown_pct < 100:
+        raise QuantResearchError("loss limits must be within (0, 100)")
+    vol_target: float | None = None
+    if target_vol is not None:
+        vol_target = _finite(target_vol, "target_vol")
+        if vol_target <= 0:
+            raise QuantResearchError("target_vol must be positive")
+    rows = list(allocations)
+    if not rows or len(rows) > MAX_ASSETS:
+        raise QuantResearchError(
+            f"allocations must contain 1..{MAX_ASSETS} entries")
+    parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in rows:
+        if not isinstance(entry, Mapping):
+            raise QuantResearchError("each allocation must be a mapping")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip() \
+                or len(name) > 64 \
+                or any(ord(ch) < 32 for ch in name):
+            raise QuantResearchError("allocation name is invalid")
+        name = name.strip()
+        if name in seen:
+            raise QuantResearchError(f"duplicate allocation: {name}")
+        seen.add(name)
+        weight = _finite(entry.get("weight"), f"weight[{name}]")
+        if not -1.0 <= weight <= 1.0:
+            raise QuantResearchError("weights must be within [-1, 1]")
+        vol = _finite(entry.get("volatility"), f"volatility[{name}]")
+        if vol <= 0:
+            raise QuantResearchError("volatilities must be positive")
+        parsed.append({"name": name, "weight": weight,
+                       "volatility": vol})
+
+    gross = sum(abs(row["weight"]) for row in parsed)
+    net = sum(row["weight"] for row in parsed)
+    portfolio_vol = sum(abs(row["weight"]) * row["volatility"]
+                        for row in parsed)
+    warnings: list[str] = []
+    if gross > gross_cap:
+        warnings.append("gross_exposure_above_cap")
+    if any(abs(row["weight"]) > single_cap for row in parsed):
+        warnings.append("single_weight_above_cap")
+    if vol_target is not None and portfolio_vol > vol_target:
+        warnings.append("portfolio_vol_above_target")
+    if gross == 0:
+        warnings.append("no_exposure")
+
+    scale = 1.0
+    if gross > 0:
+        scale = min(scale, gross_cap / gross)
+    largest = max(abs(row["weight"]) for row in parsed)
+    if largest > 0:
+        scale = min(scale, single_cap / largest)
+    if vol_target is not None and portfolio_vol > 0:
+        scale = min(scale, vol_target / portfolio_vol)
+    scale = max(0.0, min(1.0, scale))  # advice only ever reduces
+
+    daily_budget = capital * daily_pct / 100.0
+    drawdown_budget = capital * drawdown_pct / 100.0
+    sleeves = []
+    for row in parsed:
+        risk = abs(row["weight"]) * row["volatility"]
+        contribution = risk / portfolio_vol if portfolio_vol > 0 else 0.0
+        suggested = row["weight"] * scale
+        sleeves.append({
+            "name": row["name"],
+            "weight": round(row["weight"], 4),
+            "volatility": round(row["volatility"], 4),
+            "notional": round(capital * row["weight"], 4),
+            "risk_contribution_pct": round(contribution * 100, 4),
+            "suggested_weight": round(suggested, 4),
+            "suggested_notional": round(capital * suggested, 4),
+            "daily_loss_budget": round(daily_budget * contribution, 4),
+            "drawdown_loss_budget": round(
+                drawdown_budget * contribution, 4),
+        })
+    return {
+        "simulated": True,
+        "disclaimer": DISCLAIMER,
+        "equity": capital,
+        "gross_exposure": round(gross, 4),
+        "net_exposure": round(net, 4),
+        "cash_weight": round(max(0.0, 1.0 - gross), 4),
+        "portfolio_vol_approx": round(portfolio_vol, 4),
+        "portfolio_vol_note": "gross-weighted sleeve vols "
+                              "(perfect-correlation approximation)",
+        "target_vol": vol_target,
+        "max_gross": gross_cap,
+        "max_single_weight": single_cap,
+        "daily_loss_limit_pct": daily_pct,
+        "daily_loss_budget": round(daily_budget, 4),
+        "drawdown_limit_pct": drawdown_pct,
+        "drawdown_loss_budget": round(drawdown_budget, 4),
+        "suggested_scale": round(scale, 4),
+        "suggested_gross_exposure": round(gross * scale, 4),
+        "status": ("reduce_recommended" if scale < 1.0
+                   else "within_budget"),
+        "warnings": warnings,
+        "sleeves": sleeves,
+        "note": "仓位建议仅供模拟研究，只降不升、不构成投资建议，"
+                "不构成下单授权。",
+    }
+
+
+# ------------------------------------------------------- decay detection
+def _segment_metrics(returns: list[float],
+                     periods: float) -> dict[str, Any]:
+    equity = 1.0
+    peak = 1.0
+    max_drawdown = 0.0
+    for value in returns:
+        equity *= math.exp(value)
+        peak = max(peak, equity)
+        max_drawdown = max(max_drawdown, (peak - equity) / peak)
+    deviation = statistics.stdev(returns) if len(returns) >= 2 else 0.0
+    sharpe = (statistics.fmean(returns) / deviation * math.sqrt(periods)
+              if deviation > 0 else 0.0)
+    sharpe = max(-100.0, min(100.0, sharpe))  # bound degenerate curves
+    wins = sum(1 for value in returns if value > 0)
+    return {
+        "bars": len(returns),
+        "return_pct": round((equity - 1) * 100, 4),
+        "mean_log_return": round(statistics.fmean(returns), 8),
+        "sharpe": round(sharpe, 4),
+        "win_rate_pct": round(wins / len(returns) * 100, 4),
+        "max_drawdown_pct": round(max_drawdown * 100, 4),
+    }
+
+
+def detect_strategy_decay(
+        equities: Sequence[float], *, window: int = 168,
+        baseline_window: int | None = None, min_sharpe: float = 0.0,
+        max_drawdown_pct: float = 15.0, decay_ratio: float = 0.5,
+        periods_per_year: float = 8760.0) -> dict[str, Any]:
+    """Rolling-performance decay detection over an equity curve.
+
+    Compares the most recent ``window`` returns with the opening
+    baseline window (mean return decay, Sharpe below floor, negative
+    recent return, drawdown breach) and scans rolling Sharpe/drawdown
+    for first crossings.  Output is an alert report for human review
+    only — it never pauses, resizes or trades anything by itself.
+    """
+    recent_window = _int_param(window, "window", minimum=5,
+                               maximum=10_000)
+    base_window = recent_window if baseline_window is None else _int_param(
+        baseline_window, "baseline_window", minimum=5, maximum=10_000)
+    sharpe_floor = _finite(min_sharpe, "min_sharpe")
+    drawdown_limit = _finite(max_drawdown_pct, "max_drawdown_pct")
+    if not 0 < drawdown_limit < 100:
+        raise QuantResearchError("max_drawdown_pct must be within (0, 100)")
+    ratio = _finite(decay_ratio, "decay_ratio")
+    if not 0 <= ratio <= 1:
+        raise QuantResearchError("decay_ratio must be within [0, 1]")
+    periods = _finite(periods_per_year, "periods_per_year")
+    if periods <= 0:
+        raise QuantResearchError("periods_per_year must be positive")
+    values = [_finite(v, "equity") for v in equities]
+    if len(values) > MAX_CANDLES:
+        raise QuantResearchError(f"equity count exceeds {MAX_CANDLES}")
+    if any(v <= 0 for v in values):
+        raise QuantResearchError("equities must be positive")
+    returns = [math.log(values[i] / values[i - 1])
+               for i in range(1, len(values))]
+    if len(returns) < base_window + recent_window:
+        return {
+            "simulated": True, "disclaimer": DISCLAIMER,
+            "status": "insufficient_data",
+            "window": recent_window, "baseline_window": base_window,
+            "returns_available": len(returns),
+            "alerts": [],
+            "recommendation": "collect_more_simulated_data",
+            "note": "样本不足，不下失效结论；仅模拟监控，不自动动作。",
+        }
+
+    baseline = _segment_metrics(returns[:base_window], periods)
+    recent = _segment_metrics(returns[-recent_window:], periods)
+    alerts: list[dict[str, Any]] = []
+
+    def alert(code: str, severity: str, detail: str,
+              index: int | None = None) -> None:
+        entry: dict[str, Any] = {"code": code, "severity": severity,
+                                 "detail": detail}
+        if index is not None:
+            entry["index"] = index
+        alerts.append(entry)
+
+    if recent["sharpe"] < sharpe_floor:
+        alert("recent_sharpe_below_floor", "warning",
+              f"recent Sharpe {recent['sharpe']} < floor {sharpe_floor}")
+    if baseline["mean_log_return"] > 0 and recent["mean_log_return"] \
+            < baseline["mean_log_return"] * ratio:
+        alert("mean_return_decay", "warning",
+              "recent mean return below "
+              f"{ratio:.0%} of baseline mean return")
+    if recent["return_pct"] < 0:
+        alert("recent_negative_return", "warning",
+              f"recent window return {recent['return_pct']}%")
+    if recent["max_drawdown_pct"] >= drawdown_limit:
+        alert("recent_drawdown_breach", "critical",
+              f"recent max drawdown {recent['max_drawdown_pct']}% "
+              f">= limit {drawdown_limit}%")
+    if recent["win_rate_pct"] + 15 < baseline["win_rate_pct"]:
+        alert("win_rate_drop", "info",
+              f"win rate {baseline['win_rate_pct']}% -> "
+              f"{recent['win_rate_pct']}%")
+
+    rolling = rolling_sharpe(values, window=recent_window,
+                             periods_per_year=periods)
+    was_above = False
+    for index, value in enumerate(rolling):
+        if value is None:
+            continue
+        if value >= sharpe_floor:
+            was_above = True
+        elif was_above:
+            alert("rolling_sharpe_crossed_below_floor", "warning",
+                  f"rolling Sharpe crossed below {sharpe_floor}",
+                  index=index)
+            break
+    peak = values[0]
+    for index, value in enumerate(values):
+        peak = max(peak, value)
+        if peak > 0 and (peak - value) / peak * 100 >= drawdown_limit:
+            alert("drawdown_limit_first_breach", "critical",
+                  f"equity drawdown reached {drawdown_limit}% limit",
+                  index=index)
+            break
+
+    codes = {entry["code"] for entry in alerts}
+    if "recent_drawdown_breach" in codes or (
+            "recent_sharpe_below_floor" in codes
+            and codes & {"mean_return_decay", "recent_negative_return"}):
+        status = "decayed"
+        recommendation = "pause_and_review_simulated_strategy"
+    elif alerts:
+        status = "watch"
+        recommendation = "reduce_and_review_simulated_strategy"
+    else:
+        status = "healthy"
+        recommendation = "continue_monitoring"
+    return {
+        "simulated": True,
+        "disclaimer": DISCLAIMER,
+        "status": status,
+        "window": recent_window,
+        "baseline_window": base_window,
+        "returns_available": len(returns),
+        "baseline": baseline,
+        "recent": recent,
+        "alerts": alerts,
+        "recommendation": recommendation,
+        "note": "失效检测仅告警供人工复核，不自动暂停/调仓/下单；"
+                "模拟结果非实盘验证。",
+    }

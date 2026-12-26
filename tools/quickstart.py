@@ -72,6 +72,10 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\benchmark.py --quick", "性能基准（隔离数据）"),
         ("py tools\\quant_research.py portfolio --sample",
          "量化组合回测（模拟，非实盘）"),
+        ("py tools\\quant_research.py combo --sample",
+         "趋势+均值回归多周期组合（模拟，非实盘）"),
+        ("py tools\\quant_research.py decay --sample",
+         "策略失效检测（模拟监控，只告警）"),
     )),
 )
 

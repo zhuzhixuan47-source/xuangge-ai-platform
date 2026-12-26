@@ -5,6 +5,9 @@
     py tools\\quant_research.py portfolio --sample --weighting risk_parity
     py tools\\quant_research.py portfolio --files data\\candles\\BTC-USDT-SWAP_1H.json,data\\candles\\ETH-USDT-SWAP_1H.json --breaker 15
     py tools\\quant_research.py sizing --target-vol 0.2 --realized-vol 0.6 --win-rate 0.45 --avg-win 2 --avg-loss 1
+    py tools\\quant_research.py combo --sample --trend-weight 0.6 --mr-weight 0.4
+    py tools\\quant_research.py risk-budget --equity 10000 --allocations trend:0.6:0.5,meanrev:0.4:0.3 --target-vol 0.2
+    py tools\\quant_research.py decay --sample --window 168
 
 Everything runs on local synthetic or previously downloaded public
 candles.  No command connects to OKX, reads credentials or places a
@@ -24,8 +27,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from xg_platform.candle_data import load_candles  # noqa: E402
 from xg_platform.paper_trading import generate_sample_candles  # noqa: E402
 from xg_platform.quant_research import (  # noqa: E402
-    DISCLAIMER, QuantResearchError, kelly_fraction, multi_timeframe,
-    run_portfolio_backtest, volatility_target_weight)
+    DISCLAIMER, QuantResearchError, detect_strategy_decay,
+    kelly_fraction, multi_timeframe, risk_budget_report,
+    run_portfolio_backtest, run_strategy_combo_backtest,
+    volatility_target_weight)
 
 
 def _utf8_stdio() -> None:
@@ -95,6 +100,97 @@ def _render_portfolio(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_combo(result: dict[str, Any]) -> str:
+    weights = result["weights"]
+    contrib = result["sleeve_contribution_pct_points"]
+    lines = [
+        "多周期策略组合回测（趋势+均值回归，模拟）",
+        DISCLAIMER,
+        f"周期 趋势{result['trend_bar']}/均值回归{result['source_bar']}"
+        f" · {result['bars']} 根K线 · 权重 趋势{weights['trend']:.0%}"
+        f"/均值回归{weights['mean_reversion']:.0%}"
+        f"/现金{weights['cash']:.0%}",
+        f"收益 {result['total_return_pct']:+.2f}%（买入持有参考 "
+        f"{result['buy_hold_pct']:+.2f}%）· 期末权益 "
+        f"{result['final_equity']:.2f} · 最大回撤 "
+        f"{result['max_drawdown_pct']:.2f}% · 夏普 {result['sharpe']:.2f}",
+        f"袖套贡献（百分点，毛）: 趋势 {contrib['trend']:+.2f} · "
+        f"均值回归 {contrib['mean_reversion']:+.2f}",
+        f"平均总敞口 {result['avg_gross_exposure']:.2%} · 敞口调整 "
+        f"{result['exposure_changes']} 次 · 手续费+滑点 "
+        f"{result['fees_paid']:.2f}",
+        f"失效检测: {result['decay']['status']}（告警 "
+        f"{len(result['decay']['alerts'])} 条，仅供人工复核）",
+    ]
+    return "\n".join(lines)
+
+
+def _render_risk_budget(result: dict[str, Any]) -> str:
+    lines = [
+        "风险预算与仓位建议（模拟，只降不升）",
+        DISCLAIMER,
+        f"权益 {result['equity']:.2f} · 总敞口 "
+        f"{result['gross_exposure']:.2%} · 净敞口 "
+        f"{result['net_exposure']:+.2%} · 组合波动近似 "
+        f"{result['portfolio_vol_approx']:.2%}",
+        f"日亏预算 {result['daily_loss_budget']:.2f}"
+        f"（{result['daily_loss_limit_pct']:.2f}%）· 回撤预算 "
+        f"{result['drawdown_loss_budget']:.2f}"
+        f"（{result['drawdown_limit_pct']:.2f}%）",
+        f"状态 {result['status']} · 建议缩放 "
+        f"{result['suggested_scale']:.2%} → 总敞口 "
+        f"{result['suggested_gross_exposure']:.2%}",
+    ]
+    if result["warnings"]:
+        lines.append("告警: " + ", ".join(result["warnings"]))
+    for sleeve in result["sleeves"]:
+        lines.append(
+            f"  {sleeve['name']}: 权重 {sleeve['weight']:+.2%} → 建议 "
+            f"{sleeve['suggested_weight']:+.2%} · 风险贡献 "
+            f"{sleeve['risk_contribution_pct']:.1f}% · 日亏预算 "
+            f"{sleeve['daily_loss_budget']:.2f}")
+    lines.append(result["note"])
+    return "\n".join(lines)
+
+
+def _render_decay(result: dict[str, Any]) -> str:
+    lines = [
+        "策略失效检测（滚动表现衰减，模拟监控）",
+        DISCLAIMER,
+        f"状态 {result['status']} · 窗口 {result['window']} · 建议 "
+        f"{result['recommendation']}",
+    ]
+    if result["status"] != "insufficient_data":
+        base, recent = result["baseline"], result["recent"]
+        lines.append(
+            f"基线收益 {base['return_pct']:+.2f}%/夏普 {base['sharpe']:.2f}"
+            f" → 近期收益 {recent['return_pct']:+.2f}%/夏普 "
+            f"{recent['sharpe']:.2f} · 近期最大回撤 "
+            f"{recent['max_drawdown_pct']:.2f}%")
+    for item in result["alerts"]:
+        lines.append(f"  [{item['severity']}] {item['code']}: "
+                     f"{item['detail']}")
+    lines.append(result["note"])
+    return "\n".join(lines)
+
+
+def _parse_allocations(raw: str) -> list[dict[str, Any]]:
+    allocations = []
+    for part in raw.split(","):
+        fields = part.strip().split(":")
+        if len(fields) != 3:
+            raise QuantResearchError(
+                "allocations format: name:weight:volatility,...")
+        try:
+            weight, vol = float(fields[1]), float(fields[2])
+        except ValueError:
+            raise QuantResearchError(
+                "allocation weight/volatility must be numbers") from None
+        allocations.append({"name": fields[0], "weight": weight,
+                            "volatility": vol})
+    return allocations
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -136,6 +232,41 @@ def main(argv: list[str] | None = None) -> int:
     sizing.add_argument("--kelly-fraction", type=float, default=0.5)
     sizing.add_argument("--kelly-cap", type=float, default=0.25)
     sizing.add_argument("--json", action="store_true")
+
+    combo = sub.add_parser("combo", help="trend+mean-reversion combo")
+    group = combo.add_mutually_exclusive_group(required=True)
+    group.add_argument("--file", help="local candle JSON")
+    group.add_argument("--sample", action="store_true")
+    combo.add_argument("--from-bar", default="1H")
+    combo.add_argument("--trend-bar", default="4H")
+    combo.add_argument("--trend-weight", type=float, default=0.6)
+    combo.add_argument("--mr-weight", type=float, default=0.4)
+    combo.add_argument("--initial-cash", type=float, default=10_000.0)
+    combo.add_argument("--candles", type=int, default=720)
+    combo.add_argument("--seed", type=int, default=42)
+    combo.add_argument("--json", action="store_true")
+
+    budget = sub.add_parser("risk-budget", help="risk budget report")
+    budget.add_argument("--equity", type=float, required=True)
+    budget.add_argument("--allocations", required=True,
+                        help="name:weight:volatility,...")
+    budget.add_argument("--target-vol", type=float, default=None)
+    budget.add_argument("--max-gross", type=float, default=1.0)
+    budget.add_argument("--max-single-weight", type=float, default=0.5)
+    budget.add_argument("--daily-loss-limit-pct", type=float, default=2.0)
+    budget.add_argument("--drawdown-limit-pct", type=float, default=10.0)
+    budget.add_argument("--json", action="store_true")
+
+    decay = sub.add_parser("decay", help="strategy decay detection")
+    group = decay.add_mutually_exclusive_group(required=True)
+    group.add_argument("--file", help="local candle JSON (combo equity)")
+    group.add_argument("--sample", action="store_true")
+    group.add_argument("--equities", help="comma-separated equity values")
+    decay.add_argument("--window", type=int, default=168)
+    decay.add_argument("--max-drawdown-pct", type=float, default=15.0)
+    decay.add_argument("--candles", type=int, default=720)
+    decay.add_argument("--seed", type=int, default=42)
+    decay.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     try:
@@ -184,6 +315,64 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             else:
                 print(_render_portfolio(result))
+            return 0
+
+        if args.command == "combo" or (
+                args.command == "decay" and not args.equities):
+            if args.sample:
+                candles = generate_sample_candles(
+                    count=args.candles, seed=args.seed)
+            else:
+                _meta, candles = load_candles(args.file)
+            if args.command == "combo":
+                result = run_strategy_combo_backtest(
+                    candles, source_bar=args.from_bar,
+                    trend_bar=args.trend_bar,
+                    trend_weight=args.trend_weight,
+                    mean_reversion_weight=args.mr_weight,
+                    initial_cash=args.initial_cash)
+                if args.json:
+                    payload = {key: value for key, value
+                               in result.items() if key != "points"}
+                    payload["points_tail"] = result["points"][-5:]
+                    print(json.dumps(payload, ensure_ascii=False,
+                                     indent=2))
+                else:
+                    print(_render_combo(result))
+                return 0
+            combo_result = run_strategy_combo_backtest(candles)
+            equities = [point["equity"]
+                        for point in combo_result["points"]]
+            result = detect_strategy_decay(
+                equities, window=args.window,
+                max_drawdown_pct=args.max_drawdown_pct)
+            print(json.dumps(result, ensure_ascii=False, indent=2)
+                  if args.json else _render_decay(result))
+            return 0
+
+        if args.command == "decay":
+            try:
+                equities = [float(part) for part
+                            in args.equities.split(",") if part.strip()]
+            except ValueError:
+                raise QuantResearchError(
+                    "equities must be comma-separated numbers") from None
+            result = detect_strategy_decay(
+                equities, window=args.window,
+                max_drawdown_pct=args.max_drawdown_pct)
+            print(json.dumps(result, ensure_ascii=False, indent=2)
+                  if args.json else _render_decay(result))
+            return 0
+
+        if args.command == "risk-budget":
+            result = risk_budget_report(
+                args.equity, _parse_allocations(args.allocations),
+                target_vol=args.target_vol, max_gross=args.max_gross,
+                max_single_weight=args.max_single_weight,
+                daily_loss_limit_pct=args.daily_loss_limit_pct,
+                drawdown_limit_pct=args.drawdown_limit_pct)
+            print(json.dumps(result, ensure_ascii=False, indent=2)
+                  if args.json else _render_risk_budget(result))
             return 0
 
         vol_weight = volatility_target_weight(
