@@ -28,8 +28,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sqlite3
+import time
 import threading
 import uuid
 from contextlib import closing
@@ -87,8 +89,10 @@ class ConsoleAudit:
             kind = "read"
         audit_id = str(uuid.uuid4())
         stamp = _now().isoformat()
-        endpoint = str(endpoint)[:MAX_AUDIT_ENDPOINT_CHARS]
-        detail = str(detail)[:500]
+        endpoint = str(endpoint).encode(
+            "utf-8", "replace").decode()[:MAX_AUDIT_ENDPOINT_CHARS]
+        detail = str(detail).encode(
+            "utf-8", "replace").decode()[:500]
         try:
             with self._lock, closing(sqlite3.connect(
                     self.db_path, timeout=30,
@@ -106,7 +110,7 @@ class ConsoleAudit:
                     (audit_id, stamp, kind, endpoint, int(status),
                      detail, seq, prev_hash, row_hash))
                 db.commit()
-        except sqlite3.Error:
+        except Exception:
             pass
 
     def recent(self, limit: int = 20) -> list[dict]:
@@ -814,14 +818,18 @@ esc(a.category)+'</td><td>'+esc(a.message)+'</td><td>'+
 esc(a.occurrences||1)+'</td><td>'+act+'</td></tr>';}));
 document.getElementById('approvals').innerHTML=
 ((d.approvals||{}).requests||[]).length?
-table(['智能体','路径','摘要','过期','操作'],
 d.approvals.requests.map(function(r){
-return '<tr><td>'+esc(r.agent_id)+'</td><td>'+esc(r.path)+
-'</td><td>'+esc(r.summary)+'</td><td>'+esc(r.expires_at)+
-'</td><td><button class="act" type="button" data-approve="'+
-esc(r.request_id)+'">批准</button> '+
+var truncated=String(r.diff_preview||'').indexOf('diff truncated')>=0;
+return '<div class="approval"><p>'+esc(r.agent_id)+' · '+esc(r.path)+
+' · '+esc(r.summary)+' · 过期 '+esc(r.expires_at)+'</p>'+
+'<p class="dim">content_sha256 '+esc(String(r.content_sha256||'').slice(0,16))+
+'…</p>'+(truncated?'<p class="warn">⚠️ diff 已截断（头尾展示），批准前请核对哈希或用 CLI 复核全文</p>':'')+
+'<pre class="diff">'+esc(r.diff_preview||'(无 diff)')+'</pre>'+
+'<button class="act" type="button" data-approve="'+esc(r.request_id)+
+'" data-hash="'+esc(r.content_sha256||'')+'">批准</button> '+
 '<button class="act danger" type="button" data-reject="'+
-esc(r.request_id)+'">拒绝</button></td></tr>';}))
+esc(r.request_id)+'" data-hash="'+esc(r.content_sha256||'')+
+'">拒绝</button></div>';}).join('')
 :'<p class="dim">审批队列为空（批准仅作决定，执行仍由智能体工具一次性完成）</p>';
 document.getElementById('tasks').innerHTML=table(
 ['目标','路由','工具','状态','审计','时间'],
@@ -844,8 +852,8 @@ return '<tr><td>'+esc(String(m.content||'').slice(0,160))+
 document.getElementById('skills').innerHTML=table(['技能','触发词','能力'],
 (((d.skills||{}).skills)||[]).map(function(s){
 return '<tr><td>'+esc(s.title||s.name)+'</td><td>'+
-esc((s.triggers||[]).join('、'))+'</td><td>'+
-esc((s.capabilities||[]).join('、'))+'</td></tr>';}));
+esc((Array.isArray(s.triggers)?s.triggers:[]).join('、'))+'</td><td>'+
+esc((Array.isArray(s.capabilities)?s.capabilities:[]).join('、'))+'</td></tr>';}));
 document.getElementById('plugins').innerHTML=table(['插件','版本','状态','工具'],
 (((d.plugins||{}).plugins)||[]).map(function(p){
 return '<tr><td>'+esc(p.title||p.name)+'</td><td>'+esc(p.version)+
@@ -863,11 +871,11 @@ var reject=ev.target.getAttribute('data-reject');
 if(ack){api('/api/alerts/ack',{method:'POST',body:{alert_id:ack}})
 .then(refresh).catch(function(e){alert(e.message);});}
 if(approve||reject){
-var id=approve||reject,ok=!!approve;
+var id=approve||reject,ok=!!approve,hash=ev.target.getAttribute('data-hash');
 if(!confirm(ok?'确认批准该写请求？批准后由智能体工具一次性执行。'
 :'确认拒绝该写请求？'))return;
 api('/api/approvals/decide',{method:'POST',
-body:{request_id:id,approve:ok,confirm:true}})
+body:{request_id:id,approve:ok,confirm:true,expected_content_sha256:hash}})
 .then(refresh).catch(function(e){alert(e.message);});}});
 document.getElementById('chat-send').addEventListener('click',function(){
 var text=document.getElementById('chat-text').value.trim();
@@ -916,10 +924,17 @@ class LocalConsoleServer:
         self.token = token or secrets.token_urlsafe(32)
         if not isinstance(self.token, str) or len(self.token) < 16:
             raise ConsoleError("console token too short")
+        if self.data_dir.is_symlink():
+            raise ConsoleError("data_dir must not be a symlink")
+        if (self.data_dir / "console_audit.sqlite3").is_symlink():
+            raise ConsoleError("console audit db must not be a symlink")
         self.audit = ConsoleAudit(self.data_dir / "console_audit.sqlite3")
         self._chat_service = None
         self._chat_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._semaphore = threading.BoundedSemaphore(32)
+        self._failures: list[float] = []
+        self._failure_lock = threading.Lock()
         console = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -949,6 +964,9 @@ class LocalConsoleServer:
 
         class _Httpd(ThreadingHTTPServer):
             daemon_threads = True
+            # Windows SO_REUSEADDR would let a local process bind
+            # the same port and intercept token traffic.
+            allow_reuse_address = False
 
             def handle_error(self, request, client_address):
                 # 客户端提前断开（超限请求体等）不刷堆栈。
@@ -999,7 +1017,10 @@ class LocalConsoleServer:
         auth = handler.headers.get("Authorization") or ""
         if not provided and auth.lower().startswith("bearer "):
             provided = auth[7:].strip()
-        if not provided and handler.command == "GET":
+        if not provided and handler.command == "GET" \
+                and urlparse(handler.path).path == "/":
+            # Query token only for the initial page load; APIs
+            # require the header (URL tokens leak via history/logs).
             values = query.get("token") or []
             provided = values[0] if values else ""
         # Compare as bytes: compare_digest raises TypeError on
@@ -1043,6 +1064,11 @@ class LocalConsoleServer:
                    "application/json; charset=utf-8")
 
     def _reject_method(self, handler) -> None:
+        handler.close_connection = True
+        if self._auth_failure_limited():
+            return self._send_json(handler, 429,
+                                   {"error": "rate limited"})
+        self._note_auth_failure()
         self.audit.record(kind="auth_rejected",
                           endpoint=handler.path.split("?")[0][:200],
                           status=405,
@@ -1050,18 +1076,49 @@ class LocalConsoleServer:
         self._send_json(handler, 405,
                         {"error": "method not allowed"})
 
+    def _auth_failure_limited(self) -> bool:
+        now = time.monotonic()
+        with self._failure_lock:
+            self._failures = [t for t in self._failures
+                              if now - t < 60]
+            return len(self._failures) >= 30
+
+    def _note_auth_failure(self) -> None:
+        with self._failure_lock:
+            self._failures.append(time.monotonic())
+
     def _handle(self, handler, *, write: bool) -> None:
+        if not self._semaphore.acquire(blocking=False):
+            handler.close_connection = True
+            return self._send_json(handler, 503,
+                                   {"error": "too many requests"})
+        try:
+            self._handle_inner(handler, write=write)
+        finally:
+            self._semaphore.release()
+
+    def _handle_inner(self, handler, *, write: bool) -> None:
         parsed = urlparse(handler.path)
         path = parsed.path
         query = parse_qs(parsed.query)
         kind = "write" if write else "read"
         try:
+            if handler.headers.get("Transfer-Encoding"):
+                handler.close_connection = True
+                return self._send_json(
+                    handler, 400, {"error": "transfer-encoding refused"})
             if not self._host_ok(handler):
+                handler.close_connection = True
                 self.audit.record(kind="auth_rejected", endpoint=path,
                                   status=403, detail="bad host")
                 return self._send_json(
                     handler, 403, {"error": "forbidden host"})
             if not self._authorized(handler, query):
+                handler.close_connection = True
+                if self._auth_failure_limited():
+                    return self._send_json(
+                        handler, 429, {"error": "rate limited"})
+                self._note_auth_failure()
                 self.audit.record(kind="auth_rejected", endpoint=path,
                                   status=401, detail="bad token")
                 if path == "/" and not write:
@@ -1113,16 +1170,16 @@ class LocalConsoleServer:
 
     def _read_json_body(self, handler) -> dict:
         length = handler.headers.get("Content-Length")
-        try:
-            size = int(length) if length is not None else -1
-        except ValueError:
-            size = -1
+        if length is None or not re.fullmatch(r"[0-9]{1,9}", length.strip()):
+            raise ConsoleError("missing content length")
+        size = int(length)
         if size < 0:
             raise ConsoleError("missing content length")
         if size > MAX_BODY_BYTES:
             raise ConsoleError("request body too large")
         content_type = (handler.headers.get("Content-Type") or "")
-        if "application/json" not in content_type.lower():
+        media = content_type.split(";")[0].strip().lower()
+        if media != "application/json":
             raise ConsoleError("content type must be application/json")
         raw = handler.rfile.read(size) if size else b""
         try:
@@ -1132,6 +1189,10 @@ class LocalConsoleServer:
             raise ConsoleError("invalid json body") from None
         if not isinstance(payload, dict):
             raise ConsoleError("json body must be an object")
+        try:
+            json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            raise ConsoleError("invalid unicode in body") from None
         return payload
 
     def _handle_write(self, handler, path: str) -> None:
@@ -1225,10 +1286,22 @@ class LocalConsoleServer:
             root=self.root,
             db_path=self.data_dir / "approvals.sqlite3",
             config_path=self.root / "config" / "write_policy.json")
+        expected = payload.get("expected_content_sha256")
+        if not isinstance(expected, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", expected):
+            self.audit.record(kind="write",
+                              endpoint="/api/approvals/decide",
+                              status=400,
+                              detail="expected hash required")
+            return self._send_json(
+                handler, 400,
+                {"error": "expected_content_sha256 required; "
+                          "review the diff first"})
         try:
             with self._write_lock:
-                request = gate.decide(request_id, approve=approve,
-                                      decided_by="console")
+                request = gate.decide(
+                    request_id, approve=approve, decided_by="console",
+                    expected_content_sha256=expected)
         except WriteApprovalError as exc:
             self.audit.record(kind="write",
                               endpoint="/api/approvals/decide",

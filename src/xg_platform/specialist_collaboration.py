@@ -110,11 +110,13 @@ class SpecialistRouter:
         if len(goal) > MAX_GOAL_CHARS:
             raise CollaborationError("goal exceeds size limit")
         goal = goal.strip()
-        if domain is not None and domain not in DOMAIN_SPECIALISTS:
-            raise CollaborationError(f"unknown domain {domain!r}")
+        if domain is not None and (not isinstance(domain, str)
+                or domain not in DOMAIN_SPECIALISTS):
+            raise CollaborationError("unknown domain")
         if capability is not None and (
                 not isinstance(capability, str)
-                or not capability.strip()):
+                or not capability.strip() or len(capability) > 128
+                or any(ord(c) < 32 for c in capability)):
             raise CollaborationError("capability must be non-empty text")
         lowered = goal.casefold()
         scored: list[tuple[int, int, str, tuple[str, ...]]] = []
@@ -431,6 +433,17 @@ class CollaborationPipeline:
             raise CollaborationError("tool_id must not be empty")
         if arguments is not None and not isinstance(arguments, dict):
             raise CollaborationError("arguments must be an object")
+        if isinstance(acceptance_markers, str) or not isinstance(
+                acceptance_markers, (tuple, list)):
+            raise CollaborationError(
+                "acceptance markers must be a tuple of text")
+        if len(task_id) > 128:
+            raise CollaborationError("task_id too long")
+        # Re-validate template invariants even if constructed
+        # directly (bypassing parse_pipeline_template).
+        if tuple(s.name for s in self.template.stages) != _STAGE_ORDER \
+                or not self.template.acceptance:
+            raise CollaborationError("pipeline template invalid")
         if any(not isinstance(m, str) or not m
                for m in acceptance_markers):
             raise CollaborationError(
@@ -536,7 +549,10 @@ class CollaborationPipeline:
             model_fixture=model_fixture,
             executor_agent=assignment.agent_id,
             tags=["collaboration", assignment.domain],
-            memory_namespace=namespace)
+            memory_namespace=namespace,
+            # Experience is stored only after the pipeline audit
+            # stage passes, never before it.
+            store_experience=False)
         execute_ok = composite_result.status == "completed"
         execute = StageResult(
             "execute", specs["execute"].title, assignment.agent_id,
@@ -590,6 +606,12 @@ class CollaborationPipeline:
                 verdict.verdict, composite_result.output,
                 composite_result.audit_id, recalled_ids,
                 "审计段未通过：验收标记缺失或产出不完整。")
+        self.memory.remember(
+            f"协作流水线「{assignment.goal}」研究→执行→审计 PASS；"
+            f"产出摘要：{composite_result.output[:200]}",
+            tags=["collaboration", assignment.domain, "experience"],
+            importance=0.7, source=f"pipeline:{task_id}",
+            namespace=namespace)
         return PipelineResult(
             task_id, "completed", assignment, stages, "PASS",
             composite_result.output, composite_result.audit_id,

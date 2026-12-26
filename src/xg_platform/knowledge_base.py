@@ -16,7 +16,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -123,10 +123,25 @@ class KnowledgeBase:
             raise ValueError("title must be a string")
         if summary is not None and not isinstance(summary, str):
             raise ValueError("summary must be a string")
-        if fetched_at is not None and (
-                not isinstance(fetched_at, str)
-                or not fetched_at.strip() or len(fetched_at) > 64):
-            raise ValueError("fetched_at must be a bounded string")
+        if fetched_at is not None:
+            if not isinstance(fetched_at, str) \
+                    or not fetched_at.strip() or len(fetched_at) > 64:
+                raise ValueError("fetched_at must be a bounded string")
+            try:
+                parsed = datetime.fromisoformat(
+                    fetched_at.replace("Z", "+00:00"))
+            except ValueError:
+                raise ValueError(
+                    "fetched_at must be ISO-8601") from None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if parsed > datetime.now(timezone.utc) + timedelta(days=1):
+                raise ValueError("fetched_at must not be in the future")
+        if any(ord(ch) < 32 for ch in source):
+            raise ValueError("source must not contain control characters")
+        if source_type == "web" and not source.strip().startswith(
+                ("https://", "http://")):
+            raise ValueError("web source must be a URL")
         content = content[:MAX_CONTENT_CHARS]
         title = (title or "").strip()[:MAX_TITLE_CHARS]
         # 入库自动摘要（规则抽取）+ 关键词标签；显式 summary 优先。
@@ -145,10 +160,12 @@ class KnowledgeBase:
                 "WHERE source=? AND content_hash=?",
                 (source.strip(), digest)).fetchone()
             if row is not None:
+                # Dedupe hit: refresh stamp only. Overwriting
+                # title/summary here would let a re-add poison the
+                # displayed summary without changing content.
                 db.execute(
-                    "UPDATE knowledge_docs SET fetched_at=?, title=?, "
-                    "summary=?, tags_json=? WHERE doc_id=?",
-                    (stamp, title, summary, tags_json, row[0]))
+                    "UPDATE knowledge_docs SET fetched_at=? "
+                    "WHERE doc_id=?", (stamp, row[0]))
                 doc_id = int(row[0])
             else:
                 cursor = db.execute(
@@ -258,11 +275,11 @@ class KnowledgeBase:
     def _decode_tags(raw: Any) -> tuple[str, ...]:
         try:
             tags = json.loads(raw) if isinstance(raw, str) else []
-        except ValueError:
+        except (ValueError, RecursionError):
             return ()
         if not isinstance(tags, list):
             return ()
-        return tuple(t for t in tags
+        return tuple(t[:64] for t in tags
                      if isinstance(t, str) and t)[:16]
 
     def _semantic_rows(self) -> list[dict]:
@@ -272,10 +289,12 @@ class KnowledgeBase:
                 db.row_factory = sqlite3.Row
                 columns = {row[1] for row in db.execute(
                     "PRAGMA table_info(knowledge_docs)")}
-                tags_expr = "tags_json" if "tags_json" in columns \
-                    else "'[]' AS tags_json"
+                tags_expr = ("substr(tags_json, 1, 2000) AS tags_json"
+                             if "tags_json" in columns
+                             else "'[]' AS tags_json")
                 rows = db.execute(
-                    "SELECT doc_id, title, source, source_type, "
+                    "SELECT doc_id, substr(title,1,300) AS title, "
+                    "substr(source,1,500) AS source, source_type, "
                     "substr(content, 1, ?) AS content, "
                     "substr(summary, 1, 500) AS summary, fetched_at, "
                     f"{tags_expr} FROM knowledge_docs "

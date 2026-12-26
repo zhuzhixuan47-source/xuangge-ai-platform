@@ -337,9 +337,18 @@ def pending_approvals(data_dir: Path) -> dict:
         with closing(sqlite3.connect(
                 f"file:{db_path}?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
+            columns = {r[1] for r in db.execute(
+                "PRAGMA table_info(write_requests)")}
+            def col(name, expr):
+                return expr if name in columns else f"NULL AS {name}"
             rows = db.execute(
-                "SELECT request_id, agent_id, path, summary, status, "
-                "expires_at FROM write_requests WHERE status='pending' "
+                "SELECT request_id, agent_id, substr(path,1,300) AS path,"
+                " substr(summary,1,500) AS summary, status, expires_at, "
+                + col("content_sha256", "content_sha256") + ", "
+                + col("base_sha256", "base_sha256") + ", "
+                + col("diff_preview",
+                      "substr(diff_preview,1,8000) AS diff_preview")
+                + " FROM write_requests WHERE status='pending' "
                 "ORDER BY created_at LIMIT 20").fetchall()
     except sqlite3.Error as exc:
         return {"queue_exists": True, "pending": 0, "requests": [],

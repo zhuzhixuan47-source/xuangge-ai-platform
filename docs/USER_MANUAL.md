@@ -241,13 +241,14 @@ py tools\backup.py create         # 一键备份到 data\backups\（保留最近
 py tools\backup.py list
 py tools\backup.py verify <zip>   # 清单哈希校验
 py tools\backup.py drill <zip>    # 恢复演练：解压校验，不碰现网数据
-py tools\backup.py restore <zip> --force   # 真实恢复（先自动备份当前）
+py tools\backup.py restore <zip>             # 恢复预览清单（未执行）
+py tools\backup.py restore <zip> --force --confirm <确认码>  # 真实恢复
 py tools\backup.py cleanup        # 数据清理计划（dry-run，只看不删）
 ```
 
 - 备份含关键数据库、配置、技能、插件清单；`.env`/密钥/token 硬排除，
   绝不入包。包内清单逐文件记 sha256，篡改可检出。
-- 真实恢复必须显式 `--force`，恢复前自动备份当前数据可回滚；
+- 真实恢复先预览覆盖/新增/敏感文件清单，再 `--force --confirm <确认码>` 执行；备份无签名未加密，按明文保管。恢复前自动备份当前数据可回滚；
   恢复前先停平台进程，避免运行中换库。
 - 清理默认只出计划；旧审计只导出归档不删行（删行会断哈希链）。
 

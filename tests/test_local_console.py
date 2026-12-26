@@ -221,7 +221,9 @@ class LocalConsoleTests(unittest.TestCase):
         status, payload = self._request(
             "POST", "/api/approvals/decide",
             body={"request_id": request["request_id"],
-                  "approve": True, "confirm": True})
+                  "approve": True, "confirm": True,
+                  "expected_content_sha256":
+                      request["content_sha256"]})
         self.assertEqual(status, 200)
         self.assertEqual(payload["request"]["status"], "approved")
         self.assertEqual(payload["request"]["decided_by"], "console")
@@ -230,7 +232,9 @@ class LocalConsoleTests(unittest.TestCase):
         status, _ = self._request(
             "POST", "/api/approvals/decide",
             body={"request_id": request["request_id"],
-                  "approve": False, "confirm": True})
+                  "approve": False, "confirm": True,
+                  "expected_content_sha256":
+                      request["content_sha256"]})
         self.assertEqual(status, 409)
 
     def test_approval_reject(self):
@@ -238,7 +242,9 @@ class LocalConsoleTests(unittest.TestCase):
         status, payload = self._request(
             "POST", "/api/approvals/decide",
             body={"request_id": request["request_id"],
-                  "approve": False, "confirm": True})
+                  "approve": False, "confirm": True,
+                  "expected_content_sha256":
+                      request["content_sha256"]})
         self.assertEqual(status, 200)
         self.assertEqual(payload["request"]["status"], "rejected")
         self.assertFalse((self.root / "docs" / "note.md").exists())

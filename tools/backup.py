@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from xg_platform.data_backup import (  # noqa: E402
     BackupError, apply_cleanup, create_backup, list_backups,
-    restore_backup, restore_drill, verify_backup)
+    plan_restore, restore_backup, restore_drill, verify_backup)
 
 
 def _utf8_stdio() -> None:
@@ -61,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     restore.add_argument("zip")
     restore.add_argument("--force", action="store_true",
                          help="显式确认覆盖现网（先自动备份当前）")
+    restore.add_argument("--confirm", default=None,
+                         help="恢复确认码（先不带 --confirm 运行看清单）")
     cleanup = sub.add_parser("cleanup", help="数据清理（dry-run 默认）")
     cleanup.add_argument("--apply", action="store_true",
                          help="真正执行（默认只出计划）")
@@ -121,7 +123,20 @@ def main(argv: list[str] | None = None) -> int:
                       if result["issues"] else ""))
             return 0 if result["ok"] else 1
         if command == "restore":
+            plan = plan_restore(Path(args.zip), root)
+            if not args.confirm:
+                _print(plan, args.json,
+                       "恢复预览（未执行）：覆盖 "
+                       f"{len(plan['overwrite'])} / 新增 "
+                       f"{len(plan['new'])} / 不变 "
+                       f"{len(plan['unchanged'])}；敏感文件 "
+                       f"{plan['sensitive']}\n"
+                       "确认无误后加 --force --confirm "
+                       f"{plan['confirm_code']} 执行。注意：备份无签名，"
+                       "确认只保证知情，不认证来源。")
+                return 2  # preview only; nothing restored
             result = restore_backup(Path(args.zip), root,
+                                    confirm_digest=args.confirm,
                                     force=args.force)
             _print(result, args.json,
                    f"✅ 真实恢复完成：覆盖 {len(result['restored'])} "

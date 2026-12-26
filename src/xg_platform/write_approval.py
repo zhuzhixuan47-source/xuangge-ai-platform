@@ -59,6 +59,7 @@ AUTO_APPROVE_ACTOR = "auto-approve-policy"
 # re-open src/ or tests/).
 AUTO_DENIED_PREFIXES = (
     "config/", "src/", "tools/", "tests/", "skills/", "plugins/",
+    "pipelines/",
 )
 _AUTO_DENIED_TOP_LEVEL = frozenset(
     prefix[:-1] for prefix in AUTO_DENIED_PREFIXES)
@@ -370,8 +371,14 @@ class WriteApprovalGate:
             old.splitlines(keepends=True),
             content.splitlines(keepends=True),
             fromfile=f"a/{path}", tofile=f"b/{path}"))
+        full_diff_sha = hashlib.sha256(diff.encode("utf-8")).hexdigest()
         if len(diff) > MAX_DIFF_CHARS:
-            diff = diff[:MAX_DIFF_CHARS] + "\n... (diff truncated)\n"
+            half = MAX_DIFF_CHARS // 2
+            diff = (diff[:half]
+                    + f"\n... (diff truncated: showing head+tail of "
+                      f"{len(diff)} chars / {diff.count(chr(10))} lines; "
+                      f"full diff_sha256={full_diff_sha}) ...\n"
+                    + diff[-half:])
         stamp = _now(now)
         request_id = str(uuid.uuid4())
         with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
@@ -416,8 +423,7 @@ class WriteApprovalGate:
                         db, request_id, "auto_approved", AUTO_APPROVE_ACTOR,
                         f"path={path} content_sha256="
                         f"{hashlib.sha256(content.encode('utf-8')).hexdigest()}"
-                        f" diff_sha256="
-                        f"{hashlib.sha256(diff.encode('utf-8')).hexdigest()}",
+                        f" diff_sha256={full_diff_sha}",
                         stamp)
                 else:
                     self._audit(db, request_id, "auto_approve_skipped",
@@ -443,7 +449,8 @@ class WriteApprovalGate:
         return self._row_dict(row) if row else None
 
     def decide(self, request_id: str, *, approve: bool, decided_by: str,
-               now: datetime | None = None) -> dict:
+               now: datetime | None = None,
+               expected_content_sha256: str | None = None) -> dict:
         self._require_enabled()
         stamp = _now(now)
         with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
@@ -453,6 +460,17 @@ class WriteApprovalGate:
                 db.rollback()
                 raise WriteApprovalError("unknown write request")
             request = self._row_dict(row)
+            if expected_content_sha256 is not None and (
+                    not isinstance(expected_content_sha256, str)
+                    or expected_content_sha256
+                    != request["content_sha256"]):
+                self._audit(db, request_id, "decide_refused", decided_by,
+                            "content_sha256 mismatch with reviewed "
+                            "content", stamp)
+                db.commit()
+                raise WriteApprovalError(
+                    "content changed since review; decision refused, "
+                    "re-review the diff")
             if request["status"] != "pending":
                 db.rollback()
                 raise WriteApprovalError(
@@ -531,30 +549,71 @@ class WriteApprovalGate:
                     "target changed since submission; re-submit for approval")
             # Claim one-shot execution before writing.
             claimed = db.execute(
-                "UPDATE write_requests SET status='executed', executed_at=?"
+                "UPDATE write_requests SET status='executing'"
                 " WHERE request_id=? AND status='approved'",
-                (stamp.isoformat(), request_id)).rowcount
+                (request_id,)).rowcount
             if claimed != 1:
                 db.rollback()
                 raise WriteApprovalError("request already executed")
-            self._audit(db, request_id, "executed", "gate",
+            self._audit(db, request_id, "execute_started", "gate",
                         f"path={path} content_sha256="
                         f"{hashlib.sha256(content.encode('utf-8')).hexdigest()}",
                         stamp)
             db.commit()
         # Atomic write: temp file in same directory + os.replace.
-        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
-                                        prefix=".xg-write-")
+        # Terminal state is recorded only after the bytes are on disk
+        # and re-read hash matches; failure -> execute_failed (never
+        # a false "executed", never auto-retried).
         try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content.encode("utf-8"))
-            os.replace(tmp_name, target)
-        except BaseException:
+            # Re-validate immediately before writing (narrows TOCTOU).
+            target = validate_write_target(path, root=self.root)
+            fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
+                                            prefix=".xg-write-")
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content.encode("utf-8"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            if hashlib.sha256(target.read_bytes()).hexdigest() \
+                    != content_sha:
+                raise WriteApprovalError(
+                    "post-write hash mismatch; write not confirmed")
+        except BaseException as exc:
+            with closing(sqlite3.connect(
+                    self.db_path, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "UPDATE write_requests SET status='execute_failed'"
+                    " WHERE request_id=? AND status='executing'",
+                    (request_id,))
+                self._audit(db, request_id, "execute_failed", "gate",
+                            f"path={path} error={type(exc).__name__}",
+                            _now(now))
+                db.commit()
             raise
+        with closing(sqlite3.connect(
+                self.db_path, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            done = db.execute(
+                "UPDATE write_requests SET status='executed',"
+                " executed_at=? WHERE request_id=?"
+                " AND status='executing'",
+                (_now(now).isoformat(), request_id)).rowcount
+            if done != 1:
+                db.rollback()
+                raise WriteApprovalError(
+                    "execution state changed; outcome unknown")
+            self._audit(db, request_id, "executed", "gate",
+                        f"path={path} content_sha256={content_sha}",
+                        _now(now))
+            db.commit()
         return {"request_id": request_id, "path": path, "status": "executed",
                 "content_sha256":
                     hashlib.sha256(content.encode("utf-8")).hexdigest()}

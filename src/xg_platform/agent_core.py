@@ -202,7 +202,8 @@ class AgentMemoryStore:
         with closing(self._connect()) as db:
             if namespace is None:
                 rows = db.execute(
-                    "SELECT * FROM agent_memories").fetchall()
+                    "SELECT * FROM agent_memories ORDER BY created_at DESC "
+                    "LIMIT 2000").fetchall()
             elif include_shared and \
                     namespace != SHARED_MEMORY_NAMESPACE:
                 rows = db.execute(
@@ -329,9 +330,10 @@ class AgentMemoryStore:
         """Tags tuple for a healthy row, None for a corrupt row."""
         try:
             tags = json.loads(row["tags_json"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return None
-        if not isinstance(tags, list) or not all(
+        if not isinstance(tags, list) or len(tags) > 32 or any(
+                len(t) > 128 for t in tags if isinstance(t, str)) or not all(
                 isinstance(t, str) for t in tags):
             return None
         namespace = row["namespace"] if "namespace" in row.keys() \
@@ -344,7 +346,9 @@ class AgentMemoryStore:
                 or not isinstance(row["source"], str) \
                 or isinstance(row["importance"], bool) \
                 or not isinstance(row["importance"], (int, float)) \
-                or not math.isfinite(row["importance"]):
+                or not math.isfinite(row["importance"]) \
+                or not 0.0 <= row["importance"] <= 1.0 \
+                or not isinstance(row["created_at"], str):
             return None
         return tuple(tags)
 
@@ -513,6 +517,11 @@ class MultiAgentCoordinator:
             if agent is None or not agent.enabled:
                 raise RolePermissionError(
                     f"role {role} agent {agent_id} missing/disabled")
+        auditor = runtime.agents[ROLE_AGENTS[ROLE_AUDITOR]]
+        if auditor.mode != "policy" or \
+                "task.review" not in auditor.permissions:
+            raise RolePermissionError(
+                "auditor must be policy mode with task.review")
 
     def delegate(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """校验派单权限并留审计；不执行任何工具。"""
@@ -548,6 +557,15 @@ class MultiAgentCoordinator:
         （协调审计除外）。"""
         if envelope.to_role != ROLE_AUDITOR:
             raise RolePermissionError("review envelope must target auditor")
+        if envelope.from_role == ROLE_AUDITOR or \
+                envelope.capability not in AUDITOR_ALLOWED_CAPABILITIES:
+            self.audit.record(
+                "audit_review_denied", from_role=envelope.from_role,
+                to_role=envelope.to_role,
+                envelope_id=envelope.envelope_id,
+                detail=f"capability {envelope.capability} denied")
+            raise RolePermissionError(
+                "auditor only reviews task.review/memory.read")
         checks = (
             ("output_nonempty", bool(output and output.strip())),
             ("audit_id_present", bool(audit_id)),
@@ -802,7 +820,8 @@ class CompositeAgentService:
                       model_fixture: Any = None,
                       executor_agent: str = "engineering",
                       tags: list[str] | None = None,
-                      memory_namespace: str | None = None
+                      memory_namespace: str | None = None,
+                      store_experience: bool = True
                       ) -> CompositeResult:
         # 指定命名空间时召回只看该角色区+共享区，经验沉淀进该区；
         # 不指定保持旧口径（全部召回、沉淀共享区）。
@@ -889,7 +908,7 @@ class CompositeAgentService:
 
         def _review(status: str, verdict_value: str | None,
                     summary_text: str) -> str | None:
-            if self.improvement is None:
+            if self.improvement is None or not store_experience:
                 return None
             record = self.improvement.review(
                 task_id=task_id, kind="composite", category=tool_id,
@@ -931,13 +950,14 @@ class CompositeAgentService:
             f"产出摘要：{execute.output[:200]}",
             tags=(tags or []) + ["experience", tool_id],
             importance=0.7, source=f"composite:{task_id}",
-            namespace=memory_namespace or SHARED_MEMORY_NAMESPACE)
+            namespace=memory_namespace or SHARED_MEMORY_NAMESPACE) \
+            if store_experience else None
         return CompositeResult(
             task_id=task_id, status="completed", verdict="PASS",
             node_states=states, output=execute.output,
             audit_id=execute.audit_id,
             recalled_memory_ids=tuple(r.memory_id for r in recalled),
-            stored_memory_id=stored.memory_id,
+            stored_memory_id=stored.memory_id if stored else None,
             summary="复合任务完成：分解→执行→汇总→审计 PASS→记忆沉淀。",
             review_id=_review(
                 "completed", "PASS",

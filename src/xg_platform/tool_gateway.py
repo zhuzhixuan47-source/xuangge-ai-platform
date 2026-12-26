@@ -227,6 +227,39 @@ class ToolGateway:
             if isinstance(value, str) and len(value) > 4096:
                 raise ToolValidationError(f"{key} exceeds the input length limit")
 
+
+    def _audit_denied(self, agent_id: str, tool_id: str,
+                      capability: str, reason: str) -> None:
+        """Best-effort denied row in the hash chain; never changes
+        the denial outcome if the audit write itself fails."""
+        try:
+            audit_id = str(uuid.uuid4())
+            stamp = datetime.now(timezone.utc).isoformat()
+            digest = hashlib.sha256(
+                f"denied:{reason}".encode()).hexdigest()
+            with self._lock, closing(sqlite3.connect(
+                    self.audit_database, isolation_level=None,
+                    timeout=30)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                seq, prev_hash, row_hash = chain_values(db, "tool_audit", {
+                    "audit_id": audit_id, "at": stamp,
+                    "agent_id": str(agent_id)[:128],
+                    "tool_id": str(tool_id)[:128],
+                    "capability": str(capability)[:128],
+                    "arguments_digest": digest})
+                db.execute(
+                    """INSERT INTO tool_audit
+                    (audit_id, at, finished_at, agent_id, tool_id,
+                     capability, arguments_digest, status, output_chars,
+                     chain_seq, prev_hash, row_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'denied', 0, ?, ?, ?)""",
+                    (audit_id, stamp, stamp, str(agent_id)[:128],
+                     str(tool_id)[:128], str(capability)[:128], digest,
+                     seq, prev_hash, row_hash))
+                db.commit()
+        except Exception:
+            pass
+
     def issue_approval(
         self, *, agent_id: str, tool_id: str, arguments: dict[str, Any],
         now: datetime | None = None,
@@ -238,7 +271,15 @@ class ToolGateway:
         if spec is None or agent is None:
             raise ToolDeniedError("unknown tool or trusted agent denied")
         if agent.enabled is not True or spec.capability not in agent.permissions:
+            self._audit_denied(agent_id, tool_id, spec.capability,
+                               "disabled_or_capability")
             raise ToolDeniedError("agent disabled or capability not granted")
+        if agent.mode not in ("orchestrator", "specialist"):
+            # Policy/auditor role never executes tools, even if a
+            # capability was mis-granted in the registry.
+            self._audit_denied(agent_id, tool_id, spec.capability,
+                               "policy_mode_executor")
+            raise ToolDeniedError("policy role cannot execute tools")
         if spec.risk not in ("read_only", "simulated", "write_approved",
                              "sandboxed"):
             raise ToolDeniedError("non-read-only tool denied")
@@ -280,6 +321,7 @@ class ToolGateway:
         except (AttributeError, TypeError, ValueError):
             expires = datetime.min.replace(tzinfo=timezone.utc)
         if (issued != approval or spec is None or agent is None or agent.enabled is not True
+                or agent.mode not in ("orchestrator", "specialist")
                 or approval.agent_id != agent_id or approval.capability != spec.capability
                 or spec.capability not in agent.permissions
                 or approval.arguments_digest != self._digest(arguments)

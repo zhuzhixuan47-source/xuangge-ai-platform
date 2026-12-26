@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import sys
 import sqlite3
 import uuid
 from contextlib import closing
@@ -86,6 +88,11 @@ def render_install_script(root: str | Path | None = None, *,
     """
     interval = _check_interval(interval_minutes)
     root_path = Path(root) if root else ROOT
+    # Absolute launcher path: bare 'py' resolves via search order
+    # with the project root as working directory (planted py.exe
+    # hijack). Prefer the running interpreter.
+    launcher = sys.executable or shutil.which("py") or "py"
+    script_path = root_path / "tools" / "agent_scheduler.py"
     return f"""# 轩哥AI智能体平台 · 调度器计划任务挂载脚本
 # 由 py tools\\scheduler_setup.py scripts 生成，生成过程不执行任何系统变更。
 # 作用：注册 Windows 计划任务 {TASK_NAME}，
@@ -108,8 +115,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot 'tools\\agent_scheduler
     throw "未找到 tools\\agent_scheduler.py，请确认项目根目录：$ProjectRoot"
 }}
 
-$Action = New-ScheduledTaskAction -Execute 'py' `
-    -Argument 'tools\\agent_scheduler.py tick --once' `
+$Action = New-ScheduledTaskAction -Execute {_ps_quote(launcher)} `
+    -Argument {_ps_quote('"' + str(script_path) + '" tick --once')} `
     -WorkingDirectory $ProjectRoot
 $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
@@ -118,9 +125,13 @@ $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+$Principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) `
     -LogonType Interactive -RunLevel Limited
 
+$ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($null -ne $ExistingTask -and $ExistingTask.Actions[0].Execute -ne {_ps_quote(launcher)}) {{
+    throw "已存在同名计划任务但定义不同，拒绝静默覆盖，请先审阅/卸载：$TaskName"
+}}
 Register-ScheduledTask -TaskName $TaskName -Action $Action `
     -Trigger $Trigger -Settings $Settings -Principal $Principal `
     -Description '轩哥AI智能体平台单步调度 tick（规则+定时巡检+队列，不常驻）' `
@@ -179,11 +190,27 @@ def write_scheduler_scripts(
     result: dict[str, Any] = {
         "task_name": TASK_NAME, "interval_minutes": interval,
         "executed": False, "scripts": {}}
+    if data_path.is_symlink():
+        raise ValueError("data_dir must not be a symlink/junction")
     for name, content in scripts.items():
         target = data_path / name
-        tmp = data_path / (name + ".tmp")
-        tmp.write_text(content, encoding="utf-8-sig", newline="\r\n")
-        os.replace(tmp, target)
+        if target.is_symlink():
+            raise ValueError(f"{name} is a symlink; refusing to write")
+        tmp = data_path / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8-sig",
+                           newline="\r\n") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         result["scripts"][name] = {
             "path": str(target),
             "sha256": hashlib.sha256(
@@ -279,31 +306,51 @@ def collect_scheduler_health(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             if "scheduler_heartbeats" not in tables:
                 return empty
-            row = db.execute(
-                "SELECT * FROM scheduler_heartbeats "
-                "ORDER BY at DESC, heartbeat_id DESC LIMIT 1"
-            ).fetchone()
+            columns = {r[1] for r in db.execute(
+                "PRAGMA table_info(scheduler_heartbeats)")}
+            if not {"heartbeat_id", "at", "source", "status",
+                    "detail"} <= columns:
+                return empty | {"available": True, "status": "unknown",
+                                "stale": True}
+            rows = db.execute(
+                "SELECT heartbeat_id, at, source, status, detail "
+                "FROM scheduler_heartbeats LIMIT 500").fetchall()
+            row = None
+            best = None
+            for candidate in rows:
+                parsed = _parse_stamp(candidate["at"])
+                if parsed is None or parsed > moment + timedelta(
+                        minutes=5):
+                    continue  # forged/garbage/future rows ignored
+                if best is None or parsed > best:
+                    best, row = parsed, candidate
+            if row is None and rows:
+                # Rows exist but none is a valid past heartbeat:
+                # fail closed as stale, never mask an outage.
+                count = len(rows)
+                return empty | {"available": True, "status": "unknown",
+                                "stale": True,
+                                "heartbeat_count": count}
             count = db.execute(
                 "SELECT COUNT(*) FROM scheduler_heartbeats"
             ).fetchone()[0]
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, IndexError, KeyError) as exc:
         return empty | {"error": type(exc).__name__}
     if row is None:
         return empty | {"available": True}
     last = _parse_stamp(row["at"])
-    if last is None:
+    if last is None:  # unreachable after filtering, fail closed
         return empty | {"available": True, "status": "unknown",
-                        "last_tick_at": str(row["at"])[:64],
-                        "heartbeat_count": count}
+                        "stale": True, "heartbeat_count": count}
     age = max(0.0, (moment - last).total_seconds())
     stale = age > stale_after_seconds
     return {
         "available": True,
         "status": "stale" if stale else "ok",
         "last_tick_at": last.isoformat(),
-        "last_source": row["source"],
-        "last_status": row["status"],
-        "last_detail": str(row["detail"] or "")[:500],
+        "last_source": row["source"] if row["source"] in _HEARTBEAT_SOURCES else "unknown",
+        "last_status": row["status"] if row["status"] in ("ok", "failed") else "unknown",
+        "last_detail": "".join(ch for ch in str(row["detail"] or "") if ord(ch) >= 32)[:500],
         "age_seconds": int(age),
         "next_expected_at": (
             last + timedelta(
@@ -390,16 +437,28 @@ DEFAULT_RULE_PACK = (
 def install_default_rule_pack(engine, *,
                               now: datetime | None = None) -> dict:
     """显式添加默认巡检规则包；幂等，同名已存在跳过不覆盖。"""
-    added, skipped = [], []
+    added, skipped, mismatched = [], [], []
     for spec in DEFAULT_RULE_PACK:
-        if engine.get_rule(spec["name"]) is not None:
-            skipped.append(spec["name"])
+        existing = engine.get_rule(spec["name"])
+        if existing is not None:
+            if (existing.event_type != spec["event_type"]
+                    or existing.action_type != spec["action_type"]):
+                mismatched.append(spec["name"])
+            else:
+                skipped.append(spec["name"])
             continue
-        rule = engine.add_rule(
+        try:
+            rule = engine.add_rule(
             spec["name"], spec["event_type"], spec["action_type"],
             condition=dict(spec["condition"]),
             params=dict(spec["params"]),
-            cooldown_seconds=spec["cooldown_seconds"],
-            daily_limit=spec["daily_limit"], now=now)
+                cooldown_seconds=spec["cooldown_seconds"],
+                daily_limit=spec["daily_limit"], now=now)
+        except Exception:
+            if engine.get_rule(spec["name"]) is not None:
+                skipped.append(spec["name"])  # concurrent install race
+                continue
+            raise
         added.append({"name": rule.name, "rule_id": rule.rule_id})
-    return {"added": added, "skipped": skipped}
+    return {"added": added, "skipped": skipped,
+            "mismatched": mismatched}

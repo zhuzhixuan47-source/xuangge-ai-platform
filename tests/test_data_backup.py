@@ -287,6 +287,7 @@ class DataBackupTests(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=60, env=env)
         self.assertEqual(proc.returncode, 2)
+        self.assertIn("恢复预览（未执行）", proc.stdout)
         # 仪表盘备份区
         sys.path.insert(0, str(ROOT / "tools"))
         import dashboard

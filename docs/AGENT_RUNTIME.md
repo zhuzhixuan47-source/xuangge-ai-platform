@@ -202,3 +202,9 @@
 - 长期记忆语义召回 `AgentMemoryStore.semantic_recall`：相似度+重要性微加权，命名空间隔离与关键词 recall 同口径（私有经验不串入），过期不召回、坏行跳过、无命中降级关键词。
 - 混合召回 `semantic_search.hybrid_search`：知识库+长期记忆统一排序，每条带 `[n]（知识库/长期记忆）标题 — 来源` 引用与相似度/标签，单来源损坏只降级该来源。对话「根据知识库…」与 `/knowledge` 升级为语义混合召回；CLI `py tools\knowledge.py search <词> --semantic`、`related <doc_id>`，add-file 回显自动标签/摘要。
 - 安全边界不变：不启动 Listener/SCM、不发真实请求、检索只读本地数据、记忆隔离不放宽。
+
+## 安全审计 R2（2026-12-26，零成本）
+- 三路独立只读审计（手机控制台/调度挂载、协作流水线/语义检索、R1 残留风险逐项），报告 `docs/SECURITY_AUDIT_R2.md`，回归 `tests/test_security_audit_r2.py` 16 例。
+- 高/中危修复：控制台审批展示 diff 并把决定绑定 content_sha256（盲批封堵）、diff 头尾展示；心跳伪造行不再掩盖停滞；语义索引语料/词表硬上限防 DoS；流水线审计 PASS 后才沉淀经验；audit_review 验 capability、审计员 policy 硬绑定；hybrid 默认只召回共享区；坏 tags 行不崩溃；KB 来源/未来时间注入拒绝、去重不覆盖摘要；pipelines/ 进自动批准硬下限。
+- 控制台限速 30 失败/分钟+并发 32、query token 仅首页、请求走私面封堵、allow_reuse_address=False；计划任务绝对解释器路径防 PATH 劫持、脚本 O_EXCL 唯一 tmp 防链接覆盖。
+- R1 残留推进：写执行两段终态、网关 mode 校验+拒绝审计、目标原子认领+NaN 成本防护、备份恢复预览清单+确认码、JSON 密钥值排除+明文警告、技能未知字段拒绝。备份签名/加密、技能启用门默认值、目标终身预算语义待 Cameron 决策。

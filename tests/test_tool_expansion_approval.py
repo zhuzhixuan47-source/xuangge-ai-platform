@@ -117,7 +117,7 @@ class WriteApprovalGateTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             events = [row[0] for row in db.execute(
                 "SELECT event FROM write_audit ORDER BY at, rowid")]
-        self.assertEqual(events, ["submitted", "approved", "executed",
+        self.assertEqual(events, ["submitted", "approved", "execute_started", "executed",
                                   "execute_refused"])
 
     def test_rejected_never_executes(self):

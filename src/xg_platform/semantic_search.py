@@ -17,9 +17,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
-MAX_DOCS = 2_000
-MAX_TEXT_CHARS = 20_000
-MAX_FEATURES_PER_DOC = 4_000
+MAX_DOCS = 500
+MAX_TEXT_CHARS = 4_000
+MAX_FEATURES_PER_DOC = 800
+MAX_VOCAB = 60_000
+MAX_TOTAL_CHARS = 1_000_000
 MAX_QUERY_CHARS = 2_000
 
 _WORD_RE = re.compile(r"[a-z][a-z0-9_]{1,31}|[0-9]+(?:\.[0-9]+)?")
@@ -71,7 +73,18 @@ class TfidfIndex:
     """有界 TF-IDF 索引：build 一次，cosine 查询多次。"""
 
     def __init__(self, documents: Sequence[tuple[Any, str]]):
-        docs = list(documents)[:MAX_DOCS]
+        docs = []
+        total_chars = 0
+        for item in documents:
+            if len(docs) >= MAX_DOCS or total_chars >= MAX_TOTAL_CHARS:
+                break
+            try:
+                doc_id, text = item
+            except (TypeError, ValueError):
+                continue
+            text = text[:MAX_TEXT_CHARS] if isinstance(text, str) else ""
+            total_chars += len(text)
+            docs.append((doc_id, text))
         self.ids: list[Any] = []
         raw: list[Counter] = []
         df: Counter = Counter()
@@ -82,6 +95,10 @@ class TfidfIndex:
             for feat in feats:
                 df[feat] += 1
         total = max(len(docs), 1)
+        if len(df) > MAX_VOCAB:
+            # Keep highest-df features (most shared = most useful);
+            # bounds memory regardless of corpus diversity.
+            df = Counter(dict(df.most_common(MAX_VOCAB)))
         self._idf = {
             feat: math.log((total + 1) / (count + 1)) + 1.0
             for feat, count in df.items()}
@@ -103,6 +120,9 @@ class TfidfIndex:
               min_score: float = 0.0) -> list[tuple[Any, float]]:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
+        if isinstance(min_score, bool) or not isinstance(
+                min_score, (int, float)) or not math.isfinite(min_score):
+            raise ValueError("min_score must be a finite number")
         if not isinstance(text, str) or not text.strip():
             return []
         qvec = self._vectorize(_features(text[:MAX_QUERY_CHARS]))
@@ -129,6 +149,9 @@ class TfidfIndex:
         """与已索引文档最相似的其他文档（相关推荐）。"""
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be within [1, 50]")
+        if isinstance(min_score, bool) or not isinstance(
+                min_score, (int, float)) or not math.isfinite(min_score):
+            raise ValueError("min_score must be a finite number")
         try:
             position = self.ids.index(doc_id)
         except ValueError:
@@ -181,7 +204,7 @@ def summarize_text(text: str, *, max_chars: int = 300) -> str:
         raise ValueError("max_chars must be within [50, 2000]")
     if not isinstance(text, str) or not text.strip():
         return ""
-    cleaned = " ".join(text.split())
+    cleaned = " ".join(text[:MAX_TEXT_CHARS * 5].split())
     if len(cleaned) <= max_chars:
         return cleaned
     sentences = [s.strip() for s in _SENTENCE_RE.findall(cleaned)
@@ -233,7 +256,7 @@ class HybridHit:
 
 def hybrid_search(query: str, *, knowledge_base: Any = None,
                   memory_store: Any = None, limit: int = 5,
-                  namespace: str | None = None) -> list[HybridHit]:
+                  namespace: str | None = "shared") -> list[HybridHit]:
     """知识库 + 长期记忆语义混合召回，统一按相似度排序。
 
     任一来源缺失/损坏/抛错只降级该来源，不拖垮整体；

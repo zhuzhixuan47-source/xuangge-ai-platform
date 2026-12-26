@@ -44,7 +44,7 @@ class AutoApproveTests(unittest.TestCase):
         self.assertEqual((self.root / "docs" / "note.md").read_text(
             encoding="utf-8"), "new\n")
         events = [e["event"] for e in gate.audit_trail(req["request_id"])]
-        self.assertEqual(events, ["submitted", "auto_approved", "executed"])
+        self.assertEqual(events, ["submitted", "auto_approved", "execute_started", "executed"])
         auto = gate.audit_trail(req["request_id"])[1]
         self.assertIn("content_sha256=", auto["detail"])
         self.assertIn("diff_sha256=", auto["detail"])

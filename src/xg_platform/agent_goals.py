@@ -280,6 +280,34 @@ class GoalStore:
         assert updated is not None
         return updated
 
+    def claim_run(self, goal_id: str) -> bool:
+        """Atomic claim: only one runner may move a rerunnable goal
+        to running; concurrent runners lose and must not execute."""
+        placeholders = ",".join("?" for _ in GOAL_RERUNNABLE)
+        with closing(sqlite3.connect(
+                self.db_path, isolation_level=None, timeout=10)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            claimed = db.execute(
+                f"UPDATE agent_goals SET status=?, steps_used=0,"
+                f" cost_used_usd='0', verdict=NULL, summary='',"
+                f" updated_at=? WHERE goal_id=?"
+                f" AND status IN ({placeholders})",
+                (GOAL_RUNNING, _now(), goal_id,
+                 *sorted(GOAL_RERUNNABLE))).rowcount
+            db.commit()
+        return claimed == 1
+
+    def cumulative_cost_usd(self, goal_id: str) -> str:
+        total = Decimal("0")
+        for step in self.steps(goal_id):
+            try:
+                value = Decimal(str(step.get("cost_usd")))
+            except (InvalidOperation, ValueError):
+                continue
+            if value.is_finite() and value > 0:
+                total += value
+        return str(total)
+
     def record_step(self, *, goal_id: str, step_index: int,
                     attempt: int, task: str, status: str,
                     decision: str, summary: str, output: str,
@@ -458,8 +486,10 @@ class GoalRunner:
         cost_used = Decimal("0")
         decisions: list[str] = []
         outputs: list[str] = []
-        self.store.update(goal_id, status=GOAL_RUNNING, steps_used=0,
-                          cost_used_usd="0", verdict=None, summary="")
+        if not self.store.claim_run(goal_id):
+            raise GoalError(
+                f"goal {goal_id} already running or not rerunnable; "
+                "concurrent run refused")
         self.store.audit(
             goal_id, "goal_run_started",
             f"tasks={len(tasks)} max_steps={goal.max_steps} "
@@ -536,6 +566,11 @@ class GoalRunner:
                 try:
                     step_cost = Decimal(str(result.cost_usd)) \
                         if result.cost_usd else STEP_COST_FLOOR
+                    if not step_cost.is_finite() or step_cost > max_cost:
+                        # NaN/Infinity/absurd single-step cost: charge
+                        # the full budget so the loop stops, never crash
+                        # leaving the goal stuck in running.
+                        step_cost = max_cost + STEP_COST_FLOOR
                 except (InvalidOperation, ValueError):
                     step_cost = STEP_COST_FLOOR
                 if step_cost < STEP_COST_FLOOR:

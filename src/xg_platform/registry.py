@@ -20,6 +20,11 @@ class Agent:
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
             raise ValueError("agent enabled must be bool")
+        if self.mode not in {"orchestrator", "specialist", "policy"}:
+            raise ValueError("agent mode invalid")
+        if self.id == "safety_supervisor" and self.mode != "policy":
+            raise ValueError(
+                "safety_supervisor must stay policy mode (auditor)")
 
 
 def load_registry(path: str | Path) -> dict[str, Agent]:

@@ -48,9 +48,38 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 _ALLOWED_TOP = ("data", "config", "skills", "plugins", "pipelines")
 
 _SECRET_NAME = re.compile(
-    r"(^\.env($|\.)|secret|token|credential|passwd|password|"
-    r"private[_-]?key|\.key$|\.pem$|\.p12$|\.pfx$|^\.local_token$)",
+    r"(\.env($|\.)|secret|token|credential|passwd|password|"
+    r"api[_-]?key|apikey|auth|bearer|session|cookie|"
+    r"id_(rsa|ed25519|ecdsa)|private[_-]?key|"
+    r"\.key$|\.pem$|\.p12$|\.pfx$|^\.local_token$)",
     re.IGNORECASE)
+_SECRET_JSON_KEY = re.compile(
+    r"(api[_-]?key|secret|token|password|passwd|credential|"
+    r"private[_-]?key|bearer)", re.IGNORECASE)
+
+
+def _json_contains_secret_value(path: Path) -> bool:
+    """True if a JSON file holds a non-empty secret-looking value
+    (``*_env`` variable-name references and nulls are exempt)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    stack = [data]
+    seen = 0
+    while stack and seen < 10000:
+        seen += 1
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if isinstance(key, str) and _SECRET_JSON_KEY.search(key) \
+                        and not key.lower().endswith("_env") \
+                        and isinstance(value, str) and value.strip():
+                    return True
+                stack.append(value)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
@@ -110,6 +139,8 @@ def collect_backup_sources(root: Path) -> list[tuple[Path, str, str]]:
             return
         if is_secret_name(path.name):
             return
+        if kind == "json" and _json_contains_secret_value(path):
+            return  # secret value inside JSON: never pack plaintext
         if path.name.endswith(_SIDECAR_SUFFIXES) or \
                 path.name.endswith(".lock"):
             return
@@ -194,6 +225,8 @@ def create_backup(root: Path, backup_dir: Path | None = None, *,
             "created_at": moment.isoformat(),
             "consistency": "component_consistent_not_cross_store_atomic",
             "secrets_included": False,
+            "encryption": "none",
+            "warning": "明文备份（含记忆/审批内容），请按明文保管",
             "files": entries,
             "file_count": len(entries),
             "total_bytes": sum(e["size_bytes"] for e in entries),
@@ -468,8 +501,43 @@ def restore_drill(zip_path: Path,
             "manifest": manifest, **checks}
 
 
+def plan_restore(zip_path: Path, root: Path) -> dict:
+    """Preview a restore: classify overwrite/new/unchanged and
+    flag sensitive files; returns manifest digest for confirmation.
+    A forged-but-valid zip passes hash checks (no signature), so
+    this preview + digest confirmation is the informed-consent
+    gate; it does not authenticate the source."""
+    root = Path(root)
+    verify = verify_backup(Path(zip_path))
+    if not verify["ok"]:
+        raise BackupError(
+            "备份校验未通过：" + "；".join(verify["issues"]))
+    manifest = verify["manifest"]
+    digest = _sha256_bytes(json.dumps(
+        manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    overwrite, new, unchanged, sensitive = [], [], [], []
+    for entry in manifest["files"]:
+        arc = entry["arcname"]
+        dest = root.joinpath(*PurePosixPath(arc).parts)
+        if arc.startswith(("config/", "skills/", "plugins/",
+                           "pipelines/")) or arc.endswith(".sqlite3"):
+            sensitive.append(arc)
+        if not dest.is_file():
+            new.append(arc)
+        elif _sha256_file(dest) == entry["sha256"]:
+            unchanged.append(arc)
+        else:
+            overwrite.append(arc)
+    return {"manifest_digest": digest,
+            "confirm_code": digest[:12],
+            "overwrite": overwrite, "new": new,
+            "unchanged": unchanged, "sensitive": sensitive,
+            "file_count": manifest.get("file_count")}
+
+
 def restore_backup(zip_path: Path, root: Path, *,
                    force: bool = False,
+                   confirm_digest: str | None = None,
                    backup_dir: Path | None = None,
                    keep: int = DEFAULT_KEEP) -> dict:
     """真实恢复：须 force=True，先自动备份当前，再逐文件原子覆盖。"""
@@ -484,6 +552,13 @@ def restore_backup(zip_path: Path, root: Path, *,
     if not verify["ok"]:
         raise BackupError(
             "备份校验未通过，拒绝恢复：" + "；".join(verify["issues"]))
+    if confirm_digest is not None:
+        plan = plan_restore(Path(zip_path), root)
+        if confirm_digest not in (plan["manifest_digest"],
+                                  plan["confirm_code"]):
+            raise BackupError(
+                "恢复确认码与备份清单不一致（预览后包可能已被换），"
+                "拒绝恢复；请重新 plan 后确认")
     pre = create_backup(root, backup_dir, keep=keep)
     staging = Path(tempfile.mkdtemp(prefix=".xg-restore-", dir=root))
     try:

@@ -100,12 +100,21 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
     """校验并构造技能；任何越界声明直接拒绝（不降级执行）。"""
     if not isinstance(data, dict):
         raise SkillError("skill definition must be a JSON object")
+    unknown = set(data) - {"name", "title", "description", "triggers",
+                           "capabilities", "parameters", "steps",
+                           "acceptance"}
+    if unknown:
+        # e.g. a planted "enabled": false must not be silently
+        # ignored while the skill auto-loads anyway.
+        raise SkillError(f"skill has unknown fields: {sorted(unknown)}")
     name = _require_str(data, "name", max_len=64)
     if not _NAME_RE.fullmatch(name):
         raise SkillError(f"invalid skill name {name!r}")
     title = _require_str(data, "title", max_len=80)
     description = _require_str(data, "description")
     triggers = _require_str_list(data, "triggers")
+    if any(len(t) < 2 for t in triggers):
+        raise SkillError("skill triggers must be at least 2 chars")
     capabilities = _require_str_list(data, "capabilities", max_items=8)
     denied = set(capabilities) - ALLOWED_CAPABILITIES
     if denied:
@@ -127,8 +136,9 @@ def parse_skill(data: Any, *, source: str = "") -> Skill:
     steps = []
     placeholders_total = 0
     for raw in raw_steps:
-        if not isinstance(raw, dict):
-            raise SkillError(f"skill {name} step must be an object")
+        if not isinstance(raw, dict) or set(raw) - {
+                "title", "tool_id", "arguments"}:
+            raise SkillError(f"skill {name} step fields invalid")
         step_title = _require_str(raw, "title", max_len=120)
         tool_id = _require_str(raw, "tool_id", max_len=80)
         if tool_id not in READONLY_TOOL_IDS:
