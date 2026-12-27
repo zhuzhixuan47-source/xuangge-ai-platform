@@ -1,13 +1,13 @@
 # 轩哥AI智能体平台 · API 参考（自动生成）
 
-> 平台版本 1.0.0；由 `py tools\docs_check.py generate-api` 从源码 AST 生成，请勿手改。
+> 平台版本 1.1.0；由 `py tools\docs_check.py generate-api` 从源码 AST 生成，请勿手改。
 > 只收录顶层公开模块/类/函数；私有实现（下划线开头）不构成稳定 API。签名默认值一律渲染 =…，docstring 已转义脱敏。模型/工具输出永不构成授权，安全口径见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [USER_MANUAL.md](USER_MANUAL.md)。
 
-覆盖 125 个公开模块、435 个公开类、391 个公开函数。
+覆盖 127 个公开模块、441 个公开类、407 个公开函数。
 
 ## xg_platform.acceptance
 
-全平台整合验收（v1.0 正式版）：模拟 Cameron 一天使用，逐项判定。
+全平台整合验收（v1.1 正式版）：模拟 Cameron 一天使用，逐项判定。
 
 - `class SandboxBuildError` — 沙箱搭建拒绝（链接/特殊文件/超限），fail-closed。
 - `check_docs(root: Path \| None=…)` — 文档一致性：手册命令真实存在、版本一致、CHANGELOG 当前基线。
@@ -16,6 +16,7 @@
 - `integration_drill_checklist_probe(root: Path \| None=…)` — v1.0 上线清单草案只读校验（验收与 doctor 共用，不跑演练）。
 - `integration_drill_probe(root: Path \| None=…)` — v1.0 全平台整合演练真实行为校验（验收用，隔离离线）。
 - `documentation_probe(root: Path \| None=…)` — v1.0 文档完整性只读校验（验收与 doctor 共用）。
+- `daily_utility_probe(root: Path \| None=…, data_dir: Path \| None=…)` — v1.1 日常实用化真实行为校验（验收与 doctor 共用）。
 - `run_acceptance(root: Path \| None=…, data_dir: Path \| None=…, *, isolated: bool=…, deadline_seconds: float=…)` — 跑整合验收并返回报告 dict（逐项结果 + caveats 披露）。
 - `format_acceptance(report: dict)`
 
@@ -255,6 +256,24 @@ Credential-store contract and fail-closed default.
 - `validate_secret_value(secret: str)` — Validate secret shape; never include secret material in exceptions.
 - `class DisabledCredentialStore` — Fail-closed placeholder used until explicit implementation approval.；公开方法：`get`、`set`、`delete`
 
+## xg_platform.daily_utility
+
+日常实用化：快捷任务模板库 + 晨间简报（v1.1，离线零成本）。
+
+- `class DailyUtilityError` — 模板/简报参数或存储不合法（fail-closed）。
+- `class TemplateParam` — 模板参数规格：kind=text\|path\|keyword\|int\|choice。；公开方法：`to_dict`
+- `class TaskTemplate` — 快捷任务模板：参数化任务文本 + 风险口径（只渲染不派发）。；公开方法：`to_dict`
+- `load_custom_templates(data_dir: str \| Path)` — 读自定义模板；文件不存在返回空，损坏/链接 fail-closed。
+- `add_custom_template(data_dir: str \| Path, template: TaskTemplate)` — 显式添加自定义模板（不覆盖内置/已有，fail-closed）。
+- `remove_custom_template(data_dir: str \| Path, template_id: str)` — 删除自定义模板；内置模板不可删，不存在返回 False。
+- `list_templates(data_dir: str \| Path \| None=…, *, category: str \| None=…)` — 模板库列表：内置 + 自定义（自定义损坏如实报错不静默）。
+- `get_template(template_id: str, data_dir: str \| Path \| None=…)`
+- `render_template(template_id: str, params: dict \| None=…, *, data_dir: str \| Path \| None=…)` — 一键参数化渲染：只生成任务文本+路由预览，永不派发。
+- `ro_rows_state(db_path: Path, query: str, params: tuple=…)` — 只读查询三态：ok / uninitialized（缺库缺表）/ unavailable。
+- `build_morning_briefing(root: Path \| None=…, data_dir: Path \| None=…, *, now: datetime \| None=…, precollected: dict \| None=…)` — 晨间简报聚合（只读）：健康/告警/审批/队列/目标/任务/调度。
+- `render_briefing_markdown(briefing: dict)` — 简报 Markdown 渲染（所有插值转义，空/不可读状态诚实）。
+- `daily_utility_status(data_dir: str \| Path \| None=…)` — 日常实用化状态口径（doctor/验收只读复核用）。
+
 ## xg_platform.data_backup
 
 平台数据备份 / 恢复演练 / 数据清理（零成本、离线）。
@@ -312,7 +331,8 @@ Credential-store contract and fail-closed default.
 文档完整性校验与 API 参考生成（v1.0 准备，离线只读）。
 
 - `extract_manual_examples(manual: str)` — 提取手册全部示例（py/python、两种斜杠、多空格）。
-- `validate_manual_examples(root: Path, manual: str, _budget: _Budget \| None=…)` — 手册命令/示例全验证：覆盖、存在、长/短选项、子命令。
+- `validate_manual_examples(root: Path, manual: str, _budget: _Budget \| None=…, *, check_coverage: bool=…)` — 手册命令/示例全验证：覆盖、存在、长/短选项、子命令、
+- `validate_catalog_commands(root: Path, _budget: _Budget \| None=…)` — quickstart catalog 参数层校验（R9 C-M2）。
 - `generate_api_reference(root: Path \| None=…)` — 由源码 AST 确定性生成 API 参考（公开模块/类/函数）。
 - `write_api_reference(root: Path \| None=…)` — 原子生成 docs/API_REFERENCE.md（拒绝符号链接目标）。
 - `check_documentation(root: Path \| None=…)` — 文档全量校验：手册示例/链接/架构/API 新鲜度/迁移口径。
@@ -644,6 +664,18 @@ Test-only registry for the legacy IsolatedWorkerExecutor harness.
 - `collect_overview(root: Path \| None=…, data_dir: Path \| None=…, *, enable_local_model: bool=…, local_model: str=…)` — 控制台总览：复用现有聚合函数，逐项降级不崩溃。
 - `class LocalConsoleServer` — 127.0.0.1 本地控制台服务（手动运行，默认不自启）。；公开方法：`url`、`start`、`serve_forever`、`shutdown`
 
+## xg_platform.local_model_utility
+
+本地模型实用化（v1.1 第二轮，Ollama 零成本）。
+
+- `class LocalModelUtilityError` — 参数/存储非法：fail-closed，不静默降级掩盖调用方错误。
+- `ollama_health_check(*, enable_local: bool=…, model: str=…, transport: Transport \| None=…, which: Callable[[str], str \| None] \| None=…)` — Ollama 体检：安装/端点/连通/模型四项 + 手动指引。
+- `class TemplateReply`；公开方法：`source_label`、`to_dict`
+- `template_catalog()`
+- `run_model_template(template: str, text: str, *, labels: Any=…, tone: str=…, enable_local: bool=…, model: str=…, transport: Transport \| None=…, store: 'ModelUsageStore \| None'=…)` — 跑一个任务模板；默认 Mock，显式启用才连回环，失败回退。
+- `class ModelUsageStore` — 本地用量与质量反馈库（SQLite，只记元数据不记原文）。；公开方法：`record`、`feedback`、`stats`
+- `local_model_utility_probe()` — 验收/doctor 探针：体检默认不连、四模板各一例 Mock
+
 ## xg_platform.marketplace
 
 插件与技能市场深化（本地、离线、只建议不自动变更）。
@@ -773,7 +805,7 @@ Test-only registry for the legacy IsolatedWorkerExecutor harness.
 - `checkpoint_issues(db_path: str \| Path, *, table: str, rows: int, head_seq: int, head_hash: str)` — 只读比对检查点锚点；不创建任何文件。
 - `verify_audit_chains(data_dir: Path)` — 只读校验全部审计链；federation 同步检查点锚点口径。
 - `class AlertStore` — 统一告警表（data/agent_state.sqlite3 / platform_alerts）。；公开方法：`raise_alert`、`list_alerts`、`acknowledge`、`unacknowledged_count`
-- `collect_alerts(data_dir: Path, limit: int=…)` — 合并统一告警 + 调度器告警（只读，缺失降级）。
+- `collect_alerts(data_dir: Path, limit: int=…)` — 合并统一告警 + 调度器告警（只读，三态诚实 R9 A-M1）。
 - `collect_health(root: Path \| None=…, data_dir: Path \| None=…, *, raise_alerts: bool=…)` — 各组件自检 → 健康分（100 起扣）+ 问题清单。只读，不联网。
 - `format_health(health: dict)`
 

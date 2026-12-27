@@ -245,6 +245,8 @@ def collect_overview(root: Path | None = None,
     from .plugins import collect_plugins
     from .scheduler_setup import collect_scheduler_health
     from .skills import collect_skill_rows
+    from .daily_utility import (build_morning_briefing,
+                                list_templates, ro_rows_state)
     from .task_queue import collect_queue
     from .visualization import collect_visualization
 
@@ -254,7 +256,10 @@ def collect_overview(root: Path | None = None,
     state_db = data_dir / "agent_state.sqlite3"
     # 任务详情抽屉字段（摘要/产出预览有界截断）；旧库缺列时
     # 回退基础字段，不让详情升级拖垮整页聚合。
-    tasks = _ro_query(
+    # v1.1 数据真实化复核：数据源三态（ok/uninitialized/
+    # unavailable）。缺库缺表=尚无记录（空状态诚实）；损坏/
+    # 不可读=unavailable，数值给 None，绝不伪装成 0/空。
+    tasks, tasks_state = ro_rows_state(
         state_db,
         "SELECT task_id, source, substr(goal, 1, 200) AS goal,"
         " routed_agent, executor_agent,"
@@ -262,71 +267,129 @@ def collect_overview(root: Path | None = None,
         " substr(output_preview, 1, 600) AS output_preview, audit_id,"
         " created_at FROM agent_tasks "
         "ORDER BY created_at DESC LIMIT 10")
-    if tasks is None:
-        tasks = _ro_query(
+    if tasks is None and tasks_state == "unavailable":
+        # 旧库缺详情列时回退基础字段；仍失败才 unavailable。
+        tasks, tasks_state = ro_rows_state(
             state_db,
             "SELECT task_id, source, substr(goal, 1, 200) AS goal,"
             " routed_agent, tool_id,"
             " status, verdict, created_at FROM agent_tasks "
             "ORDER BY created_at DESC LIMIT 10")
-    goals = _ro_query(
+    goals, goals_state = ro_rows_state(
         state_db,
         "SELECT goal_id, substr(title, 1, 200) AS title, status,"
         " steps_used, max_steps,"
         " verdict, updated_at FROM agent_goals "
         "ORDER BY created_at DESC LIMIT 10")
-    memory_rows = _ro_query(
+    memory_rows, memory_state = ro_rows_state(
         data_dir / "agent_memory.sqlite3",
         "SELECT COUNT(*) AS n FROM agent_memories")
-    recent_memory = _ro_query(
+    recent_memory, _ = ro_rows_state(
         data_dir / "agent_memory.sqlite3",
         "SELECT substr(content, 1, 300) AS content, importance,"
         " created_at FROM agent_memories "
-        "ORDER BY created_at DESC LIMIT 5") or []
+        "ORDER BY created_at DESC LIMIT 5")
+    recent_memory = recent_memory or []
     health = _safe(lambda: collect_health(root, data_dir),
                    {"score": None, "status": "unknown",
                     "checks": [], "issues": []})
     alerts = _safe(lambda: collect_alerts(data_dir),
-                   {"alerts": [], "unacknowledged": 0,
-                    "critical_unacknowledged": 0})
+                   {"alerts": [], "unacknowledged": None,
+                    "critical_unacknowledged": None,
+                    "state": "unavailable"})
     evaluation = _safe(lambda: collect_evaluation(data_dir),
                        {"available": False,
                         "tasks": {"total": 0, "completed": 0,
                                   "success_rate": None}})
     queue = _safe(lambda: collect_queue(data_dir),
                   {"available": False, "counts": {}, "tasks": []})
-    # 首页运行状态：全部真实聚合，逐项降级为 0/None 不编造。
+    scheduler = _safe(
+        lambda: collect_scheduler_health(data_dir),
+        {"available": False, "status": "never",
+         "last_tick_at": None, "next_expected_at": None,
+         "age_seconds": None, "stale": False,
+         "heartbeat_count": 0})
+    approvals = _safe(lambda: pending_approvals(data_dir),
+                      {"queue_exists": False, "pending": None,
+                       "requests": []})
+    # 首页运行状态：全部真实聚合。uninitialized（尚无记录）
+    # 给 0 并标注状态；unavailable（不可读）给 None，
+    # 页面显示「-」，绝不拿 0 冒充无数据。
     now_local = datetime.now().astimezone()
     today = now_local.date().isoformat()
-    today_rows = _ro_query(
+    today_rows, today_state = ro_rows_state(
         state_db,
         "SELECT COUNT(*) AS n FROM agent_tasks "
         "WHERE status = 'completed' AND substr(created_at, 1, 10) = ?",
         (today,))
-    goals_running = _ro_query(
+    goals_total_rows, goals_total_state = ro_rows_state(
+        state_db, "SELECT COUNT(*) AS n FROM agent_goals")
+    goals_running, goals_running_state = ro_rows_state(
         state_db,
         "SELECT COUNT(*) AS n FROM agent_goals "
         "WHERE status = 'running'")
     queue_counts = queue.get("counts") or {}
+    queue_state = ("ok" if queue.get("available")
+                   else "unavailable" if queue.get("error")
+                   else "uninitialized")
     hour = now_local.hour
     greeting = ("早上好" if 5 <= hour < 12 else
                 "下午好" if 12 <= hour < 18 else "晚上好")
+    in_progress = None
+    if queue_state != "unavailable" \
+            and goals_running_state != "unavailable":
+        in_progress = (
+            int(queue_counts.get("queued") or 0)
+            + int(queue_counts.get("running") or 0)
+            + (goals_running[0]["n"] if goals_running else 0))
     home = {
         "greeting": f"{greeting}，兄弟！",
-        "today_completed": today_rows[0]["n"] if today_rows else 0,
-        "in_progress": (int(queue_counts.get("queued") or 0)
-                        + int(queue_counts.get("running") or 0)
-                        + (goals_running[0]["n"]
-                           if goals_running else 0)),
+        "today_completed": (
+            None if today_state == "unavailable"
+            else today_rows[0]["n"] if today_rows else 0),
+        "in_progress": in_progress,
         "success_rate": (evaluation.get("tasks") or {}).get(
             "success_rate"),
         "health_score": health.get("score"),
         "health_status": health.get("status"),
         "system_ok": health.get("status") == "healthy",
-        "unacknowledged_alerts": alerts.get("unacknowledged") or 0,
-        "critical_alerts": alerts.get(
-            "critical_unacknowledged") or 0,
+        # C-M1：不可读给 None 显示 -，不拿 ||0 冒充无告警。
+        "unacknowledged_alerts": (
+            None if alerts.get("state") == "unavailable"
+            or alerts.get("error")
+            else alerts.get("unacknowledged")),
+        "critical_alerts": (
+            None if alerts.get("state") == "unavailable"
+            or alerts.get("error")
+            else alerts.get("critical_unacknowledged")),
+        "data_sources": {
+            "tasks": tasks_state,
+            "goals": goals_state,
+            "memory": memory_state,
+            "queue": queue_state,
+            "health": "unavailable" if health.get("error")
+                      else "ok",
+            "alerts": ("unavailable"
+                       if alerts.get("error")
+                       or alerts.get("state") == "unavailable"
+                       else alerts.get("state") or "ok"),
+        },
     }
+    # v1.1 晨间简报 + 快捷模板（只读聚合/只渲染不派发；
+    # 复用已采集项避免重复采集与口径不一致）。
+    briefing = _safe(
+        lambda: build_morning_briefing(
+            root, data_dir, now=now_local,
+            precollected={"health": health, "alerts": alerts,
+                          "queue": queue, "approvals": approvals,
+                          "scheduler": scheduler}),
+        {"greeting": home["greeting"], "suggestions": [],
+         "data_sources": {}, "error": None})
+    templates = _safe(lambda: list_templates(data_dir),
+                      {"templates": [], "builtin_count": None,
+                       "custom_count": None,
+                       "custom_error": "模板库不可读",
+                       "categories": []})
     return {
         "generated_at": datetime.now().astimezone().strftime(
             "%Y-%m-%d %H:%M:%S %Z"),
@@ -345,28 +408,31 @@ def collect_overview(root: Path | None = None,
         "alerts": alerts,
         "evaluation": evaluation,
         "queue": queue,
-        "scheduler": _safe(
-            lambda: collect_scheduler_health(data_dir),
-            {"available": False, "status": "never",
-             "last_tick_at": None, "next_expected_at": None,
-             "age_seconds": None, "stale": False,
-             "heartbeat_count": 0}),
+        "scheduler": scheduler,
+        "briefing": briefing,
+        "templates": templates,
         "rules": _safe(lambda: collect_rules(data_dir),
                        {"available": False, "rules": [],
                         "enabled_count": 0, "total": 0,
                         "executions": []}),
-        "approvals": _safe(lambda: pending_approvals(data_dir),
-                           {"queue_exists": False, "pending": 0,
-                            "requests": []}),
+        "approvals": approvals,
         "skills": _safe(_skills, {"skills": [], "error": None}),
         "plugins": _safe(
             lambda: collect_plugins(root / "plugins",
                                     data_dir=data_dir),
             {"plugins": [], "enabled_count": 0, "error": None}),
         "tasks": tasks or [],
+        "tasks_state": tasks_state,
         "goals": goals or [],
+        "goals_state": goals_state,
+        "goals_total": (None if goals_total_state == "unavailable"
+                        else goals_total_rows[0]["n"]
+                        if goals_total_rows else 0),
         "memory": {
-            "count": memory_rows[0]["n"] if memory_rows else 0,
+            "count": (None if memory_state == "unavailable"
+                      else memory_rows[0]["n"]
+                      if memory_rows else 0),
+            "state": memory_state,
             "recent": recent_memory},
         "trends": _safe(lambda: collect_trends(data_dir),
                         {"available": False, "points": [],
@@ -729,6 +795,10 @@ stroke-linecap="round" opacity=".8"/>
 <div class="home-spark"><div class="k" id="home-spark-label">近 14 天每日完成</div>
 <div id="home-sparkline"><div class="skel tall"></div></div></div></section>
 
+<section class="card"><h2>☀️ 晨间简报
+<button class="more" type="button" data-goto="publish">快捷模板 ›</button></h2>
+<div id="briefing" aria-busy="true"><div class="skel mid"></div></div></section>
+
 <section class="card"><h2>🗂 最近任务
 <button class="more" type="button" data-goto="workbench"
 data-anchor="sec-tasks">查看全部 ›</button></h2>
@@ -784,6 +854,12 @@ placeholder="🔍 搜索工作台区块（标题/内容）" aria-label="搜索�
 id="chat-send" type="button">发送</button>
 <span class="dim" id="chat-state"></span></div>
 <div id="chat-cards" aria-live="polite"></div></section>
+<section class="card"><h2>⚡ 快捷任务模板</h2>
+<p class="dim">一键参数化填入对话框（默认值已填，必填参数留
+{name} 待改）；只填入不自动发送，发送后仍走安全门，
+写意图/报告走审批门。自定义模板用 tools\\daily.py
+template-add 添加。</p>
+<div id="template-list"><div class="skel mid"></div></div></section>
 </section>
 
 <!-- 消息 -->
@@ -1345,6 +1421,53 @@ var b=c.querySelector('.fold');if(b)b.textContent='▾';}}});
 var note=document.getElementById('wb-search-note');
 note.hidden=!q;
 note.textContent=q?('匹配 '+shown+' 个区块（清空搜索恢复全部）'):'';});
+function renderBriefing(d){
+var b=d.briefing||{},el=document.getElementById('briefing');
+if(!el)return;el.setAttribute('aria-busy','false');
+if(b.error||!b.health){el.innerHTML=
+'<p class="dim">⚠️ 简报聚合不可用，不编造数据。</p>';return;}
+var h=b.health||{},a=b.alerts||{},ap=b.approvals||{},
+q=(b.queue||{}).counts,g=b.goals||{},t=b.tasks||{};
+function n(v){return v==null?'-':v;}
+var rows=[['健康分',n(h.score)+'（'+esc(h.status||'unknown')+'）'],
+['未确认告警',n(a.unacknowledged)+'（critical '+
+n(a.critical_unacknowledged)+'）'],
+['待审批',n(ap.pending)],
+['队列',q?('排队 '+(q.queued||0)+' · 执行中 '+(q.running||0)):
+'数据不可读'],
+['目标进行中',n(g.running)],
+['今日完成/失败',t.today?(t.today.completed+'/'+t.today.failed):
+'数据不可读']];
+var html=table(['项','值'],rows.map(function(r){
+return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}));
+var sug=b.suggestions||[];
+if(sug.length)html+='<p class="dim">今日建议：'+
+sug.map(function(x){return esc(x);}).join('；')+'</p>';
+var dsources=b.data_sources||{},bad=Object.keys(dsources).filter(
+function(k){return dsources[k]==='unavailable';});
+if(bad.length)html+='<p class="warn">⚠️ 数据不可读：'+
+esc(bad.join('、'))+'（数值以 - 表示，不编造）</p>';
+el.innerHTML=html;}
+function renderTemplates(d){
+var el=document.getElementById('template-list');if(!el)return;
+var list=((d.templates||{}).templates)||[];
+if(!list.length){el.innerHTML=(d.templates||{}).custom_error?
+'<p class="warn">⚠️ 模板库不可用：'+
+esc(d.templates.custom_error)+'（不编造模板）</p>':
+'<p class="dim">暂无模板数据。</p>';return;}
+el.innerHTML=list.map(function(t,i){
+var ps=(t.params||[]).map(function(p){
+return p.name+(p.required?'*':'');}).join('、');
+return '<div class="task-row tappable" data-template-idx="'+i+
+'" role="button" tabindex="0" aria-label="填入模板">'+
+'<span>⚡</span><span>'+esc(t.title)+
+' <span class="dim">'+esc(t.category)+
+(ps?' · '+esc(ps):'')+(t.builtin?'':' ·自定义')+'</span></span>'+
+(t.risk==='approval'?'<span class="tag wait">需审批</span>':'')+
+'<span class="chev">›</span></div>';}).join('')+
+(((d.templates||{}).custom_error)?
+'<p class="warn">⚠️ 自定义模板不可用：'+
+esc(d.templates.custom_error)+'</p>':'');}
 function renderHome(d){
 var home=d.home||{};
 document.getElementById('greeting').textContent=
@@ -1361,7 +1484,7 @@ document.getElementById('st-rate').textContent=
 home.success_rate==null?'-':Math.round(home.success_rate*100)+'%';
 document.getElementById('st-health').textContent=
 home.health_score==null?'-':home.health_score;
-var unack=home.unacknowledged_alerts||0;
+var unack=home.unacknowledged_alerts;
 ['bell-badge','nav-badge'].forEach(function(id){
 var b=document.getElementById(id);
 b.hidden=!unack;b.textContent=unack>99?'99+':unack;});
@@ -1374,14 +1497,17 @@ return '<div class="task-row tappable" data-task-idx="'+i+
 '<span class="when">'+esc(whenText(t.created_at))+'</span>'+
 statusTag(t.status)+'<span class="chev">›</span></div>';});
 document.getElementById('recent-tasks').innerHTML=rows.length?
-rows.join(''):'<p class="dim">暂无任务，点「开始任务」派第一单。</p>';
+rows.join(''):(d.tasks_state==='unavailable'?
+'<p class="dim">⚠️ 任务数据不可读（unavailable），不编造记录。</p>':
+'<p class="dim">暂无任务，点「开始任务」派第一单。</p>');
+renderBriefing(d);renderTemplates(d);
 document.getElementById('mine-status').innerHTML=table(['项','值'],[
 ['健康分',home.health_score==null?'-':home.health_score],
 ['健康状态',home.health_status||'unknown'],
-['今日完成任务',home.today_completed||0],
-['进行中任务',home.in_progress||0],
-['未确认告警',unack],
-['待审批',(d.approvals||{}).pending||0],
+['今日完成任务',home.today_completed==null?'-':home.today_completed],
+['进行中任务',home.in_progress==null?'-':home.in_progress],
+['未确认告警',unack==null?'-':unack],
+['待审批',(d.approvals||{}).pending==null?'-':(d.approvals||{}).pending],
 ['模型来源',(d.model||{}).source_label||'Mock（本地模型未启用）'],
 ['数据生成时间',d.generated_at||'-']].map(function(r){
 return '<tr><td>'+esc(r[0])+'</td><td>'+esc(r[1])+'</td></tr>';}));}
@@ -1396,11 +1522,11 @@ document.getElementById('generated').textContent='生成时间 '+d.generated_at;
 var health=d.health||{},alerts=d.alerts||{},ev=d.evaluation||{},
 tasks=(ev.tasks||{}),rate=tasks.success_rate;
 var kpis=[['健康分 HEALTH',health.score==null?'-':health.score],
-['未确认告警 ALERTS',alerts.unacknowledged||0],
-['待审批 APPROVALS',(d.approvals||{}).pending||0],
+['未确认告警 ALERTS',alerts.unacknowledged==null?'-':alerts.unacknowledged],
+['待审批 APPROVALS',(d.approvals||{}).pending==null?'-':(d.approvals||{}).pending],
 ['任务成功率 SUCCESS',rate==null?'-':Math.round(rate*100)+'%'],
-['长期记忆 MEMORY',(d.memory||{}).count||0],
-['自主目标 GOALS',(d.goals||[]).length],
+['长期记忆 MEMORY',(d.memory||{}).count==null?'-':(d.memory||{}).count],
+['自主目标 GOALS',d.goals_total==null?'-':d.goals_total],
 ['技能 SKILLS',((d.skills||{}).skills||[]).length],
 ['插件 PLUGINS',((d.plugins||{}).enabled_count||0)+'/'+
 (((d.plugins||{}).plugins||[]).length)]];
@@ -1499,7 +1625,7 @@ esc(r.request_id)+'" data-hash="'+esc(r.content_sha256||'')+
 '">⛔ 拒绝</button></div></div>';}).join('')
 :'<p class="dim">审批队列为空（批准仅作决定，执行仍由智能体工具一次性完成）</p>';
 }
-document.getElementById('tasks').innerHTML=table(
+document.getElementById('tasks').innerHTML=(d.tasks_state==='unavailable'?'<p class="dim">⚠️ 任务数据不可读（unavailable）。</p>':table(
 ['目标','路由','工具','状态','审计','时间',''],
 (d.tasks||[]).map(function(t,i){
 return '<tr><td>'+esc(String(t.goal||'').slice(0,60))+
@@ -1508,18 +1634,23 @@ return '<tr><td>'+esc(String(t.goal||'').slice(0,60))+
 '</td><td>'+esc(t.verdict||'-')+'</td><td>'+
 esc(whenText(t.created_at))+
 '</td><td><button class="act" type="button" data-task-idx="'+i+
-'">详情</button></td></tr>';}));
-document.getElementById('goals').innerHTML=table(
+'">详情</button></td></tr>';})));
+document.getElementById('goals').innerHTML=
+(d.goals_state==='unavailable'?
+'<p class="dim">⚠️ 目标数据不可读（unavailable）。</p>':table(
 ['目标','状态','步数','审计','更新'],
 (d.goals||[]).map(function(g){
 return '<tr><td>'+esc(g.title)+'</td><td>'+esc(g.status)+
 '</td><td>'+esc(g.steps_used)+'/'+esc(g.max_steps)+'</td><td>'+
-esc(g.verdict||'-')+'</td><td>'+esc(g.updated_at)+'</td></tr>';}));
-document.getElementById('memory').innerHTML=table(['记忆','重要性','时间'],
+esc(g.verdict||'-')+'</td><td>'+esc(g.updated_at)+'</td></tr>';})));
+document.getElementById('memory').innerHTML=
+((d.memory||{}).state==='unavailable'?
+'<p class="dim">⚠️ 记忆数据不可读（unavailable）。</p>':
+table(['记忆','重要性','时间'],
 ((d.memory||{}).recent||[]).map(function(m){
 return '<tr><td>'+esc(String(m.content||'').slice(0,160))+
 '</td><td>'+esc(m.importance)+'</td><td>'+esc(m.created_at)+
-'</td></tr>';}));
+'</td></tr>';})));
 document.getElementById('skills').innerHTML=table(['技能','分类','版本','评分','状态','触发词'],
 (((d.skills||{}).skills)||[]).map(function(s){
 return '<tr><td>'+esc(s.title||s.name)+'</td><td>'+esc(s.category||'通用')+
@@ -1660,7 +1791,20 @@ var chip=ev.target.closest('[data-quick]');
 if(chip){showView('publish');
 document.getElementById('chat-text').value=
 chip.getAttribute('data-quick');
-sendChat(chip.getAttribute('data-quick'));}});
+sendChat(chip.getAttribute('data-quick'));}
+var tpl=ev.target.closest('[data-template-idx]');
+if(tpl&&lastOverview){
+var t=((lastOverview.templates||{}).templates||[])
+[Number(tpl.getAttribute('data-template-idx'))];
+if(t){var text=t.prompt_template||'';
+(t.params||[]).forEach(function(p){
+if(p.default!=null)text=text.split('{'+p.name+'}')
+.join(String(p.default));});
+var box=document.getElementById('chat-text');
+box.value=text;box.focus();
+document.getElementById('chat-state').textContent=
+'已填入模板「'+t.title+'」，改好参数后点发送'+
+(t.risk==='approval'?'（需审批）':'');}}});
 initFolding();syncAppearance();
 refresh();
 })();

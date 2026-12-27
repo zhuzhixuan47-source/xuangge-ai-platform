@@ -144,7 +144,7 @@ class ArchitectureMigrationTests(unittest.TestCase):
         text = (ROOT / "docs" / "MIGRATION_GUIDE.md").read_text(
             encoding="utf-8")
         for version in ("0.2", "0.3", "0.4", "0.5", "0.6", "0.7",
-                        "0.8", "0.9", "1.0"):
+                        "0.8", "0.9", "1.0", "1.1"):
             self.assertIn(version, text)
         for marker in ("升级前备份", "回滚",
                        "--allow-unsigned-legacy", "重新 enable",

@@ -398,17 +398,33 @@ class AgentTaskStore:
 
 
 def pending_approvals(data_dir: Path) -> dict:
-    """只读查看审批队列（不创建 DB、不做决定）。"""
+    """只读查看审批队列（不创建 DB、不做决定）。
+
+    R9 A-M1：pending 走 COUNT(*) 与 recent 列表（LIMIT 20）
+    分离，30 条不再只报 20，截断 truncated 明示；库损坏/
+    不可读 pending=None + error，绝不填 0 冒充队列为空。
+    """
     db_path = Path(data_dir) / "approvals.sqlite3"
     if not db_path.is_file():
-        return {"queue_exists": False, "pending": 0, "requests": []}
+        if db_path.exists() or db_path.is_symlink():
+            return {"queue_exists": True, "pending": None,
+                    "requests": [], "truncated": False,
+                    "error": "NotRegularFile"}
+        return {"queue_exists": False, "pending": 0,
+                "requests": [], "truncated": False}
     try:
         with closing(sqlite3.connect(
                 db_path.expanduser().resolve().as_uri() + "?mode=ro",
-                uri=True)) as db:
+                uri=True, timeout=2.0)) as db:
             db.row_factory = sqlite3.Row
             columns = {r[1] for r in db.execute(
                 "PRAGMA table_info(write_requests)")}
+            if not columns:
+                return {"queue_exists": False, "pending": 0,
+                        "requests": [], "truncated": False}
+            total = int(db.execute(
+                "SELECT COUNT(*) FROM write_requests "
+                "WHERE status='pending'").fetchone()[0])
             def col(name, expr):
                 return expr if name in columns else f"NULL AS {name}"
             rows = db.execute(
@@ -422,10 +438,12 @@ def pending_approvals(data_dir: Path) -> dict:
                 + " FROM write_requests WHERE status='pending' "
                 "ORDER BY created_at LIMIT 20").fetchall()
     except sqlite3.Error as exc:
-        return {"queue_exists": True, "pending": 0, "requests": [],
+        return {"queue_exists": True, "pending": None,
+                "requests": [], "truncated": False,
                 "error": type(exc).__name__}
-    return {"queue_exists": True, "pending": len(rows),
-            "requests": [dict(r) for r in rows]}
+    return {"queue_exists": True, "pending": total,
+            "requests": [dict(r) for r in rows],
+            "truncated": total > len(rows)}
 
 
 # ------------------------------------------------------------ 对话服务
@@ -888,12 +906,13 @@ class AgentChatService:
             ctx.last_status = reply.status
             ctx.last_summary = reply.summary
         try:
-            approvals = pending_approvals(self.data_dir)["pending"]
+            approvals = pending_approvals(
+                self.data_dir)["pending"] or 0
         except Exception:
             approvals = 0
         try:
             alerts = collect_alerts(
-                self.data_dir)["unacknowledged"]
+                self.data_dir)["unacknowledged"] or 0
         except Exception:
             alerts = 0
         suggestions = suggest_next_steps(
@@ -1565,6 +1584,8 @@ class AgentChatService:
             return (f"告警 {parts[1].strip()} 已确认。" if ok
                     else "未找到该未确认告警（可能已确认）。")
         data = collect_alerts(self.data_dir)
+        if data.get("state") == "unavailable":
+            return "告警中心：数据不可读（unavailable），不编造数字。"
         if not data["alerts"]:
             return "告警中心：暂无告警。✅"
         lines = [f"告警中心：未确认 {data['unacknowledged']} 条"
@@ -1681,7 +1702,10 @@ class AgentChatService:
         lines.append(f"记忆 {self.memory.count()} 条 · "
                      f"知识库 {self.knowledge.count()} 条 · "
                      f"任务历史 {self.tasks.count()} 条 · "
-                     f"待审批写请求 {approvals['pending']} 条")
+                     "待审批写请求 "
+                     + (f"{approvals['pending']} 条"
+                        if approvals["pending"] is not None
+                        else "数据不可读") + "")
         jobs = self.scheduler.list_jobs()
         enabled = [j for j in jobs if j.enabled]
         lines.append(f"定时任务 {len(jobs)} 个（启用 {len(enabled)}）"
@@ -1719,7 +1743,9 @@ class AgentChatService:
         if not approvals["requests"]:
             return "待审批写请求 0 条。"
         lines = [f"待审批写请求 {approvals['pending']} 条"
-                 "（决定请用 tools/approvals.py）："]
+                 + ("（仅显示最近 20 条）"
+                    if approvals.get("truncated") else "")
+                 + "（决定请用 tools/approvals.py）："]
         lines += [
             f"- {r['request_id']} {r['agent_id']} -> {r['path']} "
             f"过期 {r['expires_at']} {r['summary']}"

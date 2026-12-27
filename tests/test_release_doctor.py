@@ -121,7 +121,7 @@ class VersionConsistencyTests(unittest.TestCase):
     def test_version_unified_everywhere(self):
         version = xg_platform.__version__
         self.assertRegex(version, r"^\d+\.\d+\.\d+$")
-        self.assertEqual(version, "1.0.0")  # v1.0 正式版
+        self.assertEqual(version, "1.1.0")  # v1.1 正式版
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn(f'version = "{version}"', pyproject)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -170,7 +170,10 @@ class DoctorTests(unittest.TestCase):
                          "自动化规则链", "安全审计 R6",
                          "模拟盘实验室 paper_lab",
                          "安全审计 R7", "全平台整合演练",
-                         "文档完整性", "安全审计 R8"):
+                         "文档完整性", "安全审计 R8",
+                         "安全审计 R9",
+                         "日常实用化（模板/简报）",
+                         "本地模型实用化（体检/模板/用量）"):
             self.assertIn(expected, names)
         # 非 ok 项必须带修复建议
         for check in report["checks"]:

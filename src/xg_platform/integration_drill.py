@@ -989,8 +989,8 @@ def render_v1_launch_checklist_markdown(
         "# 轩哥AI智能体平台 · v1.0 上线清单（草案记录）",
         "",
         f"> 当前版本 {_escape_markdown(checklist.get('current_version'), 64)}"
-        "（正式版，2026-12-27 发布；Windows 复验 2353 passed、"
-        "9 skipped，整合验收 42/42 PASS）；"
+        "（正式版，2026-12-27 发布；Windows 复验 2427 passed、"
+        "9 skipped，整合验收 45/45 PASS）；"
         "本清单保留为发布草案记录，状态 draft_not_approved。",
         "> 本清单是草案，不构成上线批准：全部条目 pending、"
         "auto_execute=False；正式发布已由 Cameron 批准，"

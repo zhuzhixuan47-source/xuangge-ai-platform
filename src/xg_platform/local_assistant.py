@@ -85,8 +85,12 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|secret|"
     r"token|password|passwd|pwd|passphrase|authorization|"
     r"密码|口令|密钥|令牌|私钥|凭证)"
-    r"(\s*(?:[:=：]|是|为)\s*)"
+    r"(\s*(?:[:=：]|是|为|\bis\b|\bequals\b)\s*)"
+    r"(?:Basic|Digest|Bearer)?\s*"
     r"[\"']?[^\s,，。;；\"'）)\]]{1,200}")
+# Authorization: Basic/Digest <base64> 与裸 Basic/Digest 凭据（R9 B-M4）。
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(Basic|Digest)\s+[A-Za-z0-9._~+/=-]{4,}")
 _SECRET_ASSIGN_SPACE_RE = re.compile(
     r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|secret|"
     r"token|password|passwd|pwd|passphrase|密码|口令|密钥|令牌|"
@@ -109,6 +113,8 @@ def redact_secrets(text: str) -> str:
         lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
     text = _SECRET_ASSIGN_SPACE_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
+    text = _AUTH_SCHEME_RE.sub(
+        lambda m: f"{m.group(1)} {_REDACTED}", text)
     return text
 
 SOURCE_OLLAMA = "ollama_local"

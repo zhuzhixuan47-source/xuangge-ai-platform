@@ -38,6 +38,11 @@ _REQUIRED_PATHS = (
     ("config/agents.json", "智能体注册表"),
     ("tools/agent_chat.py", "对话入口"),
     ("tools/doctor.py", "一键自检入口"),
+    ("tools/daily.py", "日常实用化入口"),
+    ("tools/model.py", "本地模型入口"),
+    ("src/xg_platform/daily_utility.py", "日常实用化模块"),
+    ("src/xg_platform/local_model_utility.py",
+     "本地模型实用化模块"),
     ("docs/USER_MANUAL.md", "用户手册"),
     ("docs/ARCHITECTURE.md", "架构文档"),
     ("docs/API_REFERENCE.md", "API 参考"),
@@ -1280,6 +1285,65 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
         "docs/SECURITY_AUDIT_R8.md 缺失或结构/残余口径不完整",
         "从可移植包/GitHub 恢复 R8 报告；接真实能力前"
         "先处理对应残余。"))
+    # v1.1.0：安全审计 R9 报告记录（只核结构，未重跑审计）
+    from .acceptance import _r9_report_structured
+    audit_r9 = _read_text(
+        root / "docs" / "SECURITY_AUDIT_R9.md", root) or ""
+    safe9 = bool(audit_r9) and _r9_report_structured(audit_r9)
+    checks.append(_check(
+        "安全门", "安全审计 R9",
+        "ok" if safe9 else "warn",
+        "报告记录：高危 2/中危 14 已修复、45 例回归，残余如实"
+        "记录（doctor 只核报告结构，未重跑审计；未测真实 "
+        "Ollama 环境）" if safe9 else
+        "docs/SECURITY_AUDIT_R9.md 缺失或结构/残余口径不完整",
+        "从可移植包/GitHub 恢复 R9 报告；接真实能力前"
+        "先处理对应残余。"))
+    # v1.1.0：日常实用化（模板只渲染不派发、简报只读三态；
+    # 与验收独立步同探针，不写文件不联网）
+    try:
+        from .acceptance import daily_utility_probe
+        detail = daily_utility_probe(root, data_dir)
+        checks.append(_check(
+            "安全门", "日常实用化（模板/简报）", "ok", detail,
+            "运行 py tools\\daily.py templates 与 "
+            "py tools\\daily.py briefing 复查。"))
+    except Exception as exc:
+        # R9 C-M5：核验失败升 fail（自定义模板损坏等不再只 warn）。
+        checks.append(_check(
+            "安全门", "日常实用化（模板/简报）", "fail",
+            f"日常实用化核验失败 {type(exc).__name__}"
+            "（含自定义模板损坏检查）",
+            "运行 py tools\\daily.py templates 复查；"
+            "自定义模板损坏时修复 data/task_templates.json。"))
+    # v1.1.0：本地模型实用化（体检不自动安装/下载、模板 Mock
+    # 标注、用量只记元数据；探针不写文件不联网）
+    try:
+        from .local_model_utility import (
+            ModelUsageStore, local_model_utility_probe)
+        detail = local_model_utility_probe()
+        usage_path = data_dir / "local_model_usage.sqlite3"
+        if usage_path.is_file():
+            usage_stats = ModelUsageStore(
+                usage_path, read_only=True).stats()
+            detail += (f"；用量库只读检查 ok"
+                       f"（{usage_stats['total']} 条）")
+        else:
+            detail += "；用量库未初始化（尚无记录）"
+        detail += "；未测真实 Ollama 环境（默认不连回环）"
+        checks.append(_check(
+            "安全门", "本地模型实用化（体检/模板/用量）", "ok",
+            detail,
+            "运行 py tools\\model.py ollama-doctor 体检；"
+            "未装 Ollama 时按指引手动安装，平台不自动下载。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "本地模型实用化（体检/模板/用量）", "fail",
+            f"本地模型实用化核验失败 {type(exc).__name__}"
+            "（含用量库只读检查；未测真实 Ollama 环境）",
+            "运行 py tools\\model.py ollama-doctor 与 "
+            "py tools\\model.py ollama-usage 复查；"
+            "用量库损坏时先备份再处理，不要直接删库。"))
     checks.append(_check(
         "安全门", "生产 Listener/SCM", "ok",
         "doctor 未启动任何服务；生产 Listener/SCM 真实状态未实测"

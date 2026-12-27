@@ -1,6 +1,6 @@
 # 轩哥AI智能体平台 · v1.0 上线清单（草案记录）
 
-> 当前版本 1.0.0（正式版，2026-12-27 发布；Windows 复验 2353 passed、9 skipped，整合验收 42/42 PASS）；本清单保留为发布草案记录，状态 draft_not_approved。
+> 当前版本 1.1.0（正式版，2026-12-27 发布；Windows 复验 2427 passed、9 skipped，整合验收 45/45 PASS）；本清单保留为发布草案记录，状态 draft_not_approved。
 > 本清单是草案，不构成上线批准：全部条目 pending、auto_execute=False；正式发布已由 Cameron 批准，生产能力仍逐项单独批准。
 > 生产 Listener/SCM、真实远程模型、联邦互联、OKX 实盘各自仍须单独批准，v1.0 发布不自动开启任何一项。
 

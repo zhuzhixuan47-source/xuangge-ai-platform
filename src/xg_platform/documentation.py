@@ -14,7 +14,7 @@
   （防漂移；重新生成用 ``tools/docs_check.py generate-api``）；
   签名默认值一律渲染 ``=…``、docstring 转义脱敏，坏模块
   （不可解析/超限/编码错误/非普通文件）计入问题、绝不 fail-open；
-- 迁移指南覆盖 0.2→1.0 每个版本与备份/回滚/兼容口径；
+- 迁移指南覆盖 0.2→1.1 每个版本与备份/回滚/兼容口径；
 - README/CHANGELOG 非空且版本与 ``__version__`` 一致；文档含
   高置信密钥样式时只报文件:行号、不回显值。
 
@@ -48,9 +48,29 @@ REQUIRED_DOCS = (
     "docs/ARCHITECTURE.md", "docs/API_REFERENCE.md",
     "docs/MIGRATION_GUIDE.md",
 )
+# R9 C-H2：能力宣称静态映射——手册/README 宣称的 v1.1 能力
+# 必须有真实模块+CLI 入口且 API 参考含对应模块节，删模块
+# 重生成 API 后校验仍须红，不能全绿而 CLI 已崩。
+REQUIRED_MODULES = (
+    ("daily_utility", "tools/daily.py"),
+    ("local_model_utility", "tools/model.py"),
+)
+# 动态 choices 的静态映射（源码非字面量时由此核对，R9 C-M2）。
+_KNOWN_OPTION_CHOICES = {
+    ("model.py", "--template"): (
+        "summarize", "rewrite", "classify", "code-explain"),
+    ("daily.py", "--risk"): ("readonly", "approval"),
+}
+_BUILTIN_TEMPLATE_IDS = frozenset({
+    "morning_briefing", "project_inspection", "health_check",
+    "status_overview", "weekly_report", "structure_overview",
+    "code_search", "document_summary", "knowledge_search",
+    "goal_review", "queue_review", "approvals_review",
+    "backup_check", "report_generate",
+})
 _LINK_DOCS = REQUIRED_DOCS
 _MIGRATION_VERSIONS = ("0.2", "0.3", "0.4", "0.5", "0.6", "0.7",
-                       "0.8", "0.9", "1.0")
+                       "0.8", "0.9", "1.0", "1.1")
 _MAX_DOC_BYTES = 4 * 1024 * 1024
 _MAX_LINK_TARGET = 2048
 _MAX_LINK_TEXT = 2048
@@ -137,9 +157,29 @@ def _strip_invisible(text: str) -> str:
         for ch in text)
 
 
+_GENERIC_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|api[_-]?key|secret|token|"
+    r"authorization)(\s*(?:[:=：]|\bis\b|是|为)\s*)"
+    r"(?:Basic|Digest|Bearer)?\s*"
+    r"(?!str\b|bytes\b|int\b|bool\b|float\b|dict\b|list\b"
+    r"|None\b|…|\[已脱敏\])"
+    r"[^\s,;，；\]\)]{1,200}")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(Basic|Digest)\s+[A-Za-z0-9._~+/=-]{4,}")
+
+
 def _redact_secrets(text: str) -> str:
+    """高置信形态 + 通用赋值形态脱敏（R9 C-M4）。
+
+    ``password is …``/``api_key=…``/``Authorization: Basic …``
+    等低熵密钥不原样抄入生成文档。
+    """
     for _kind, pattern in _SECRET_PATTERNS:
         text = pattern.sub("[已脱敏]", text)
+    text = _GENERIC_SECRET_ASSIGN_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}[已脱敏]", text)
+    text = _AUTH_SCHEME_RE.sub(
+        lambda m: f"{m.group(1)} [已脱敏]", text)
     return text
 
 
@@ -407,7 +447,7 @@ def _tool_declarations(path: Path, root: Path | None = None,
     """
     result: dict = {"options": set(), "short_options": set(),
                     "subcommands": set(), "takes_value": {},
-                    "diag": None}
+                    "option_choices": {}, "diag": None}
     text, diag, size = _read_diag(path, root)
     if budget is not None:
         budget.charge(size)
@@ -436,10 +476,22 @@ def _tool_declarations(path: Path, root: Path | None = None,
             nargs = keywords.get("nargs")
             if isinstance(nargs, ast.Constant) and nargs.value == 0:
                 takes_value = False
+            choices_node = keywords.get("choices")
+            literal_choices = None
+            if isinstance(choices_node, (ast.List, ast.Tuple)) \
+                    and choices_node.elts and all(
+                        isinstance(e, ast.Constant)
+                        and isinstance(e.value, str)
+                        for e in choices_node.elts):
+                literal_choices = tuple(
+                    e.value for e in choices_node.elts)
             for value in literals:
                 if value.startswith("--"):
                     result["options"].add(value)
                     result["takes_value"][value] = takes_value
+                    if literal_choices:
+                        result["option_choices"][value] = \
+                            literal_choices
                 elif re.fullmatch(r"-[A-Za-z]", value):
                     result["short_options"].add(value[1])
                     result["takes_value"][value] = takes_value
@@ -493,8 +545,14 @@ def _first_positional(tokens: list[str],
 
 
 def validate_manual_examples(root: Path, manual: str,
-                             _budget: _Budget | None = None) -> dict:
-    """手册命令/示例全验证：覆盖、存在、长/短选项、子命令。"""
+                             _budget: _Budget | None = None,
+                             *, check_coverage: bool = True) -> dict:
+    """手册命令/示例全验证：覆盖、存在、长/短选项、子命令、
+    选项 choices 值与模板 id（R9 C-M2）。
+
+    ``check_coverage=False`` 供 quickstart catalog 复用同一
+    参数层校验（catalog 是速查子集，不要求覆盖全部工具）。
+    """
     root = Path(root)
     budget = _budget if _budget is not None else _Budget()
     problems: list[str] = []
@@ -511,13 +569,15 @@ def validate_manual_examples(root: Path, manual: str,
     if len(examples) >= _MAX_EXAMPLES:
         problems.append(f"手册示例数达到上限 {_MAX_EXAMPLES}，拒绝全量校验")
     documented = {e["tool"] for e in examples}
-    for tool in all_tools:
-        if tool not in documented:
-            problems.append(f"手册未覆盖工具 tools\\{tool}")
+    if check_coverage:
+        for tool in all_tools:
+            if tool not in documented:
+                problems.append(f"手册未覆盖工具 tools\\{tool}")
     declarations: dict[str, dict] = {}
     options_checked = 0
     short_options_checked = 0
     subcommands_checked = 0
+    choices_checked = 0
     for example in examples:
         tool = example["tool"]
         if tool not in all_tools:
@@ -545,6 +605,47 @@ def validate_manual_examples(root: Path, manual: str,
             if short != "h" and short not in declared["short_options"]:
                 problems.append(
                     f"手册示例短选项不存在 tools\\{tool} -{short}")
+        # R9 C-M2：选项 choices 值校验（字面量声明 + 静态映射）。
+        tokens = example["tokens"]
+        for index, token in enumerate(tokens):
+            if not token.startswith("--"):
+                continue
+            name, eq, inline = token.partition("=")
+            name = name.split("|")[0]
+            choices = declared["option_choices"].get(name) \
+                or _KNOWN_OPTION_CHOICES.get((tool, name))
+            if not choices:
+                continue
+            if eq:
+                value = inline
+            elif index + 1 < len(tokens) \
+                    and not tokens[index + 1].startswith("-"):
+                value = tokens[index + 1]
+            else:
+                continue
+            for alternative in value.strip("[]()").split("|"):
+                alternative = alternative.strip("[]()\"'")
+                if not alternative or any(
+                        mark in alternative
+                        for mark in ("<", ">", "{", "}", "$", "…")):
+                    continue
+                choices_checked += 1
+                if alternative not in choices:
+                    problems.append(
+                        f"手册示例选项值不存在 tools\\{tool} "
+                        f"{name} {alternative}")
+        # daily.py template <id> 须为内置模板 id。
+        if tool == "daily.py" and len(tokens) >= 2 \
+                and tokens[0] == "template":
+            template_id = tokens[1].strip("[]()\"'")
+            if template_id and not any(
+                    mark in template_id
+                    for mark in ("<", ">", "{", "}", "$", "…", "|")):
+                choices_checked += 1
+                if template_id not in _BUILTIN_TEMPLATE_IDS:
+                    problems.append(
+                        "手册示例模板 id 不存在 tools\\daily.py "
+                        f"template {template_id}")
         if tool in _FREE_FORM_TOOLS or not example["tokens"]:
             continue
         first, following = _first_positional(
@@ -576,14 +677,93 @@ def validate_manual_examples(root: Path, manual: str,
             "examples_checked": len(examples),
             "options_checked": options_checked,
             "short_options_checked": short_options_checked,
-            "subcommands_checked": subcommands_checked}
+            "subcommands_checked": subcommands_checked,
+            "choices_checked": choices_checked}
+
+
+def _quickstart_catalog_commands(
+        root: Path, budget: _Budget) -> list[str] | None:
+    """AST 静态解析 quickstart COMMAND_CATALOG（不执行代码）。"""
+    text, diag, size = _read_diag(
+        root / "tools" / "quickstart.py", root)
+    budget.charge(size)
+    if diag is not None or not text:
+        return None
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    for node in tree.body:
+        target = value = None
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) \
+                and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        if not (isinstance(target, ast.Name)
+                and target.id == "COMMAND_CATALOG"
+                and value is not None):
+            continue
+        try:
+            catalog = ast.literal_eval(value)
+            commands = []
+            for _group, items in catalog:
+                for command, _desc in items:
+                    if not isinstance(command, str):
+                        return None
+                    commands.append(command)
+            return commands
+        except (TypeError, ValueError, SyntaxError,
+                RecursionError):
+            return None
+    return None
+
+
+def validate_catalog_commands(
+        root: Path,
+        _budget: _Budget | None = None) -> dict:
+    """quickstart catalog 参数层校验（R9 C-M2）。
+
+    catalog 每条命令复用手册示例校验（工具存在、长/短选项、
+    子命令、choices），``--bogus-opt`` 不再全绿。
+    """
+    root = Path(root)
+    budget = _budget if _budget is not None else _Budget()
+    commands = _quickstart_catalog_commands(root, budget)
+    if commands is None:
+        return {"ok": False,
+                "problems": ["tools/quickstart.py "
+                             "COMMAND_CATALOG 缺失或不可静态解析"],
+                "commands_checked": 0}
+    pseudo_manual = "\n".join(
+        f"`{command}`" for command in commands)
+    result = validate_manual_examples(
+        root, pseudo_manual, budget, check_coverage=False)
+    problems = [f"quickstart catalog：{problem}"
+                for problem in result["problems"]]
+    return {"ok": not problems, "problems": problems,
+            "commands_checked": len(commands),
+            "options_checked": result["options_checked"],
+            "subcommands_checked": result["subcommands_checked"],
+            "choices_checked": result["choices_checked"]}
+
+
+_REF_DEF_RE = re.compile(
+    r"^[ \t]{0,3}\[([^\]\n]{1,200})\]:[ \t]*"
+    r"(?:<([^>\n]{1,2048})>|(\S{1,2048}))", re.M)
+_HREF_RE = re.compile(
+    r"(?i)<(?:a|img|link)\b[^>]{0,512}?\b(?:href|src)\s*=\s*"
+    r"(?:\"([^\"]{0,2048})\"|'([^']{0,2048})'"
+    r"|([^\s>]{1,2048}))")
 
 
 def _extract_links(text: str) -> tuple[list[str], int, bool]:
-    """线性扫描提取 Markdown 链接目标（无回溯正则，防 ReDoS）。
+    """线性扫描提取链接目标（无回溯正则，防 ReDoS）。
 
-    链接文本/目标各限 2048 字符、每文档链接数有上限；超长目标
-    计 invalid 并跳过该区间，保证整体线性。返回
+    覆盖内联 ``[text](target)``、参考式定义
+    ``[label]: target`` 与 HTML ``<a href>``/``<img src>``
+    （R9 C-M3），三者同围栏校验。链接文本/目标各限 2048
+    字符、每文档链接数有上限。返回
     (目标列表, 超长/无效计数, 是否因数量上限截断)。
     """
     links: list[str] = []
@@ -592,7 +772,7 @@ def _extract_links(text: str) -> tuple[list[str], int, bool]:
     while len(links) < _MAX_LINKS_PER_DOC:
         index = text.find("](", pos)
         if index == -1:
-            return links, invalid, False
+            break
         open_bracket = text.rfind(
             "[", max(0, index - _MAX_LINK_TEXT), index)
         if open_bracket == -1:
@@ -615,8 +795,28 @@ def _extract_links(text: str) -> tuple[list[str], int, bool]:
         else:
             links.append(target)
         pos = end + 1
-    return links, invalid, text.find("](", pos) != -1
-
+    truncated = text.find("](", pos) != -1 \
+        and len(links) >= _MAX_LINKS_PER_DOC
+    # 参考式定义（脚注 [^x]: 不是链接，跳过）。
+    for match in _REF_DEF_RE.finditer(text):
+        if len(links) >= _MAX_LINKS_PER_DOC:
+            truncated = True
+            break
+        if match.group(1).startswith("^"):
+            continue
+        links.append(match.group(2) or match.group(3) or "")
+    # HTML href/src。
+    for match in _HREF_RE.finditer(text):
+        if len(links) >= _MAX_LINKS_PER_DOC:
+            truncated = True
+            break
+        target = next(
+            (g for g in match.groups() if g is not None), "")
+        if len(target) > _MAX_LINK_TARGET:
+            invalid += 1
+        else:
+            links.append(target)
+    return links, invalid, truncated
 
 def _heading_slugs(text: str) -> set[str]:
     """GitHub 风格标题锚点集合（含显式 {#id}）。"""
@@ -882,6 +1082,13 @@ def _generate_api_reference(
     if diag is None and not modules:
         problems.append({"module": "", "kind": "no_modules",
                          "detail": "src/xg_platform 无公开模块"})
+    present_stems = {path.stem for path in modules}
+    for module_name, _tool in REQUIRED_MODULES:
+        if diag is None and module_name not in present_stems:
+            problems.append({
+                "module": module_name, "kind": "missing",
+                "detail": f"必需模块 xg_platform.{module_name} "
+                          "缺失（能力宣称无实现，R9 C-H2）"})
     lines = [
         "# 轩哥AI智能体平台 · API 参考（自动生成）",
         "",
@@ -1012,6 +1219,17 @@ def write_api_reference(root: Path | None = None) -> dict:
     if not root.is_dir():
         raise ValueError("项目根不存在或非目录，拒绝生成 API 参考")
     content, problems = _generate_api_reference(root)
+    # R9 C-M4：生成后扫描，命中密钥形态拒绝落盘。
+    secret_hits = _secret_scan("API_REFERENCE（生成）", content)
+    generic_hits = [
+        match.group(0)[:40]
+        for match in _GENERIC_SECRET_ASSIGN_RE.finditer(content)
+        if "已脱敏" not in match.group(0)]
+    if secret_hits or generic_hits:
+        raise ValueError(
+            "API 参考生成内容命中密钥形态，拒绝落盘："
+            + "；".join(_clean_problem(hit)
+                        for hit in secret_hits[:3]))
     fatal = [p for p in problems if p["kind"] in (
         "missing", "no_modules", "symlink", "non_regular",
         "outside", "unreadable") and not p["module"]]
@@ -1110,6 +1328,29 @@ def check_documentation(root: Path | None = None) -> dict:
     manual_result = validate_manual_examples(
         root, texts.get("docs/USER_MANUAL.md", ""), budget)
     problems += manual_result["problems"]
+    catalog_result = validate_catalog_commands(root, budget)
+    problems += catalog_result["problems"]
+    # R9 C-H2：必需模块/CLI 入口存在 + API 参考含模块节。
+    api_text_for_modules = texts.get("docs/API_REFERENCE.md", "")
+    for module_name, tool_relative in REQUIRED_MODULES:
+        module_path = root / "src" / "xg_platform" \
+            / f"{module_name}.py"
+        module_diag = _component_diag(root, module_path)
+        if module_diag is not None:
+            problems.append(
+                f"必需模块 src/xg_platform/{module_name}.py "
+                f"{_DIAG_MESSAGES.get(module_diag, module_diag)}"
+                "（能力宣称无实现）")
+        tool_diag = _component_diag(root, root / tool_relative)
+        if tool_diag is not None:
+            problems.append(
+                f"必需工具 {tool_relative} "
+                f"{_DIAG_MESSAGES.get(tool_diag, tool_diag)}")
+        if f"## xg_platform.{module_name}" \
+                not in api_text_for_modules:
+            problems.append(
+                f"API_REFERENCE 缺必需模块节 "
+                f"xg_platform.{module_name}")
     if manual_result["problems_truncated"]:
         problems.append(
             f"手册问题共 {manual_result['problems_total']} 条，"
@@ -1155,7 +1396,8 @@ def check_documentation(root: Path | None = None) -> dict:
     return {"ok": total == 0, "problems": shown,
             "problems_total": total,
             "problems_truncated": total > len(shown),
-            "manual": manual_result, "api_fresh": api_fresh,
+            "manual": manual_result,
+            "catalog": catalog_result, "api_fresh": api_fresh,
             "api_problems": [
                 {"module": _clean_problem(p["module"], 120),
                  "kind": p["kind"],

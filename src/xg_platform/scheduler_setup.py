@@ -297,11 +297,15 @@ def collect_scheduler_health(
              "heartbeat_count": 0}
     db_path = Path(data_dir) / "agent_state.sqlite3"
     if not db_path.is_file():
+        if db_path.exists() or db_path.is_symlink():
+            return empty | {"error": "NotRegularFile",
+                            "status": "unavailable"}
         return empty
     try:
         with closing(sqlite3.connect(
                 Path(db_path).expanduser().resolve()
-                    .as_uri() + "?mode=ro", uri=True)) as db:
+                    .as_uri() + "?mode=ro", uri=True,
+                timeout=2.0)) as db:
             db.row_factory = sqlite3.Row
             tables = {r[0] for r in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -336,7 +340,9 @@ def collect_scheduler_health(
                 "SELECT COUNT(*) FROM scheduler_heartbeats"
             ).fetchone()[0]
     except (sqlite3.Error, IndexError, KeyError) as exc:
-        return empty | {"error": type(exc).__name__}
+        # R9 A-M1：不可读明示 unavailable，不伪装 never/未挂载。
+        return empty | {"error": type(exc).__name__,
+                        "status": "unavailable"}
     if row is None:
         return empty | {"available": True}
     last = _parse_stamp(row["at"])

@@ -1,6 +1,6 @@
 # 轩哥AI智能体平台 · 架构文档
 
-> 当前版本 1.0.0（正式版，2026-12-27 发布；Windows 复验 2353 passed、9 skipped，验收 42/42）。本地优先、零成本、离线默认运行。
+> 当前版本 1.1.0（正式版，2026-12-27 发布；Windows 复验 2427 passed、9 skipped，验收 45/45）。本地优先、零成本、离线默认运行。
 > 使用说明见 [USER_MANUAL.md](USER_MANUAL.md)，公开接口见
 > [API_REFERENCE.md](API_REFERENCE.md)，版本升级见
 > [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md)。

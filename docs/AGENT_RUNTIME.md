@@ -493,3 +493,30 @@
 - Cameron 批准正式发布并推 GitHub（「你看着办」，2026-12-27）。v0.6–v1.0 已于 2026-12-27 12:35 同步到 Cameron 电脑并 Windows 复验通过：全量 2353 passed、9 skipped，整合验收 42/42 PASS。
 - 文档去「候选」标注：README/CHANGELOG/架构/迁移指南/上线清单/用户手册/API 参考与 acceptance/doctor/integration_drill 措辞统一为 1.0.0 正式版（2026-12-27 发布），测试断言同步；历史轮次记录与审计报告 R5–R8 的当时口径保留为历史记录，验收探针详情更新为 Windows 已复验。
 - 安全门不变：生产 Listener/SCM、真实远程模型/API key、联邦互联、OKX 实盘仍未开启，各自须 Cameron 单独批准；v1.0 发布不自动开启任何一项。
+
+## v1.1 第一轮：日常实用化（2026-12-27，零成本、离线）
+- 新增 `daily_utility` 模块 + CLI `tools/daily.py templates|template|template-add|template-remove|briefing [--json]`（UTF-8，参数非法退出码 2）。快捷任务模板库：内置 14 个常用模板（晨间简报/巡检/健康/状态/周报/结构/代码搜索/文档摘要/知识检索/目标/队列/审批/备份/报告）+ 自定义模板（`data/task_templates.json`，显式添加/删除、原子写、数量/大小有界、拒符号链接、内置不可删不可冒充）；一键参数化渲染只生成任务文本+路由预览（复用 route_task 只读分类），`dispatch_ready` 恒 False 永不派发，参数严格校验（类型/范围/选项/长度/控制双向字符/路径穿越与密钥类路径/未知缺必填 fail-closed），报告/写意图标 requires_approval，执行仍走对话入口安全门。
+- 晨间简报生成器：离线只读聚合健康/告警/待审批/队列/自主目标/今日昨日任务/调度心跳+确定性今日建议，结构化数据+Markdown（用户文本转义防注入），`--save` 显式落盘 `data/reports/morning-briefing-<日期>.md`（拒链接、原子写）；数据源三态诚实标注 ok/uninitialized（尚无记录，空状态明说暂无）/unavailable（损坏不可读，数值 None 不编造）；不确认告警、不做审批、不推进队列/目标。
+- 控制台首页数据真实化复核：collect_overview 新增 briefing/templates 与 tasks/goals/memory 状态三态；今日完成/进行中/长期记忆数据源 unavailable 时给 None（页面显示 `-`，不再伪装 0），uninitialized 给 0 并标注；最近任务/工作台任务/目标/记忆空状态区分「暂无」与「不可读」，KPI/我的页同口径；首页新增晨间简报卡，发布任务页新增快捷模板列表（点选填入对话框不自动发送，必填参数留占位待改）。
+- 集成同步：验收控制台聚合步并入 daily_utility 探针（保持 42 项，模板不派发/路径穿越拒绝/报告需审批/简报三态），REQUIRED_TOOLS 扩至 38；doctor 新增「日常实用化（模板/简报）」检查；手册新增日常实用化节+速查表、quickstart 命令目录、README 能力清单、CHANGELOG 未发布条目、API 参考重新生成（docs_check 38/38 工具、214 示例通过）。版本保持 1.0.0（v1.1 开发中，收官再升版）。不启动 Listener/SCM、不发真实请求、不接真实模型/key/实盘。
+- 新增测试 14 例（模板目录/渲染/参数拒绝/报告需审批/自定义生命周期/损坏与冒充 fail-closed、简报真实聚合/空状态/损坏库 unavailable、首页三态与损坏库 None、CLI templates/template/briefing/非法退出码 2，subprocess encoding=utf-8、sqlite closing）。Linux 全量 2367 tests（基线 2353+14，failures=6/errors=99/skipped=10 既有 Windows 依赖区口径，零新增相关失败；中途一例页面 `src=` 字面量误触零外部资源断言已改名修复），compileall/docs_check 通过。
+
+## v1.1 第二轮：本地模型实用化（Ollama 零成本，2026-12-27）
+- 新增 `local_model_utility` 模块 + `tools/model.py` 新子命令 `ollama-doctor|ollama-template|ollama-usage|ollama-feedback`（UTF-8，未就绪/降级退出码 3、参数非法 2）。一键体检：PATH 检测 ollama 程序（不执行它）、回环端点核对、显式 `--enable-local` 才探测连通与模型是否拉取；未装/未启动/未拉模型给明确手动指引（自行 ollama.com 安装、手动 `ollama pull`），绝不自动安装、不下载、不发远程请求，默认连回环也不连。
+- 任务模板四件套（摘要/改写/分类/代码解释）：默认 Mock 确定性降级标注来源（改写 Mock 诚实返回原文、分类关键词打分、代码解释 AST 静态解析不执行代码），显式启用才连本机回环、失败回退 Mock，输入定界+脱敏、输出脱敏限长，分类结果须落在候选标签内否则回退，模型输出永不构成授权。
+- 用量与质量反馈：`ModelUsageStore` 本地 SQLite（`data/local_model_usage.sqlite3`）只记元数据（模板/来源/模型/降级/字数/耗时）不存原文，`ollama-usage` 统计次数/降级率/平均耗时/平均分（空库诚实报零），`ollama-feedback` 1–5 分+有界脱敏备注，拒符号链接库路径。
+- 集成同步：验收 Ollama 步并入实用化探针（保持 42 项），doctor 新增「本地模型实用化（体检/模板/用量）」检查；手册模型节+速查表、quickstart 命令目录、README 能力清单、CHANGELOG 未发布条目、API 参考重新生成（docs_check 38/38 工具、222 示例通过）。版本保持 1.0.0（v1.1 开发中）。
+- 新增测试 15 例（体检五态与指引/默认零连接、模板 Mock 四件与真模型假 transport/标签越界回退/失败回退/参数拒绝、用量反馈统计与原文不入库/备注脱敏、CLI doctor/template/usage/feedback 退出码，subprocess encoding=utf-8、sqlite closing）。Linux 全量 2382 tests（基线 2367+15，failures=6/errors=99/skipped=10 既有 Windows 依赖区口径，零新增相关失败），compileall/docs_check 通过。不启动 Listener/SCM、不发真实远程请求、不接真实 key/实盘。
+
+## 安全审计 R9 修复轮（v1.1 实用化审计，2026-12-27，零成本、离线）
+- 三路独立只读审计 daily_utility/local_model_utility/集成面，报告 `docs/SECURITY_AUDIT_R9.md`。高危 2（探针只测子集、docs 能力宣称零校验）、中危 14（A6+B4+C4）、低危多项，全部 fail-closed 修复，新增回归 45 例（test_security_audit_r9_a 17 / b 17 / c 11）。
+- A 路：简报假零/少报修（告警/审批 COUNT(*) 与 recent 分离、截断明示、不可读 None+unavailable、调度 unavailable、控制台 KPI 同口径）；聚合层密钥/路径脱敏+落盘再扫；Markdown 全插值转义+ANSI 剥离+CLI sanitize；模板单遍渲染+参数禁花括号/URL/指令前缀+非只读路由标需审批；路径组件级黑名单（隐藏/密钥 token/后缀/ADS/保留名）；模板文件 stat 限长读+深嵌套转 DailyUtilityError；链接 DB/data_dir 拒绝、tmp 唯一名、status 归并封顶、ro timeout、description 同口径。
+- B 路：Mock code-explain MemoryError/RecursionError 转解析失败；标签/语气先脱敏进定界 JSON、分类回显脱敏；用量库父链拒链接+表结构指纹+stats mode=ro 不写盘+CLI sqlite 错误退出码 2；redact 补 password is/Authorization Basic/Digest；超长参数先限长、记录失败不吞回复、体检 ready 三齐口径、未分类标注。
+- C 路：探针种子库简报数字对账+内置精确 14+custom_error+四模板各一例+用量原文不入库（措辞与实测一致、明示未测真实 Ollama）；documentation REQUIRED_MODULES 能力宣称校验+catalog 参数层复用+choices/模板 id 校验+参考式链接/href 围栏+API 生成脱敏扫描拒绝落盘；doctor 两新检查升 fail+必需路径/自定义模板/用量库只读检查，验收 doctor warn 进 caveats；KPI goals 真总数、模板失败前端诚实。
+- 集成同步：验收 R8/R9 报告口径合并步（保持 42 项）、check_docs R9 结构校验、doctor R9 报告检查；README/手册/CHANGELOG 同步，API 参考重新生成，docs_check 通过（38/38 工具、222 示例）。版本保持 1.0.0（v1.1 开发中），GitHub 不推（待推清单含 v1.1 前两轮+本轮）。不启动 Listener/SCM、不发真实请求、不接真实 key/实盘。
+- Linux 全量 2427 tests（基线 2382+45，failures=6/errors=99/skipped=10 既有 Windows 依赖区口径，零新增相关失败），compileall 通过。Windows 全量 2427 tests OK（skipped=9），验收 PASS 42/FAIL 0（2026-12-27 复验，23 文件 hash 逐个一致）。
+
+## v1.1.0 收官（2026-12-27，零成本）
+- 版本统一 1.1.0（`__version__` 唯一版本源，pyproject/README/CHANGELOG/架构/迁移指南/上线清单/控制台页脚/doctor/发布包同口径）；README/CHANGELOG 基线 2427 tests，Windows 复验如实标注。历史轮次与审计报告当时口径保留。
+- 整合验收 42→45 项：R8 恢复独立成步，新增只读检查「日常实用化（模板/简报）」（模板只渲染不派发、简报种子库数字对账、三态诚实）、「本地模型实用化（体检/模板/用量）」（默认不连回环、Mock 标注、未测真实 Ollama）、「安全审计 R9 口径」（高危 2/中危 14、45 例回归，只核报告结构未重跑审计）；结论行更新 v1.1 正式版。doctor 同步三项检查（日常/本地模型核验失败记 fail，R9 只核报告结构），手册共 45 项，迁移指南补 1.1 章节且文档校验迁移覆盖扩至 1.1，API 参考重新生成。
+- Linux 全量 2427 tests（failures=6/errors=99/skipped=10 既有 Windows 依赖区口径，零新增相关失败），compileall/docs_check 通过。不启动 Listener/SCM、不发真实请求、不接真实模型/key/实盘；GitHub 待 Cameron 批准后推送（manifest 已备）。

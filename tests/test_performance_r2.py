@@ -244,34 +244,33 @@ class FaultInjectionTests(unittest.TestCase):
     def test_killed_process_mid_append_chain_still_verifies(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "federation_audit.sqlite3"
+            ready_path = Path(tmp) / "first_row_ready.txt"
             script = (
                 "import sys; sys.path.insert(0, %r)\n"
                 "from xg_platform.federation import FederationAuditLog\n"
                 "log = FederationAuditLog(%r)\n"
+                "log.record('share_evaluated', decision='denied',"
+                " detail='reason_code=first')\n"
+                "open(%r, 'w').write('ready')\n"
                 "for i in range(100000):\n"
                 "    log.record('share_evaluated', decision='denied',"
                 " detail=f'reason_code=k{i}')\n"
-                % (str(ROOT / "src"), str(db_path)))
+                % (str(ROOT / "src"), str(db_path),
+                   str(ready_path)))
             proc = subprocess.Popen(
                 [sys.executable, "-c", script],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 # 等首行真正落盘再杀：全量负载下子进程启动慢，
                 # 只看文件存在会在 rows=0 时误杀（时序假失败）。
-                deadline = time.time() + 60
+                # 首行落盘后子进程写哨兵文件（WAL 下只读连接
+                # 可能看不到未 checkpoint 的行，轮询行数不可靠）。
+                deadline = time.time() + 120
                 while time.time() < deadline:
-                    if db_path.is_file():
-                        try:
-                            with closing(sqlite3.connect(
-                                    f"file:{db_path}?mode=ro",
-                                    uri=True)) as db:
-                                count = db.execute(
-                                    "SELECT COUNT(*) FROM "
-                                    "federation_audit").fetchone()[0]
-                            if count > 0:
-                                break
-                        except sqlite3.Error:
-                            pass
+                    if ready_path.is_file():
+                        break
+                    if proc.poll() is not None:
+                        break
                     time.sleep(0.05)
                 time.sleep(0.5)
             finally:

@@ -1,7 +1,7 @@
 # 轩哥 AI 智能体平台
 
-> 当前版本：1.0.0（正式版，2026-12-27 发布；本地优先、零成本离线运行）
-> 测试基线：2353 tests（Windows 全量复验 2026-12-27：2353 passed、9 skipped；整合验收 42/42 PASS）
+> 当前版本：1.1.0（正式版，2026-12-27 发布；本地优先、零成本离线运行）
+> 测试基线：2427 tests（Windows 全量复验 2026-12-27：2427 passed、9 skipped；整合验收 45/45 PASS）
 > 变更记录：[CHANGELOG.md](CHANGELOG.md)；发布前检查：[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)
 > 新手入口：`py tools\quickstart.py` 一键体检+演示；完整说明见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 > 架构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；API 参考：[docs/API_REFERENCE.md](docs/API_REFERENCE.md)；迁移/升级：[docs/MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md)
@@ -63,6 +63,19 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
   安全审计 R1 与模糊测试。
 - **界面**：科技感仪表盘（静态 HTML）与本地 Web 控制台
   （仅 127.0.0.1、token 鉴权、CSRF 防护、受控操作不绕安全门）。
+- **本地模型实用化（v1.1）**：Ollama 一键体检
+  （`py tools\model.py ollama-doctor`，检测安装/回环连通/模型，
+  未装只给手动指引、绝不自动安装或下载）、任务模板
+  （摘要/改写/分类/代码解释，默认 Mock 标注来源，显式
+  `--enable-local` 才连本机回环）、用量与质量反馈统计
+  （本地 SQLite 只记元数据不记原文）。
+- **日常实用化（v1.1）**：快捷任务模板库（内置 14 个+
+  自定义，一键参数化只渲染不派发，执行走对话入口安全门；
+  `py tools\daily.py templates|template|briefing`）、晨间简报
+  （健康/告警/待审批/队列/目标/任务/调度离线只读聚合，
+  Markdown+控制台首页简报卡）、控制台首页数据真实化复核
+  （数据源三态 ok/uninitialized/unavailable，不可读显示
+  `-` 不编造 0/示例数据）。
 - **Guardian 安全底座**：授权/握手/分发离线契约、故障矩阵、
   crash/restart/UNKNOWN 对账（未知绝不重放）、H2-D 隔离真实 Windows
   验收 10 PASS / 8 NOT TESTED；生产 Listener/SCM 未启动。
@@ -176,6 +189,11 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 - **安全审计 R8（v1.0 终审）**：三路独立只读审计整合演练/
   文档校验/全平台残余，高危 7/中危 22/低危多项全部 fail-closed
   修复并配 69 例回归；残余见 `docs/SECURITY_AUDIT_R8.md`。
+- **安全审计 R9（v1.1 实用化）**：三路独立只读审计日常/
+  本地模型实用化与集成面，高危 2/中危 14/低危多项全部
+  fail-closed 修复并配 45 例回归（探针种子对账/四模板实测、
+  简报假零与脱敏、用量库围栏、docs 能力宣称校验）；
+  残余见 `docs/SECURITY_AUDIT_R9.md`。
 - **交易铺路（模拟）**：OKX 只读连接器骨架（GET 白名单、传输禁用、
   无 key）、纸面交易、多策略回测与策略实验室（参数网格、样本外
   过拟合检测、评分卡、逐根回放落表、风控报告）；无实盘，
@@ -198,7 +216,7 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 - 交易分阶段：只读 → 模拟 → 小额实盘（明确批准+风险限额+熔断开关），
   永不开启提币权限；回测不构成投资建议。
 - 结果未知（崩溃/中断）标记待审计，绝不自动重放。
-- 已知残余风险见 `docs/SECURITY_AUDIT_R8.md`、`docs/SECURITY_AUDIT_R7.md`、`docs/SECURITY_AUDIT_R6.md`、`docs/SECURITY_AUDIT_R5.md`、
+- 已知残余风险见 `docs/SECURITY_AUDIT_R9.md`、`docs/SECURITY_AUDIT_R8.md`、`docs/SECURITY_AUDIT_R7.md`、`docs/SECURITY_AUDIT_R6.md`、`docs/SECURITY_AUDIT_R5.md`、
   `docs/PRODUCTION_READINESS.md` 与 `docs/PERFORMANCE_R2.md`；
   接真实模型/联邦传输/开启沙箱/网页抓取/实盘前须处理对应项。
 
@@ -209,8 +227,8 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 - `docs/SECURITY_AUDIT_R1.md` / `docs/SECURITY_AUDIT_R2.md` /
   `docs/SECURITY_AUDIT_R3.md` / `docs/SECURITY_AUDIT_R4.md` /
   `docs/SECURITY_AUDIT_R5.md` / `docs/SECURITY_AUDIT_R6.md` /
-  `docs/SECURITY_AUDIT_R7.md` /
-  `docs/SECURITY_AUDIT_R8.md`：安全审计报告
+  `docs/SECURITY_AUDIT_R7.md` / `docs/SECURITY_AUDIT_R8.md` /
+  `docs/SECURITY_AUDIT_R9.md`：安全审计报告
 - `docs/PRODUCTION_READINESS.md`：生产上线清单/演练脚本/UNKNOWN 处置
 - `docs/PERFORMANCE_R1.md` / `docs/PERFORMANCE_R2.md`：性能与可靠性报告
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录

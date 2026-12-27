@@ -86,6 +86,47 @@ py tools\console.py               # 随机端口；也可 --port 8766 指定
 - 「我的」页与对话卡片显示当前模型来源；`--enable-local` 启动
   才用本机 Ollama 总结产出，默认 Mock 并如实标注。
 
+
+### 日常实用化：快捷模板与晨间简报（daily，v1.1）
+
+```powershell
+py tools\daily.py templates                 # 快捷任务模板库列表
+py tools\daily.py templates --category 日常 # 按分类过滤
+py tools\daily.py template code_search --param keyword=route_task
+py tools\daily.py template weekly_report --param days=14
+py tools\daily.py template-add --id my_check --title 我的巡检 --prompt "巡检 {scope}" --param scope:全部
+py tools\daily.py template-remove my_check  # 删除自定义模板
+py tools\daily.py briefing                  # 晨间简报（Markdown）
+py tools\daily.py briefing --json           # 结构化简报
+py tools\daily.py briefing --save           # 落盘 data\reports\morning-briefing-日期.md
+```
+
+- **快捷任务模板库**：内置 14 个常用模板（晨间简报/项目巡检/
+  健康检查/状态总览/周报/目录结构/代码搜索/文档摘要/知识库
+  检索/目标进展/队列状态/待审批清单/备份状态/生成报告），
+  一键参数化渲染任务文本并给出路由预览（会走哪个工具、
+  是否需审批）。模板**只渲染不派发**：执行仍交对话入口，
+  写意图/报告走审批门。参数严格校验（类型/范围/选项、
+  路径拒绝绝对路径/`..`/密钥类文件、未知/缺必填拒绝，
+  退出码 2）。自定义模板用 `template-add` 添加（占位符
+  `{name}`，`--param name:默认值`，无默认值=必填），存
+  `data\task_templates.json`，内置模板不可删/不可冒充。
+  控制台「发布任务」页有模板列表，点一下填入对话框
+  （默认值已填、必填留 `{name}` 待改），不自动发送。
+- **晨间简报**：离线只读聚合健康分/问题、未确认告警、
+  待审批、队列、自主目标、今日/昨日任务、调度心跳与
+  今日建议，输出 Markdown 或 `--json` 结构化数据；
+  控制台首页有同口径简报卡。数据源三态诚实标注：
+  `ok` 有数据、`uninitialized` 尚无记录（空状态明说
+  「暂无」）、`unavailable` 数据损坏/不可读（数值显示
+  `-`/None，不拿 0 或示例数据冒充）。简报不确认告警、
+  不做审批决定、不推进队列/目标。
+- **首页数据真实化（v1.1 复核）**：今日完成/进行中/
+  长期记忆等数字全部真实聚合；数据源不可读时显示 `-`
+  并标注 `unavailable`，尚无记录时为 0 并标注
+  `uninitialized`，最近任务/目标/记忆空状态区分
+  「暂无」与「不可读」。
+
 ## 4. 仪表盘（dashboard）
 
 「数据图表 CHARTS」区看近 14 天按日完成量柱状、任务成功率环形、工具调用分布、近 7 天×24 小时活动热力、记忆增长曲线、协作（智能体任务量与审计裁决）、绩效（每日成功率）、预算（目标终身预算利用率）与趋势异常标注（中位数/MAD 稳健口径，只标注不处置）；控制台工作台有同样的图表卡，手机端首页运行状态下有近 14 天每日完成迷你趋势。数据全部真实聚合，某个数据源缺失时对应图表自动降级为空。报告可离线导出：`py tools\report_export.py both` 生成自包含 HTML（可打印）+ PDF 指标摘要骨架到 `data\reports\`。
@@ -335,12 +376,15 @@ sidecar 文件，doctor 会检测报告本次自检期间新出现的 sidecar，
 性能与可靠性 R2、协作竞标与仲裁离线模拟、可视化报告内存渲染、
 安全审计 R5 残余口径、自动化日历与效果只读复验、
 插件与技能市场本地离线、自动化规则链有界防环、
-安全审计 R4/R5/R6/R7/R8 报告记录（doctor 只核报告结构、未重跑审计）、
+安全审计 R4/R5/R6/R7/R8/R9 报告记录（doctor 只核报告结构、未重跑审计）、
 全平台整合演练清单草案（全部 pending、不构成上线批准）、
 文档完整性（手册示例/链接/架构/API 新鲜度/迁移只读校验）、
 多模态深化（语音确认不授权/确认超时丢弃、截图 OCR 禁用零调用、
 播报队列脱敏）、模拟盘实验室 paper_lab（回放 seek/帧上限、
-robustness 工作量、drill 五场景，合成纸面账户），
+robustness 工作量、drill 五场景，合成纸面账户）、
+日常实用化（快捷模板只渲染不派发/晨间简报只读三态）、
+本地模型实用化（体检/四模板/用量只读检查，未测真实 Ollama
+环境；两项核验失败记 fail 不只 warn），
 每项警告/失败都带修复建议。以下状态会记 warn 并列明（只报存在
 不报值）：写策略偏离基线（单文件 >64KB、>20 次/小时或
 denied 为空且已启用）、真实凭据环境变量已设置、高风险技能
@@ -368,8 +412,9 @@ v0.4 的本地模型对话默认 Mock 降级/备份签名与加密口径/
 确认超时丢弃、截图 OCR 禁用零调用且不派发、播报队列脱敏）、
 安全审计 R7 口径，以及 v1.0 的全平台整合演练（隔离离线
 端到端+故障恢复真实演练、清单草案不构成上线批准）、文档完整性
-（只读校验）、安全审计 R8 口径只读检查。审计步只核报告结构
-记录、未重跑审计。共 42 项），
+（只读校验）、安全审计 R8 口径，以及 v1.1 的日常实用化（模板/简报）、
+本地模型实用化（体检/模板/用量）、安全审计 R9 口径只读检查。
+审计步只核报告结构记录、未重跑审计。共 45 项），
 默认在隔离
 沙箱运行不污染真实 `data/`，逐项 PASS/FAIL；隔离模式下
 `--data-dir` 会被忽略并在报告中明示。宿主磁盘空间 fail 属
@@ -529,6 +574,14 @@ py tools\model.py ollama-plan --goal "巡检项目"  # 本地模型规划（默�
 py tools\model.py ollama-chat --text "你好"  # 本地模型对话（默认 Mock）
 py tools\model.py ollama-summarize --text "产出…"  # 总结（默认 Mock 抽取式）
 py tools\model.py ollama-review --text "产出…"  # 审查建议（不覆盖审计）
+py tools\model.py ollama-doctor   # Ollama 一键体检（未装给手动指引，不自动安装/下载）
+py tools\model.py ollama-doctor --enable-local  # 显式探测回环连通与模型
+py tools\model.py ollama-template --template summarize --text "长文本…"  # 摘要模板（默认 Mock）
+py tools\model.py ollama-template --template rewrite --text "原文" --tone 正式
+py tools\model.py ollama-template --template classify --text "帮我巡检" --labels 任务,其他
+py tools\model.py ollama-template --template code-explain --text "def f(): pass"
+py tools\model.py ollama-usage    # 用量/质量反馈统计（只记元数据不记原文）
+py tools\model.py ollama-feedback --id 1 --rating 5 --note "不错"
 py tools\multimodal.py status     # 语音/多模态状态（OCR 默认禁用）
 py tools\multimodal.py voice "轩哥，巡检一下项目"  # 语音转写解析
 py tools\multimodal.py speak --status completed --summary "巡检完成"
@@ -556,6 +609,18 @@ py tools\federation.py delegate --to xg-... --task "巡检" --accept 报告 --as
   （需先自行安装 Ollama 并拉取模型，如 `ollama pull llama3.1`）。
   本地模型只建议计划步骤，输出经结构校验后仅作标注，永不构成授权、
   不能换工具或绕过审批门；无 Ollama 时优雅降级 Mock。
+- 本地模型实用化（v1.1）：`ollama-doctor` 一键体检（PATH 检测
+  安装、回环端点、显式 `--enable-local` 才探测连通与模型是否
+  拉取），未装/未拉模型只给手动指引（自行到 ollama.com 安装、
+  手动 `ollama pull`），**平台绝不自动安装、不下载模型**；
+  `ollama-template` 四个任务模板（摘要/改写/分类/代码解释），
+  默认 Mock 确定性降级并标注来源（改写 Mock 诚实返回原文、
+  分类 Mock 关键词打分、代码解释 Mock 只做 AST 静态解析不
+  执行代码），显式启用才用本地模型，失败自动回退；
+  模板用量记入 `data/local_model_usage.sqlite3`（只记模板/
+  来源/字数/耗时元数据，**不存原文**，`--no-record` 可关），
+  `ollama-usage` 看统计与降级率，`ollama-feedback` 打 1–5 分
+  记质量反馈。体检未就绪/模板降级退出码 3。
 - 本地模型接入对话（v0.4）：`--enable-local` 后对话 `/ask`、任务
   产出自动总结、`/review` 审查建议可走本地模型，聊天与控制台
   每轮标注来源（本地模型/Mock 降级）；输出净化与结构校验同
@@ -651,7 +716,7 @@ py tools\federation.py delegate --to xg-... --task "巡检" --accept 报告 --as
 | 一键自检 | `py tools\doctor.py [--json\|--strict\|--production-readiness]` |
 | 生产就绪准备 | `py tools\production_readiness.py checklist\|scripts\|unknown-scan\|unknown-validate\|readiness`（只生成/只读，不启动生产） |
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
-| 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan\|ollama-chat\|ollama-summarize\|ollama-review` |
+| 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan\|ollama-chat\|ollama-summarize\|ollama-review\|ollama-doctor\|ollama-template\|ollama-usage\|ollama-feedback` |
 | 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image\|session\|screenshot\|speech-queue` |
 | 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check\|audit-list\|audit-verify\|signing-key\|pin-list\|pin-add\|pin-revoke\|rotation-proof\|pin-rotate` |
 | 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk\|dashboard\|robustness --sample`；`drill` 熔断演练 |
@@ -684,7 +749,7 @@ py tools\federation.py delegate --to xg-... --task "巡检" --accept 报告 --as
   永不开启提币权限；回测结果不构成投资建议。
 - **未知不重放**：进程崩溃/结果未知时标记待审计，绝不自动重跑，
   防止重复执行造成二次伤害。
-- 已知残余风险见最新审计报告 `docs/SECURITY_AUDIT_R8.md`（上一轮 `docs/SECURITY_AUDIT_R7.md`，更早轮次 R1–R6 同目录），接真实模型/开启沙箱/
+- 已知残余风险见最新审计报告 `docs/SECURITY_AUDIT_R9.md`（上一轮 `docs/SECURITY_AUDIT_R8.md`，更早轮次 `docs/SECURITY_AUDIT_R7.md` 等 R1–R7 同目录），接真实模型/开启沙箱/
   网页抓取/实盘前须处理对应项。
 
 ## 18. 常见问题

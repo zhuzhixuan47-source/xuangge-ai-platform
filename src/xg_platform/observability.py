@@ -723,44 +723,91 @@ class AlertStore:
 
 
 def collect_alerts(data_dir: Path, limit: int = 20) -> dict:
-    """合并统一告警 + 调度器告警（只读，缺失降级）。"""
+    """合并统一告警 + 调度器告警（只读，三态诚实 R9 A-M1）。
+
+    计数走 COUNT(*) 与 recent 列表分离（30 条未确认不再只报
+    limit 条）；库损坏/不可读时 state=unavailable 且计数 None，
+    绝不填 0 冒充无告警；缺库/缺表 state=uninitialized 计数 0。
+    recent 截断时 truncated=True 明示。
+    """
     data_dir = Path(data_dir)
     alerts: list[dict] = []
     state_db = data_dir / "agent_state.sqlite3"
-    if state_db.is_file():
-        try:
-            with closing(sqlite3.connect(
-                    readonly_uri(state_db), uri=True)) as db:
-                db.row_factory = sqlite3.Row
-                tables = {r[0] for r in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'")}
-                if "platform_alerts" in tables:
-                    alerts += [dict(r) for r in db.execute(
-                        "SELECT alert_id, last_at AS at, source, severity,"
-                        " category, message, occurrences, acknowledged "
-                        "FROM platform_alerts ORDER BY last_at DESC "
-                        "LIMIT ?", (limit,))]
-                if "scheduler_alerts" in tables:
-                    alerts += [{
-                        "alert_id": r["alert_id"], "at": r["at"],
-                        "source": "scheduler", "severity": r["severity"],
-                        "category": "scheduled_task",
-                        "message": r["message"], "occurrences": 1,
-                        "acknowledged": r["acknowledged"]}
-                        for r in db.execute(
-                            "SELECT * FROM scheduler_alerts "
-                            "ORDER BY at DESC LIMIT ?", (limit,))]
-        except sqlite3.Error:
-            pass
+    if not state_db.is_file():
+        state = "unavailable" if state_db.exists() \
+            or state_db.is_symlink() else "uninitialized"
+        return {"alerts": [],
+                "unacknowledged": None if state == "unavailable" else 0,
+                "critical_unacknowledged":
+                    None if state == "unavailable" else 0,
+                "state": state, "truncated": False,
+                **({"error": "NotRegularFile"}
+                   if state == "unavailable" else {})}
+    unack_total = 0
+    critical_total = 0
+    total_rows = 0
+    seen_table = False
+    try:
+        with closing(sqlite3.connect(
+                readonly_uri(state_db), uri=True,
+                timeout=2.0)) as db:
+            db.row_factory = sqlite3.Row
+            tables = {r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "platform_alerts" in tables:
+                seen_table = True
+                row = db.execute(
+                    "SELECT COUNT(*) AS total, "
+                    "COALESCE(SUM(CASE WHEN acknowledged=0 "
+                    "THEN 1 ELSE 0 END), 0) AS unack, "
+                    "COALESCE(SUM(CASE WHEN acknowledged=0 "
+                    "AND severity='critical' THEN 1 ELSE 0 END), 0) "
+                    "AS critical FROM platform_alerts").fetchone()
+                total_rows += int(row["total"])
+                unack_total += int(row["unack"])
+                critical_total += int(row["critical"])
+                alerts += [dict(r) for r in db.execute(
+                    "SELECT alert_id, last_at AS at, source, severity,"
+                    " category, message, occurrences, acknowledged "
+                    "FROM platform_alerts ORDER BY last_at DESC "
+                    "LIMIT ?", (limit,))]
+            if "scheduler_alerts" in tables:
+                seen_table = True
+                row = db.execute(
+                    "SELECT COUNT(*) AS total, "
+                    "COALESCE(SUM(CASE WHEN acknowledged=0 "
+                    "THEN 1 ELSE 0 END), 0) AS unack, "
+                    "COALESCE(SUM(CASE WHEN acknowledged=0 "
+                    "AND severity='critical' THEN 1 ELSE 0 END), 0) "
+                    "AS critical FROM scheduler_alerts").fetchone()
+                total_rows += int(row["total"])
+                unack_total += int(row["unack"])
+                critical_total += int(row["critical"])
+                alerts += [{
+                    "alert_id": r["alert_id"], "at": r["at"],
+                    "source": "scheduler", "severity": r["severity"],
+                    "category": "scheduled_task",
+                    "message": r["message"], "occurrences": 1,
+                    "acknowledged": r["acknowledged"]}
+                    for r in db.execute(
+                        "SELECT alert_id, at, severity, message, "
+                        "acknowledged FROM scheduler_alerts "
+                        "ORDER BY at DESC LIMIT ?", (limit,))]
+    except sqlite3.Error as exc:
+        return {"alerts": [], "unacknowledged": None,
+                "critical_unacknowledged": None,
+                "state": "unavailable", "truncated": False,
+                "error": type(exc).__name__}
     for alert in alerts:  # 存量行回显清洗（R8 M7）
         for field in ("source", "category", "message"):
             if isinstance(alert.get(field), str):
                 alert[field] = _clean_text(alert[field])
     alerts.sort(key=lambda a: a.get("at") or "", reverse=True)
-    unacked = [a for a in alerts if not a.get("acknowledged")]
-    return {"alerts": alerts[:limit], "unacknowledged": len(unacked),
-            "critical_unacknowledged": sum(
-                1 for a in unacked if a.get("severity") == "critical")}
+    return {"alerts": alerts[:limit],
+            "unacknowledged": unack_total,
+            "critical_unacknowledged": critical_total,
+            "state": "ok" if seen_table else "uninitialized",
+            "truncated": total_rows > limit}
 
 
 # ------------------------------------------------------------ 健康检查
@@ -896,14 +943,19 @@ def collect_health(root: Path | None = None,
         checks.append(_check("调度心跳", "warn",
                              f"无法读取 {type(exc).__name__}"))
 
-    # 未确认告警
+    # 未确认告警（不可读时 warn 明示，不填 0 冒充无告警 R9 A-M1）
     alerts = collect_alerts(data_dir)
-    checks.append(_check(
-        "未确认告警",
-        "fail" if alerts["critical_unacknowledged"] else
-        "warn" if alerts["unacknowledged"] else "ok",
-        f"{alerts['unacknowledged']} 条未确认"
-        f"（critical {alerts['critical_unacknowledged']}）"))
+    if alerts.get("state") == "unavailable":
+        checks.append(_check(
+            "未确认告警", "warn",
+            "告警数据不可读（unavailable），未确认数未知不编造"))
+    else:
+        checks.append(_check(
+            "未确认告警",
+            "fail" if alerts["critical_unacknowledged"] else
+            "warn" if alerts["unacknowledged"] else "ok",
+            f"{alerts['unacknowledged']} 条未确认"
+            f"（critical {alerts['critical_unacknowledged']}）"))
 
     deductions = {"warn": 5, "fail": 20}
     score = max(0, 100 - sum(deductions.get(c["status"], 0)
