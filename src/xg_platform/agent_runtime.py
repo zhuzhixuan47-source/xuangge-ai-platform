@@ -64,11 +64,14 @@ class AgentRuntime:
                  handlers: dict[str, AgentHandler] | None = None):
         self.registry_path = Path(registry_path)
         self.agents = load_registry(self.registry_path)
-        self.handlers = handlers or {
+        # 只有未传 handlers（None）才装默认规划处理器；显式传入的
+        # 注册表（包括空 dict）原样保留，空注册表派发应被
+        # blocked_handler_missing 拒绝，不得悄悄回退默认处理器。
+        self.handlers = {
             agent_id: SafePlanningAgent()
             for agent_id, agent in self.agents.items()
             if agent.mode in {"orchestrator", "specialist"}
-        }
+        } if handlers is None else handlers
 
     def dispatch(self, agent_id: str, *, task_id: str, goal: str,
                  capability: str | None = None,
@@ -87,7 +90,16 @@ class AgentRuntime:
             raise ValueError("Task goal must not be empty")
         if not isinstance(task_id, str) or not task_id.strip():
             raise ValueError("Task ID must not be empty")
-        chosen = capability or (agent.permissions[0] if agent.permissions else None)
+        # 接口契约：capability=None 表示未指定，用该智能体首个授权
+        # 能力；显式传入空字符串/空白/非字符串是无效请求，必须
+        # fail-closed 拒绝，不得用 `or` 回退到默认权限（GPT 审阅
+        # 补充问题 5，与 handlers 显式 {} 同口径）。
+        if capability is not None and (
+                not isinstance(capability, str) or not capability.strip()):
+            return AgentResult(agent_id, "blocked_capability",
+                               "显式传入的能力为空或无效，已拒绝派发。", None)
+        chosen = capability if capability is not None else (
+            agent.permissions[0] if agent.permissions else None)
         if not chosen or chosen not in agent.permissions:
             return AgentResult(agent_id, "blocked_capability",
                                "请求能力不在该智能体授权范围内。", None)

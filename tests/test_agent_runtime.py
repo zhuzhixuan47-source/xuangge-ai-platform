@@ -62,6 +62,58 @@ class AgentRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.dispatch("engineering", task_id="t6", goal=" ")
 
+    def test_explicit_empty_handlers_stays_empty(self):
+        # GPT 审阅 P1：显式 {} 不得回退默认 SafePlanningAgent。
+        runtime = AgentRuntime(self.make_registry(enabled=True), handlers={})
+        self.assertEqual(runtime.handlers, {})
+        result = runtime.dispatch(
+            "engineering", task_id="t8", goal="检查代码", capability="tests.run"
+        )
+        self.assertEqual(result.status, "blocked_handler_missing")
+        self.assertEqual(result.capability_used, "tests.run")
+        self.assertFalse(result.execution_started)
+
+    def test_default_handlers_plan_only_no_side_effects(self):
+        # GPT 审阅 P1：默认处理器只能生成规划，不产生副作用。
+        from xg_platform.agent_runtime import SafePlanningAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            before = sorted(p.name for p in Path(tmp).iterdir())
+            runtime = AgentRuntime(self.make_registry(enabled=True))
+            self.assertTrue(runtime.handlers)
+            self.assertTrue(all(
+                isinstance(h, SafePlanningAgent) for h in runtime.handlers.values()
+            ))
+            result = runtime.dispatch(
+                "engineering", task_id="t9", goal="检查代码",
+                capability="tests.run",
+            )
+            after = sorted(p.name for p in Path(tmp).iterdir())
+        self.assertEqual(result.status, "planned_only")
+        self.assertFalse(result.execution_started)
+        self.assertEqual(before, after)
+
+    def test_explicit_empty_capability_is_rejected_not_defaulted(self):
+        # GPT 审阅补充问题 5：显式空 capability 不得回退默认权限。
+        runtime = AgentRuntime(self.make_registry(enabled=True))
+        for bad in ("", "   ", False, 0, [], {}):
+            with self.subTest(capability=repr(bad)):
+                result = runtime.dispatch(
+                    "engineering", task_id="t10", goal="检查代码",
+                    capability=bad,
+                )
+                self.assertEqual(result.status, "blocked_capability")
+                self.assertIsNone(result.capability_used)
+                self.assertFalse(result.execution_started)
+
+    def test_omitted_capability_uses_first_permission(self):
+        # capability=None（未指定）仍按契约用首个授权能力，只规划。
+        runtime = AgentRuntime(self.make_registry(enabled=True))
+        result = runtime.dispatch("engineering", task_id="t11", goal="检查代码")
+        self.assertEqual(result.status, "planned_only")
+        self.assertIsNotNone(result.capability_used)
+        self.assertFalse(result.execution_started)
+
     def test_invalid_handler_result_is_discarded(self):
         from xg_platform.agent_runtime import AgentResult
 

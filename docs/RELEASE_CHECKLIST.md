@@ -58,8 +58,12 @@
 
 - [ ] 发布前 `py tools\backup.py create` 备份运行数据，
       `verify`/`drill` 通过（备份不含密钥）。
-- [ ] 代码已同步 Cameron 电脑并推送私有 GitHub 仓库，
-      三处（staging/电脑/GitHub）一致。
+- [ ] 代码已同步 Cameron 电脑并推送 GitHub 仓库，
+      三处（staging/电脑/GitHub）一致。仓库默认私有；改公开须
+      Cameron 明确批准，且批准前完成全仓密钥/敏感信息扫描
+      （2026-12-28 Cameron 批准公开供 GPT 审阅，扫描证据见
+      docs/GPT_REVIEW_P0_P1.md；未经批准不得改权限/删仓/
+      重写历史）。
 - [ ] 回滚路径明确：上一版 zip + 备份恢复（恢复先预览清单+
       确认码，停平台进程后再恢复）。
 
