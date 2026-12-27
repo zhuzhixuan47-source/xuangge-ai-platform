@@ -64,6 +64,19 @@ RESERVED_TOOL_PREFIXES = (
 )
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+# 控制字符（C0/DEL/C1）与双向文本覆盖字符：插件文本字段
+# （title/description/category/工具描述等）一律拒绝，防终端/
+# 日志欺骗（bidi trojan 类），与 skills/marketplace 同口径。
+_BIDI_CHARS = frozenset(
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069\u200e\u200f\u061c\ufeff")
+
+
+def _has_forbidden_text(value: str) -> bool:
+    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+               or ch in _BIDI_CHARS for ch in value)
+
+
 _TOOL_ID_RE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
 _FIELD_RE = re.compile(r"[a-z][a-z0-9_]*")
 _SCHEMA_TYPES = frozenset({"string", "integer", "boolean"})
@@ -194,7 +207,7 @@ class Plugin:
 def _require_str(data: dict, key: str, *, max_len: int = 500) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip() \
-            or len(value) > max_len:
+            or len(value) > max_len or _has_forbidden_text(value):
         raise PluginError(f"plugin field {key!r} must be non-empty text")
     return value.strip()
 
@@ -313,7 +326,7 @@ def parse_plugin(data: Any, *, source: str = "") -> Plugin:
     category = data.get("category", "通用")
     if not isinstance(category, str) \
             or not 1 <= len(category.strip()) <= 40 \
-            or any(ord(ch) < 32 for ch in category):
+            or _has_forbidden_text(category):
         raise PluginError(f"plugin {name} category invalid")
     rating = data.get("rating", 0.0)
     if isinstance(rating, bool) \

@@ -2,8 +2,10 @@
 
 白名单打包，默认什么都不进：只有列明的目录/扩展名才入包，
 ``data/``（运行数据/数据库/备份/报告）、隐藏文件、符号链接、
-缓存、日志、密钥类文件（.env*、私钥/证书、.local_token 等）
-与含密钥值的 JSON 一律排除并在清单中计数。包内附
+缓存、日志、密钥类文件（.env*、私钥/证书、.local_token 等）、
+含密钥值的 JSON，以及 .py/.md/.toml 等文本内命中高置信密钥
+形态（长 sk-/AKIA/ghp_/私钥块/Bearer 长串/高熵赋值等）的文件
+一律排除并在清单中计数，使 ``secrets_included=false`` 如实。包内附
 ``RELEASE_MANIFEST.json``（逐文件 sha256+大小、版本、排除统计、
 ``secrets_included=false``/``data_included=false``），
 ``verify_package`` 可独立校验完整性与排除口径。
@@ -17,6 +19,8 @@ import hashlib
 import json
 import os
 import re
+import stat
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -62,6 +66,77 @@ _EXCLUDED_DIRS = frozenset({
     "data", "__pycache__", ".git", ".venv", "backups",
     "audit_inputs", "node_modules"})
 
+# 文本内高置信密钥形态（R8 H1）：.py/.md/.toml 等此前不扫描，
+# 密钥值写进源码/文档即可让 secrets_included=false 为假。
+# 模式刻意收窄以免误伤真实仓库（已扫真实树 512 个入包文件）：
+# 测试夹具里的短假密钥（sk- 后 <24 字符、Bearer 16 字符、
+# AKIA...EXAMPLE 官方示例、无密钥体的私钥头、JWT 短签名段）
+# 不命中；真实密钥（sk- 48+/sk-proj- 更长、ghp_ 36、PEM 带
+# base64 密钥体、Bearer/JWT 长串）命中。残余：短于阈值的
+# 真实密钥或无形态特征的低熵口令仍可能漏检，不宣称完备。
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-)?[A-Za-z0-9_-]{24,}"),
+    re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_"
+               r"[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}"),
+    # 私钥块：须带 base64 密钥体（裸头多为文档/夹具提及）。
+    re.compile(r"-{3,}\s*BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?\s*-{3,}"
+               r"[\s\S]{0,200}?[A-Za-z0-9+/]{40,}={0,2}"),
+    # Bearer 长串：词前不得紧贴标识符字符（防函数名误伤）。
+    re.compile(r"(?i)(?<![A-Za-z0-9_])Bearer\s*[:=]?\s*"
+               r"[A-Za-z0-9._~+/=-]{24,}"),
+    # JWT：签名段须足够长（夹具短签名不命中）。
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\."
+               r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{32,}"),
+)
+# 赋值形：api_key/secret/password/token = <高熵值>。熵判据
+# （大小写+数字齐全，或 >=32 字符且 distinct>=20 且含数字）
+# 使真实树夹具（test-secret- 重复串等）零误报。
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret(?:[_-]?key)?|password|passwd|"
+    r"access[_-]?token|auth[_-]?token|private[_-]?key)"
+    r"\s*[:=]\s*[\"']?([A-Za-z0-9._~+/=-]{16,})")
+# AWS 官方文档示例键不算真实密钥。
+_PLACEHOLDER_MARKERS = ("EXAMPLE",)
+_TEXT_SCAN_SUFFIXES = frozenset(
+    {".py", ".md", ".toml", ".json", ".txt", ".cfg", ".ini",
+     ".yaml", ".yml", ""})
+
+
+def _text_contains_secret_value(text: str) -> bool:
+    """文本是否含高置信密钥形态（见上方收窄说明）。"""
+    for pattern in _SECRET_VALUE_PATTERNS:
+        for match in pattern.finditer(text):
+            if not any(marker in match.group(0)
+                       for marker in _PLACEHOLDER_MARKERS):
+                return True
+    for match in _SECRET_ASSIGN_RE.finditer(text):
+        value = match.group(1)
+        has_digit = any(c.isdigit() for c in value)
+        if not has_digit:
+            continue
+        if any(c.isupper() for c in value) \
+                and any(c.islower() for c in value):
+            return True
+        if len(value) >= 32 and len(set(value)) >= 20:
+            return True
+    return False
+
+
+def _file_contains_secret_value(path: Path) -> bool:
+    """有界读入（调用方已限 MAX_FILE_BYTES）后扫描；读失败 fail-closed。"""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return True
+    return _text_contains_secret_value(
+        raw.decode("utf-8", "replace"))
+
 
 class ReleasePackageError(ValueError):
     """打包/校验的 fail-closed 错误。"""
@@ -82,6 +157,7 @@ def _is_secret_file(name: str) -> bool:
 def _collect(root: Path) -> tuple[list[Path], dict[str, int]]:
     """按白名单收集入包文件；返回 (文件列表, 排除计数)。"""
     excluded = {"secret_file": 0, "secret_json_value": 0,
+                "secret_text_value": 0,
                 "hidden_or_link": 0, "oversized": 0}
     files: list[Path] = []
 
@@ -105,6 +181,12 @@ def _collect(root: Path) -> tuple[list[Path], dict[str, int]]:
         except OSError:
             excluded["hidden_or_link"] += 1
             return
+        # .py/.md/.toml 等文本内高置信密钥形态同样排除（R8 H1），
+        # 不再只有 JSON 值扫描。
+        if path.suffix.lower() in _TEXT_SCAN_SUFFIXES \
+                and _file_contains_secret_value(path):
+            excluded["secret_text_value"] += 1
+            return
         files.append(path)
 
     for relative in _INCLUDE_FILES:
@@ -112,7 +194,11 @@ def _collect(root: Path) -> tuple[list[Path], dict[str, int]]:
         if path.is_file():
             # .gitignore 是显式白名单文件，绕过隐藏名检查
             if relative == ".gitignore":
-                if not path.is_symlink():
+                if path.is_symlink():
+                    excluded["hidden_or_link"] += 1
+                elif _file_contains_secret_value(path):
+                    excluded["secret_text_value"] += 1
+                else:
                     files.append(path)
             else:
                 consider(path)
@@ -153,6 +239,50 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """符号链接/junction/重解析点判定（lstat，不跟随）。"""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    attrs = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    """O_EXCL 唯一临时名 + replace；目标是链接/重解析点则拒绝。
+
+    旧实现 sidecar write_text 跟随符号链接覆写目标、tmp 名可
+    预测可被预置链接劫持（R8 H1）。mkstemp 以 O_EXCL 建唯一
+    名文件，replace 只替换目录项本身、不跟随链接；目标为链接
+    时仍 fail-closed 拒绝，不静默替换链接。
+    """
+    if _is_link_or_reparse(target):
+        raise ReleasePackageError(
+            f"refusing to write through link/reparse point: "
+            f"{target.name}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.",
+        suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _is_link_or_reparse(target):
+            raise ReleasePackageError(
+                f"refusing to write through link/reparse point: "
+                f"{target.name}")
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def export_package(root: Path | None = None,
@@ -202,15 +332,31 @@ def export_package(root: Path | None = None,
     }
     resolved_out.mkdir(parents=True, exist_ok=True)
     zip_path = resolved_out / f"{prefix}.zip"
-    tmp_path = resolved_out / f".{prefix}.zip.tmp"
+    sidecar = resolved_out / f"{prefix}.zip.sha256"
+    # sidecar/zip 目标预置链接先行拒绝，避免写完包才失败或
+    # 跟随链接覆写包外文件（R8 H1）。
+    for target in (zip_path, sidecar):
+        if _is_link_or_reparse(target):
+            raise ReleasePackageError(
+                f"refusing to write through link/reparse point: "
+                f"{target.name}")
+    # O_EXCL 唯一临时名（mkstemp），不再用可预测 tmp 名。
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(resolved_out), prefix=f".{prefix}.",
+        suffix=".zip.tmp")
+    tmp_path = Path(tmp_name)
     try:
-        with zipfile.ZipFile(tmp_path, "w",
-                             zipfile.ZIP_DEFLATED) as archive:
+        with os.fdopen(fd, "wb") as stream, zipfile.ZipFile(
+                stream, "w", zipfile.ZIP_DEFLATED) as archive:
             for path, entry in zip(files, entries):
                 archive.write(path, f"{prefix}/{entry['path']}")
             archive.writestr(
                 f"{prefix}/{MANIFEST_NAME}",
                 json.dumps(manifest, ensure_ascii=False, indent=2))
+        if _is_link_or_reparse(zip_path):
+            raise ReleasePackageError(
+                f"refusing to write through link/reparse point: "
+                f"{zip_path.name}")
         os.replace(tmp_path, zip_path)
     except BaseException:
         try:
@@ -219,9 +365,8 @@ def export_package(root: Path | None = None,
             pass
         raise
     zip_sha256 = _sha256_file(zip_path)
-    sidecar = resolved_out / f"{prefix}.zip.sha256"
-    sidecar.write_text(f"{zip_sha256}  {zip_path.name}\n",
-                       encoding="utf-8")
+    _atomic_write_bytes(
+        sidecar, f"{zip_sha256}  {zip_path.name}\n".encode("utf-8"))
     return {
         "zip_path": str(zip_path),
         "zip_sha256": zip_sha256,
@@ -237,7 +382,12 @@ def export_package(root: Path | None = None,
 
 
 def verify_package(zip_path: Path) -> dict:
-    """校验发布包：清单哈希逐文件核对 + 排除口径复查。只读。"""
+    """校验发布包：清单哈希逐文件核对 + 排除口径复查。只读。
+
+    zip-bomb 防护（R8 M8）：先查 ZipInfo.file_size（单文件/
+    总解压上限）再流式哈希，重复条目拒绝，清单本身亦限长
+    流式读；不再 archive.read 整条目无界入内存。
+    """
     zip_path = Path(zip_path)
     issues: list[str] = []
     try:
@@ -246,20 +396,52 @@ def verify_package(zip_path: Path) -> dict:
         return {"ok": False, "zip_path": str(zip_path),
                 "issues": [f"无法打开 zip：{type(exc).__name__}"]}
     with archive:
-        names = archive.namelist()
+        infos = archive.infolist()
+        names = [info.filename for info in infos]
         if len(names) > MAX_PACKAGE_FILES + 1:
             issues.append("包内文件数超上限")
-        manifest_names = [n for n in names
-                          if PurePosixPath(n).name == MANIFEST_NAME]
-        if len(manifest_names) != 1:
+        # 重复条目：后写覆盖先写可藏匿内容，一律拒绝。
+        seen_names: set[str] = set()
+        for name in names:
+            if name in seen_names:
+                issues.append(f"重复条目：{name}")
+            seen_names.add(name)
+        # 解压总量上限（清单另有单文件上限，计入总量亦可）。
+        total_size = sum(max(0, info.file_size) for info in infos)
+        if total_size > MAX_PACKAGE_TOTAL_BYTES + MAX_FILE_BYTES:
+            issues.append("包内解压总大小超上限")
+        manifest_infos = [info for info in infos
+                          if PurePosixPath(info.filename).name
+                          == MANIFEST_NAME]
+        if len(manifest_infos) != 1:
             return {"ok": False, "zip_path": str(zip_path),
                     "issues": issues + ["清单缺失或不唯一"]}
-        manifest_name = manifest_names[0]
+        manifest_info = manifest_infos[0]
+        manifest_name = manifest_info.filename
         prefix = manifest_name[: -len(MANIFEST_NAME)].rstrip("/")
+        if manifest_info.file_size > MAX_FILE_BYTES:
+            return {"ok": False, "zip_path": str(zip_path),
+                    "issues": issues + ["清单大小超上限"]}
         try:
+            chunks = []
+            read_total = 0
+            with archive.open(manifest_info) as stream:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    read_total += len(chunk)
+                    if read_total > MAX_FILE_BYTES:
+                        raise ValueError("manifest too large")
+                    chunks.append(chunk)
             manifest = json.loads(
-                archive.read(manifest_name).decode("utf-8"))
-        except (KeyError, UnicodeDecodeError, ValueError):
+                b"".join(chunks).decode("utf-8"))
+        except (KeyError, UnicodeDecodeError, ValueError,
+                zipfile.BadZipFile, RuntimeError,
+                NotImplementedError):
+            return {"ok": False, "zip_path": str(zip_path),
+                    "issues": issues + ["清单不可解析"]}
+        if not isinstance(manifest, dict):
             return {"ok": False, "zip_path": str(zip_path),
                     "issues": issues + ["清单不可解析"]}
         if manifest.get("secrets_included") is not False:
@@ -267,12 +449,24 @@ def verify_package(zip_path: Path) -> dict:
         if manifest.get("data_included") is not False:
             issues.append("清单未声明 data_included=false")
         listed = {}
-        for entry in manifest.get("files", []):
+        files_field = manifest.get("files", [])
+        if not isinstance(files_field, list):
+            issues.append("清单 files 字段非法")
+            files_field = []
+        for entry in files_field:
             if isinstance(entry, dict) and isinstance(
                     entry.get("path"), str):
+                if entry["path"] in listed:
+                    issues.append(
+                        f"清单重复登记：{entry['path']}")
                 listed[entry["path"]] = entry
         seen = set()
-        for name in names:
+        processed: set[str] = set()
+        for info in infos:
+            name = info.filename
+            if name in processed:
+                continue  # 重复条目已报，不重复处理
+            processed.add(name)
             pure = PurePosixPath(name)
             if name.endswith("/"):
                 continue
@@ -297,11 +491,40 @@ def verify_package(zip_path: Path) -> dict:
             if entry is None:
                 issues.append(f"清单未登记：{relative}")
                 continue
-            raw = archive.read(name)
-            if len(raw) != entry.get("size"):
+            # 先查声明大小再读：超限条目不解压（zip bomb）。
+            if info.file_size > MAX_FILE_BYTES:
+                issues.append(f"条目大小超上限：{relative}")
+                continue
+            digest = hashlib.sha256()
+            size = 0
+            content = bytearray()
+            try:
+                with archive.open(info) as stream:
+                    while True:
+                        chunk = stream.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > MAX_FILE_BYTES:
+                            break
+                        digest.update(chunk)
+                        content.extend(chunk)
+            except (zipfile.BadZipFile, RuntimeError, OSError,
+                    NotImplementedError):
+                issues.append(f"条目不可读：{relative}")
+                continue
+            if size > MAX_FILE_BYTES:
+                issues.append(f"条目大小超上限：{relative}")
+                continue
+            if size != entry.get("size"):
                 issues.append(f"大小不符：{relative}")
-            if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
+            if digest.hexdigest() != entry.get("sha256"):
                 issues.append(f"哈希不符：{relative}")
+            # 包内文本密钥形态复查，与导出排除口径一致（H1）。
+            if pure.suffix.lower() in _TEXT_SCAN_SUFFIXES and \
+                    _text_contains_secret_value(
+                        bytes(content).decode("utf-8", "replace")):
+                issues.append(f"含密钥形态文本：{relative}")
         for relative in listed:
             if relative not in seen:
                 issues.append(f"清单登记但包内缺失：{relative}")

@@ -140,10 +140,22 @@ _PROJECT_SPECS = (
 
 
 class SubprocessReadOnlyExecutor:
-    """Runs static-registry handlers in a bounded child process (offline)."""
+    """Runs static-registry handlers in a bounded child process (offline).
 
-    def __init__(self) -> None:
+    R8 H2: ``project_root`` is the read root the handlers must be
+    confined to (the service root: sandbox during acceptance/drill,
+    real project root in normal runs). It is passed to the worker
+    child as the single explicit env entry XG_PROJECT_READ_ROOT,
+    which the handler modules read at import. ``None`` keeps the
+    historical default (handlers fall back to the real root). The
+    value always comes from the constructing side, never from tool
+    arguments or the ambient environment.
+    """
+
+    def __init__(self, project_root: str | Path | None = None) -> None:
         self._entry = Path(__file__).with_name("_readonly_worker_entry.py")
+        self.project_root = (
+            Path(project_root) if project_root is not None else None)
 
     def execute(self, handler_id: str, arguments: dict[str, Any], *,
                 timeout_seconds: int, max_output_chars: int) -> WorkerResult:
@@ -151,6 +163,13 @@ class SubprocessReadOnlyExecutor:
             raise WorkerError("handler is not in the static registry")
         env = {k: os.environ[k] for k in
                ("SystemRoot", "WINDIR", "PATH", "TEMP", "TMP") if k in os.environ}
+        # R8 H2: explicit read-root binding from the constructor.
+        # Deliberately NOT inherited from os.environ: an ambient
+        # XG_PROJECT_READ_ROOT must not redirect a gateway that was
+        # built without a project_root, and a sandbox gateway must
+        # not be redirected back to the real root by the ambient env.
+        if self.project_root is not None:
+            env["XG_PROJECT_READ_ROOT"] = str(self.project_root)
         # Explicit web.fetch enable flag only; no credentials pass through.
         if os.environ.get("XG_ENABLE_WEB_FETCH") == "1":
             env["XG_ENABLE_WEB_FETCH"] = "1"
@@ -366,6 +385,7 @@ def _validated_plugin_registrations(plugin_tools) -> dict:
 
 def create_offline_readonly_tool_gateway(
         *, audit_database: str | Path, agents: dict[str, Agent],
+        project_root: str | Path | None = None,
         enable_okx_readonly: bool = False,
         enable_paper_trading: bool = False,
         enable_write_approval: bool = False,
@@ -376,8 +396,14 @@ def create_offline_readonly_tool_gateway(
 
     plugin_tools 只应传入已显式启用插件的工具注册表
     （plugins.plugin_tool_registrations）；禁用插件的工具不注册。
+
+    project_root 是工具读根（R8 H2）：对话服务传 self.root，
+    验收/演练沙箱里即沙箱根，工具只能读沙箱、读不到真实 data/；
+    正常运行 root=真实根，行为不变。None 保持旧默认（真实根）。
+    import_root 仍是代码根（worker 导入 handler 代码用），与
+    读根是两回事，不得指向沙箱占位源码树。
     """
-    root = Path(__file__).resolve().parents[2]
+    code_root = Path(__file__).resolve().parents[2]
     specs = _PROJECT_SPECS + (_OKX_SPECS if enable_okx_readonly else ()) \
         + (_PAPER_SPECS if enable_paper_trading else ()) \
         + (_WRITE_SPECS if enable_write_approval else ()) \
@@ -407,8 +433,9 @@ def create_offline_readonly_tool_gateway(
         for tool_id, (_spec, ref) in plugin_registrations.items()})
     return ToolGateway(
         specs, handlers, audit_database,
-        agents=agents, import_root=root,
-        worker_executor=SubprocessReadOnlyExecutor())
+        agents=agents, import_root=code_root,
+        worker_executor=SubprocessReadOnlyExecutor(
+            project_root=project_root))
 
 
 @dataclass(frozen=True)

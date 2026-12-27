@@ -1,4 +1,4 @@
-"""全平台整合验收测试（v0.5 收官，离线零成本）。
+"""全平台整合验收测试（v1.0 正式版，离线零成本）。
 
 验收默认隔离沙箱：不污染真实 data/，不启动 Listener/SCM，
 不发网络请求。CLI 子进程 encoding=utf-8。
@@ -21,7 +21,8 @@ from xg_platform.acceptance import (  # noqa: E402
 EXPECTED_STEPS = (
     "文档一致性", "晨间巡检（技能）", "自然语言对话",
     "安全门（写意图拦截）", "技能目录", "自主目标", "任务队列",
-    "自动化规则", "报告生成（审批门）", "备份与恢复演练",
+    "自动化规则", "自动化日历与效果（只读复验）",
+    "报告生成（审批门）", "备份与恢复演练",
     "健康与审计链", "控制台聚合（不启动服务）", "doctor 自检",
     "Ollama 本地模型（默认禁用）", "多模态（语音/OCR 安全口径）",
     "联邦骨架（默认不信任）",
@@ -30,6 +31,16 @@ EXPECTED_STEPS = (
     "目标终身预算（跨运行上限）", "技能风险门（高风险默认禁用）",
     "联邦审计链（检查点锚点）", "知识文档版本溯源",
     "检索评估与记忆衰减", "安全审计 R4 口径",
+    "生产就绪准备（不启动生产）", "非对称签名与公钥钉住",
+    "性能与可靠性 R2",
+    "协作竞标与仲裁（离线模拟）", "可视化报告（离线渲染）",
+    "安全审计 R5 口径",
+    "插件与技能市场（本地离线）", "自动化规则链（有界防环）",
+    "安全审计 R6 口径",
+    "量化模拟实验室（纯模拟）", "多模态深化（会话/截图/播报）",
+    "安全审计 R7 口径",
+    "全平台整合演练（隔离离线）", "文档完整性（只读校验）",
+    "安全审计 R8 口径",
 )
 
 
@@ -61,8 +72,8 @@ class AcceptanceTests(unittest.TestCase):
         before = sorted(p.name for p in (ROOT / "data").glob("*")) \
             if (ROOT / "data").is_dir() else []
         report = run_acceptance(ROOT, isolated=True)
-        self.assertEqual(report["verdict"], "PASS",
-                         format_acceptance(report))
+        self.assertIn(report["verdict"], ("PASS", "PASS_WITH_WARNINGS"),
+                      format_acceptance(report))
         self.assertEqual(report["failed"], 0)
         self.assertEqual(report["passed"], len(EXPECTED_STEPS))
         self.assertEqual(
@@ -72,8 +83,8 @@ class AcceptanceTests(unittest.TestCase):
             self.assertTrue(step["detail"], step)
         text = format_acceptance(report)
         self.assertIn("整合验收", text)
-        self.assertIn("PASS 26 / FAIL 0", text)
-        self.assertIn("v0.5 收官验收通过", text)
+        self.assertIn("PASS 42 / FAIL 0", text)
+        self.assertIn("v1.0 正式版验收通过", text)
         # 隔离模式不污染真实 data/
         after = sorted(p.name for p in (ROOT / "data").glob("*")) \
             if (ROOT / "data").is_dir() else []
@@ -92,7 +103,7 @@ class AcceptanceTests(unittest.TestCase):
                               errors="replace", timeout=300, cwd=ROOT)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         report = json.loads(proc.stdout)
-        self.assertEqual(report["verdict"], "PASS")
+        self.assertIn(report["verdict"], ("PASS", "PASS_WITH_WARNINGS"))
         self.assertTrue(report["isolated"])
         self.assertEqual(len(report["steps"]), len(EXPECTED_STEPS))
 

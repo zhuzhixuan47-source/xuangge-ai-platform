@@ -17,7 +17,30 @@ import stat
 import time
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# R8 H2: the read root is bound by the constructing side, not
+# hardcoded to the real project. The offline executor passes the
+# service root (sandbox root during acceptance/drill, real root in
+# normal runs) via XG_PROJECT_READ_ROOT to the worker child; the
+# handler modules read it once at import. Only an existing
+# directory is honoured -- anything else falls back to the real
+# project root, so a stray/garbage value never widens reads.
+PROJECT_READ_ROOT_ENV = "XG_PROJECT_READ_ROOT"
+
+
+def project_root_from_env() -> Path:
+    raw = os.environ.get(PROJECT_READ_ROOT_ENV)
+    if raw:
+        candidate = Path(raw)
+        try:
+            if candidate.is_dir():
+                return candidate.resolve()
+        except OSError:
+            pass
+    return _DEFAULT_PROJECT_ROOT
+
+
+PROJECT_ROOT = project_root_from_env()
 MAX_TEXT_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 64 * 1024
 MAX_DIRECTORY_ENTRIES = 100

@@ -20,6 +20,7 @@ are historical simulation only and are not investment advice.
 """
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import math
@@ -35,8 +36,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from xg_platform.paper_trading import (
-    Candle, MovingAverageCross, PaperAccount, RiskLimits,
-    RiskRejectedError, Signal)
+    Candle, MovingAverageCross, PaperAccount, PaperTradingError,
+    RiskLimits, RiskRejectedError, Signal, check_candle,
+    is_valid_symbol)
 from xg_platform.strategies import Breakout, RsiMeanReversion
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -46,12 +48,24 @@ MAX_CANDLES = 100_000
 MAX_GRID_COMBINATIONS = 256
 MAX_GRID_VALUES = 20
 MAX_REPLAY_POINTS = 100_000
+# Window/period parameters beyond the candle cap can never signal;
+# bounding them keeps the work budget honest (R7 budget factor).
+MAX_WINDOW_PARAM = MAX_CANDLES
+# Total candle-runs across one grid search (in + out + warmup).
+MAX_GRID_WORK = 5_000_000
 _RUN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DISCLAIMER = "模拟结果，非实盘、非投资建议；历史模拟不代表未来收益。"
 
 
 class StrategyLabError(ValueError):
     """Invalid lab input or unavailable persisted replay data."""
+
+
+def _short_repr(value: Any, limit: int = 64) -> str:
+    """repr() truncated: hostile keys/values in error messages must
+    not flood the terminal (repr already escapes control/bidi)."""
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 # ------------------------------------------------------------------ specs
@@ -65,6 +79,29 @@ class StrategySpec:
     qty: float = 0.1
     leverage: float = 1.0
     symbol: str = "BTC-USDT-SWAP"
+
+    def __post_init__(self) -> None:
+        # Fail fast (symbol/direction/family whitelist) and deep-copy
+        # params: the frozen dataclass must not alias a caller-owned
+        # mutable mapping that can change under a running replay.
+        if self.family not in _DEFAULT_PARAMS:
+            raise StrategyLabError(
+                f"unknown strategy family: {_short_repr(self.family)}")
+        if self.direction not in ("long", "both"):
+            raise StrategyLabError(
+                "direction must be 'long' or 'both'")
+        if not is_valid_symbol(self.symbol):
+            raise StrategyLabError(
+                f"invalid symbol: {_short_repr(self.symbol)}")
+        _positive_finite(self.qty, "qty", 1e12)
+        _positive_finite(self.leverage, "leverage", 125.0)
+        if self.params is None:
+            object.__setattr__(self, "params", {})
+        elif not isinstance(self.params, Mapping):
+            raise StrategyLabError("params must be a mapping")
+        else:
+            object.__setattr__(
+                self, "params", copy.deepcopy(dict(self.params)))
 
     def normalized_params(self) -> dict[str, float | int]:
         return _validate_params(self.family, self.params)
@@ -80,7 +117,7 @@ class StrategySpec:
     def create(self):
         params = self.normalized_params()
         common = {
-            "qty": _positive_finite(self.qty, "qty"),
+            "qty": _positive_finite(self.qty, "qty", 1e12),
             "leverage": _positive_finite(self.leverage, "leverage"),
             "symbol": self.symbol,
             "direction": self.direction,
@@ -99,7 +136,8 @@ class StrategySpec:
             return Breakout(
                 lookback=int(params["lookback"]),
                 exit_lookback=int(params["exit_lookback"]), **common)
-        raise StrategyLabError(f"unknown strategy family: {self.family!r}")
+        raise StrategyLabError(
+            f"unknown strategy family: {_short_repr(self.family)}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,16 +166,20 @@ def _format_param(value: float | int) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
-def _positive_finite(value: Any, name: str) -> float:
-    if isinstance(value, bool):
+def _positive_finite(value: Any, name: str,
+                     maximum: float | None = None) -> float:
+    if isinstance(value, bool) or isinstance(value, (str, bytes)):
         raise StrategyLabError(f"{name} must be a positive finite number")
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         raise StrategyLabError(
             f"{name} must be a positive finite number") from None
-    if not math.isfinite(number) or number <= 0:
-        raise StrategyLabError(f"{name} must be a positive finite number")
+    if not math.isfinite(number) or number <= 0 \
+            or (maximum is not None and number > maximum):
+        bound = f" <= {maximum:g}" if maximum is not None else ""
+        raise StrategyLabError(
+            f"{name} must be a positive finite number{bound}")
     return number
 
 
@@ -145,16 +187,26 @@ def _validate_params(family: str,
                      params: Mapping[str, Any] | None
                      ) -> dict[str, float | int]:
     if family not in _DEFAULT_PARAMS:
-        raise StrategyLabError(f"unknown strategy family: {family!r}")
+        raise StrategyLabError(
+            f"unknown strategy family: {_short_repr(family)}")
+    if params is not None and not isinstance(params, Mapping):
+        raise StrategyLabError("params must be a mapping")
     supplied = dict(params or {})
+    if any(not isinstance(key, str) for key in supplied):
+        raise StrategyLabError("parameter names must be strings")
     unknown = sorted(set(supplied) - set(_DEFAULT_PARAMS[family]))
     if unknown:
+        # repr + truncation: unknown keys are attacker-controlled
+        # text headed for the terminal.
+        shown = ", ".join(_short_repr(key, 48) for key in unknown[:8])
+        if len(unknown) > 8:
+            shown += f", …(+{len(unknown) - 8} more)"
         raise StrategyLabError(
-            f"unknown {family} parameter(s): {', '.join(unknown)}")
+            f"unknown {family} parameter(s): {shown}")
     merged = {**_DEFAULT_PARAMS[family], **supplied}
     normalized: dict[str, float | int] = {}
     for key, raw in merged.items():
-        if isinstance(raw, bool):
+        if isinstance(raw, bool) or isinstance(raw, (str, bytes)):
             raise StrategyLabError(f"{key} must be numeric")
         try:
             value = float(raw)
@@ -165,6 +217,9 @@ def _validate_params(family: str,
         if key in _INT_PARAMS:
             if not value.is_integer():
                 raise StrategyLabError(f"{key} must be an integer")
+            if not 1 <= value <= MAX_WINDOW_PARAM:
+                raise StrategyLabError(
+                    f"{key} must be between 1 and {MAX_WINDOW_PARAM}")
             normalized[key] = int(value)
         else:
             normalized[key] = value
@@ -189,7 +244,13 @@ def _validate_params(family: str,
 
 def _validate_candles(candles: Sequence[Candle], *, minimum: int = 2
                       ) -> list[Candle]:
-    rows = list(candles)
+    if isinstance(candles, (str, bytes)) or candles is None:
+        raise StrategyLabError("candles must be a sequence of Candle")
+    try:
+        rows = list(candles)
+    except TypeError:
+        raise StrategyLabError(
+            "candles must be a sequence of Candle") from None
     if len(rows) < minimum:
         raise StrategyLabError(
             f"at least {minimum} candles are required")
@@ -197,10 +258,10 @@ def _validate_candles(candles: Sequence[Candle], *, minimum: int = 2
         raise StrategyLabError(f"candle count exceeds {MAX_CANDLES}")
     previous_ts: int | None = None
     for candle in rows:
-        values = (candle.open, candle.high, candle.low, candle.close)
-        if any(isinstance(v, bool) or not math.isfinite(float(v))
-               or float(v) <= 0 for v in values):
-            raise StrategyLabError("candle prices must be positive/finite")
+        try:
+            check_candle(candle)
+        except (PaperTradingError, ValueError) as exc:
+            raise StrategyLabError(str(exc)) from None
         if candle.high < max(candle.open, candle.close) \
                 or candle.low > min(candle.open, candle.close) \
                 or candle.high < candle.low:
@@ -231,11 +292,14 @@ class PaperReplaySession:
                  limits: RiskLimits | None = None,
                  warmup_candles: Sequence[Candle] = (),
                  periods_per_year: float = 8760.0):
+        if not isinstance(spec, StrategySpec):
+            raise StrategyLabError("spec must be a StrategySpec")
         self.spec = spec
-        self.candles = _validate_candles(candles, minimum=1)
-        self.initial_cash = _positive_finite(initial_cash, "initial_cash")
+        # tuple: caller cannot mutate the replay input mid-run.
+        self.candles = tuple(_validate_candles(candles, minimum=1))
+        self.initial_cash = _positive_finite(initial_cash, "initial_cash", 1e15)
         self.periods_per_year = _positive_finite(
-            periods_per_year, "periods_per_year")
+            periods_per_year, "periods_per_year", 1e7)
         self.account = PaperAccount(initial_cash=self.initial_cash,
                                     limits=limits)
         self.strategy = spec.create()
@@ -251,6 +315,10 @@ class PaperReplaySession:
         self.warmup_candles = len(warmup)
         self.index = 0
         self.points: list[dict[str, Any]] = []
+        # Incremental audit cursor: step() scans only audit entries
+        # appended since the previous candle, not the whole trail
+        # (the old per-candle full scan was quadratic).
+        self._audit_cursor = 0
         self.risk_rejections = 0
         self.turnover_notional = 0.0
         self.exposure_candles = 0
@@ -263,13 +331,15 @@ class PaperReplaySession:
     def done(self) -> bool:
         return self.index >= len(self.candles)
 
+    @property
+    def final_close_applied(self) -> bool:
+        return self._finished
+
     def step(self) -> dict[str, Any] | None:
         """Process one candle and return its persisted point."""
         if self.done:
             return None
         candle = self.candles[self.index]
-        fills_before = len([a for a in self.account.audit
-                            if a.get("event") == "fill"])
         self.account.on_price(self.spec.symbol, candle.close,
                               day=_day_key(candle))
         signal = self.strategy.on_candle(candle, self.account)
@@ -280,11 +350,14 @@ class PaperReplaySession:
             except RiskRejectedError:
                 rejected = True
                 self.risk_rejections += 1
-        fills = [a for a in self.account.audit
-                 if a.get("event") == "fill"][fills_before:]
+        new_audit = self.account.audit[self._audit_cursor:]
+        self._audit_cursor = len(self.account.audit)
+        fills = [a for a in new_audit if a.get("event") == "fill"]
         for fill in fills:
             self.turnover_notional += abs(float(fill["qty"])) \
                 * float(fill["price"])
+        if not math.isfinite(self.turnover_notional):
+            raise StrategyLabError("turnover overflow during replay")
         point = self._point(candle, signal=signal, rejected=rejected,
                             fills=len(fills))
         self.points.append(point)
@@ -298,7 +371,8 @@ class PaperReplaySession:
                 self.account.close_position(symbol)
             return
         if signal.side not in ("buy", "sell"):
-            raise StrategyLabError(f"unknown signal side: {signal.side!r}")
+            raise StrategyLabError(
+                f"unknown signal side: {_short_repr(signal.side)}")
         pos = self.account.positions.get(symbol)
         held = pos.qty if pos is not None else 0.0
         if held and (held > 0) != (signal.side == "buy") \
@@ -327,6 +401,9 @@ class PaperReplaySession:
                 self.index - self._position_open_index + 1)
             self._position_open_index = None
         equity = self.account.equity()
+        if not math.isfinite(equity) \
+                or not math.isfinite(self.account.cash):
+            raise StrategyLabError("equity overflow during replay")
         self._peak_equity = max(self._peak_equity, equity)
         drawdown_pct = ((self._peak_equity - equity)
                         / self._peak_equity * 100
@@ -445,9 +522,16 @@ def build_scorecard(points: Sequence[Mapping[str, Any]], *,
                     holding_periods: Sequence[int] = (),
                     periods_per_year: float = 8760.0) -> dict[str, Any]:
     """Transparent simulated scorecard; score is comparative, not advice."""
-    initial = _positive_finite(initial_cash, "initial_cash")
-    periods = _positive_finite(periods_per_year, "periods_per_year")
-    equities = [float(p["equity"]) for p in points] or [initial]
+    initial = _positive_finite(initial_cash, "initial_cash", 1e15)
+    periods = _positive_finite(periods_per_year, "periods_per_year", 1e7)
+    try:
+        equities = [float(p["equity"]) for p in points] or [initial]
+    except (TypeError, ValueError, KeyError, OverflowError):
+        raise StrategyLabError("scorecard points malformed") from None
+    if any(not math.isfinite(v) for v in equities) \
+            or not math.isfinite(float(fees_paid)) \
+            or not math.isfinite(float(turnover_notional)):
+        raise StrategyLabError("scorecard inputs must be finite")
     final_equity = equities[-1]
     total_return_pct = (final_equity / initial - 1) * 100
     peak = initial
@@ -472,7 +556,12 @@ def build_scorecard(points: Sequence[Mapping[str, Any]], *,
     else:
         sharpe = 0.0
         volatility_pct = 0.0
-    pnls = [float(v) for v in closed_trade_pnls]
+    try:
+        pnls = [float(v) for v in closed_trade_pnls]
+    except (TypeError, ValueError, OverflowError):
+        raise StrategyLabError("closed trade pnls malformed") from None
+    if any(not math.isfinite(v) for v in pnls):
+        raise StrategyLabError("closed trade pnls must be finite")
     wins = sum(1 for v in pnls if v > 0)
     losses = sum(1 for v in pnls if v < 0)
     gross_profit = sum(v for v in pnls if v > 0)
@@ -507,6 +596,10 @@ def build_scorecard(points: Sequence[Mapping[str, Any]], *,
         grade = "C"
     else:
         grade = "D"
+    if not all(math.isfinite(v) for v in (
+            total_return_pct, max_drawdown_pct, sharpe,
+            volatility_pct, turnover_ratio)):
+        raise StrategyLabError("scorecard overflow")
     return {
         "simulated": True,
         "score": round(score, 2),
@@ -682,8 +775,8 @@ def build_risk_report(points: Sequence[Mapping[str, Any]], *,
         scale = min(scale, 0.5)
         reasons.append("样本总收益非正，不放大模拟仓位")
     scale = _clamp(scale, 0.05, 1.0)
-    qty = _positive_finite(current_qty, "current_qty")
-    lev = _positive_finite(leverage, "leverage")
+    qty = _positive_finite(current_qty, "current_qty", 1e12)
+    lev = _positive_finite(leverage, "leverage", 125.0)
     suggested_qty = qty * scale
     suggested_leverage = min(lev, 3.0 if max_dd > target else lev)
     return {
@@ -723,24 +816,35 @@ def default_parameter_grid(family: str) -> dict[str, list[float | int]]:
     if family == "breakout":
         return {"lookback": [10, 20, 40],
                 "exit_lookback": [5, 10, 20]}
-    raise StrategyLabError(f"unknown strategy family: {family!r}")
+    raise StrategyLabError(
+        f"unknown strategy family: {_short_repr(family)}")
 
 
 def _grid_specs(family: str, grid: Mapping[str, Sequence[Any]] | None,
                 *, direction: str, qty: float, leverage: float,
                 symbol: str) -> list[StrategySpec]:
+    if grid is not None and not isinstance(grid, Mapping):
+        raise StrategyLabError("grid must be a mapping")
     raw_grid = dict(grid or default_parameter_grid(family))
     defaults = _DEFAULT_PARAMS.get(family)
     if defaults is None:
-        raise StrategyLabError(f"unknown strategy family: {family!r}")
+        raise StrategyLabError(
+            f"unknown strategy family: {_short_repr(family)}")
+    if any(not isinstance(key, str) for key in raw_grid):
+        raise StrategyLabError("grid parameter names must be strings")
     unknown = sorted(set(raw_grid) - set(defaults))
     if unknown:
-        raise StrategyLabError(
-            f"unknown grid parameter(s): {', '.join(unknown)}")
+        shown = ", ".join(_short_repr(key, 48) for key in unknown[:8])
+        if len(unknown) > 8:
+            shown += f", …(+{len(unknown) - 8} more)"
+        raise StrategyLabError(f"unknown grid parameter(s): {shown}")
     keys = sorted(raw_grid)
     values: list[list[Any]] = []
     combinations = 1
     for key in keys:
+        if not isinstance(raw_grid[key], (list, tuple)):
+            raise StrategyLabError(
+                f"grid {key} must be a list of values")
         options = list(raw_grid[key])
         if not options or len(options) > MAX_GRID_VALUES:
             raise StrategyLabError(
@@ -838,7 +942,14 @@ def run_grid_search(candles: Sequence[Candle], *,
     because selecting on the test segment would itself overfit.
     """
     rows = _validate_candles(candles, minimum=60)
-    ratio = float(train_ratio)
+    if isinstance(train_ratio, bool) \
+            or isinstance(train_ratio, (str, bytes)):
+        raise StrategyLabError("train_ratio must be between 0.5 and 0.9")
+    try:
+        ratio = float(train_ratio)
+    except (TypeError, ValueError, OverflowError):
+        raise StrategyLabError(
+            "train_ratio must be between 0.5 and 0.9") from None
     if not math.isfinite(ratio) or not 0.5 <= ratio <= 0.9:
         raise StrategyLabError("train_ratio must be between 0.5 and 0.9")
     split = int(round(len(rows) * ratio))
@@ -847,6 +958,12 @@ def run_grid_search(candles: Sequence[Candle], *,
     train, test = rows[:split], rows[split:]
     specs = _grid_specs(family, grid, direction=direction, qty=qty,
                         leverage=leverage, symbol=symbol)
+    # Work budget (R7): combinations x (in + out + warmup) candle-runs.
+    work = len(specs) * (len(rows) + len(train))
+    if work > MAX_GRID_WORK:
+        raise StrategyLabError(
+            f"grid search work budget exceeded ({work} candle-runs "
+            f"> {MAX_GRID_WORK}); reduce candles or grid size")
     candidates: list[dict[str, Any]] = []
     for spec in specs:
         in_result = replay_strategy(
@@ -976,6 +1093,8 @@ def save_replay_result(result: Mapping[str, Any], *,
                        run_id: str | None = None,
                        created_at: str | None = None) -> str:
     """Persist one replay run and every position/equity point."""
+    if not isinstance(result, Mapping):
+        raise StrategyLabError("replay result must be a mapping")
     points = result.get("points")
     scorecard = result.get("scorecard")
     strategy = result.get("strategy")
@@ -986,9 +1105,11 @@ def save_replay_result(result: Mapping[str, Any], *,
             or not isinstance(strategy, Mapping):
         raise StrategyLabError("replay result missing scorecard/strategy")
     identifier = run_id or f"replay-{uuid.uuid4().hex[:16]}"
-    if not _RUN_ID.match(identifier):
+    if not isinstance(identifier, str) or not _RUN_ID.match(identifier):
         raise StrategyLabError("invalid replay run_id")
     timestamp = created_at or datetime.now(timezone.utc).isoformat()
+    if not isinstance(timestamp, str) or len(timestamp) > 64:
+        raise StrategyLabError("invalid created_at")
     summary = {
         key: result.get(key) for key in (
             "simulated", "disclaimer", "strategy", "symbol", "candles",
@@ -996,6 +1117,36 @@ def save_replay_result(result: Mapping[str, Any], *,
             "closed_trade_pnls", "scorecard", "risk_report",
             "account_status")
     }
+    try:
+        summary_json = json.dumps(summary, ensure_ascii=False,
+                                  allow_nan=False)
+        point_rows = [(
+            identifier, int(p["index"]), int(p["ts"]),
+            float(p["close"]), float(p["equity"]),
+            float(p["cash"]), float(p["position_qty"]),
+            str(p["position_side"]),
+            (float(p["avg_entry"])
+             if p.get("avg_entry") is not None else None),
+            float(p["unrealized_pnl"]),
+            float(p["realized_pnl"]), float(p["fees_paid"]),
+            float(p["drawdown_pct"]), p.get("signal"),
+            int(p.get("fills") or 0),
+            1 if p.get("risk_rejected") else 0,
+        ) for p in points]
+        run_numbers = [
+            float(result.get("initial_cash") or 0),
+            float(scorecard.get("final_equity") or 0),
+            float(scorecard.get("total_return_pct") or 0),
+            float(scorecard.get("max_drawdown_pct") or 0),
+            float(scorecard.get("score") or 0)]
+    except (TypeError, ValueError, KeyError, AttributeError,
+            OverflowError):
+        raise StrategyLabError(
+            "replay result malformed or non-finite") from None
+    if any(not math.isfinite(v) for v in run_numbers) or any(
+            isinstance(v, float) and not math.isfinite(v)
+            for row in point_rows for v in row):
+        raise StrategyLabError("replay result malformed or non-finite")
     path = _replay_db_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=30)) as db:
@@ -1012,28 +1163,10 @@ def save_replay_result(result: Mapping[str, Any], *,
                  str(strategy.get("family") or ""),
                  str(result.get("symbol") or ""), len(points),
                  int(result.get("warmup_candles") or 0),
-                 float(result.get("initial_cash") or 0),
-                 float(scorecard.get("final_equity") or 0),
-                 float(scorecard.get("total_return_pct") or 0),
-                 float(scorecard.get("max_drawdown_pct") or 0),
-                 float(scorecard.get("score") or 0),
-                 json.dumps(summary, ensure_ascii=False)))
+                 *run_numbers, summary_json))
             db.executemany(
                 "INSERT INTO paper_replay_points VALUES "
-                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                [(
-                    identifier, int(p["index"]), int(p["ts"]),
-                    float(p["close"]), float(p["equity"]),
-                    float(p["cash"]), float(p["position_qty"]),
-                    str(p["position_side"]),
-                    (float(p["avg_entry"])
-                     if p.get("avg_entry") is not None else None),
-                    float(p["unrealized_pnl"]),
-                    float(p["realized_pnl"]), float(p["fees_paid"]),
-                    float(p["drawdown_pct"]), p.get("signal"),
-                    int(p.get("fills") or 0),
-                    1 if p.get("risk_rejected") else 0,
-                ) for p in points])
+                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", point_rows)
     return identifier
 
 
@@ -1048,7 +1181,8 @@ def collect_replay(data_dir: str | Path | None = None, *,
         return empty
     try:
         with closing(sqlite3.connect(
-                f"file:{path}?mode=ro", uri=True, timeout=5)) as db:
+                Path(path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             runs = [dict(row) for row in db.execute(
                 "SELECT run_id, created_at, strategy_name, family, symbol, "

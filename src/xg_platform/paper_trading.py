@@ -19,6 +19,7 @@ import os
 import random
 import re
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -27,6 +28,49 @@ _ROOT = Path(__file__).resolve().parents[2]
 _STATE_DIR = _ROOT / "data" / "paper_trading"
 _ACCOUNT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _SYMBOL = re.compile(r"^[A-Z0-9]{2,16}-[A-Z0-9]{2,16}(-SWAP)?$")
+
+# R7 magnitude fences: prices/cash/notionals far beyond any real
+# instrument are refused up front so equity arithmetic cannot overflow
+# to inf/nan downstream (which would also poison JSON output).
+MAX_CANDLE_PRICE = 1e12
+MIN_CANDLE_PRICE = 1e-12
+MAX_INITIAL_CASH = 1e15
+MAX_NOTIONAL_CAP = 1e18
+MAX_SAMPLE_CANDLES = 100_000
+
+
+def is_valid_symbol(symbol: Any) -> bool:
+    """Whitelist check shared by strategies/lab/drill (pre-validation,
+    so a hostile symbol never reaches rendering or order entry)."""
+    return isinstance(symbol, str) and bool(_SYMBOL.match(symbol))
+
+
+def _finite_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or isinstance(value, (str, bytes)):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a finite number") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def _positive_number(value: Any, name: str,
+                     maximum: float | None = None) -> float:
+    number = _finite_number(value, name)
+    if number <= 0 or (maximum is not None and number > maximum):
+        bound = f" and <= {maximum:g}" if maximum is not None else ""
+        raise ValueError(f"{name} must be positive{bound}")
+    return number
+
+
+def _check_strategy_common(qty: Any, leverage: Any, symbol: Any) -> None:
+    _positive_number(qty, "qty", 1e12)
+    _positive_number(leverage, "leverage", 125.0)
+    if not is_valid_symbol(symbol):
+        raise ValueError(f"invalid symbol: {symbol!r:.64}")
 
 
 class PaperTradingError(ValueError):
@@ -49,12 +93,21 @@ class RiskLimits:
     maintenance_margin_rate: float = 0.005
 
     def __post_init__(self) -> None:
+        # Every field finite + in range (R7): a nan/inf/negative fee,
+        # slippage or margin rate previously slipped past the old
+        # positivity-only check and poisoned fills/liquidation math.
         for name in ("max_order_notional", "max_total_notional",
-                     "max_daily_loss", "max_leverage"):
-            if not getattr(self, name) > 0:
-                raise ValueError(f"{name} must be positive")
-        if self.max_leverage > 125:
-            raise ValueError("max_leverage cap is 125")
+                     "max_daily_loss"):
+            _positive_number(getattr(self, name), name, MAX_NOTIONAL_CAP)
+        _positive_number(self.max_leverage, "max_leverage", 125.0)
+        for name in ("taker_fee_rate", "maker_fee_rate",
+                     "maintenance_margin_rate"):
+            value = _finite_number(getattr(self, name), name)
+            if not 0 <= value < 1:
+                raise ValueError(f"{name} must be in [0, 1)")
+        slippage = _finite_number(self.slippage_bps, "slippage_bps")
+        if not 0 <= slippage < 10_000:
+            raise ValueError("slippage_bps must be in [0, 10000)")
 
 
 @dataclass
@@ -112,10 +165,12 @@ class PaperAccount:
     def __init__(self, *, initial_cash: float = 10_000.0,
                  limits: RiskLimits | None = None,
                  kill_switch_file: str | Path | None = None):
-        if not initial_cash > 0:
-            raise ValueError("initial_cash must be positive")
-        self.cash = float(initial_cash)
-        self.initial_cash = float(initial_cash)
+        cash = _positive_number(initial_cash, "initial_cash",
+                                MAX_INITIAL_CASH)
+        if limits is not None and not isinstance(limits, RiskLimits):
+            raise ValueError("limits must be RiskLimits")
+        self.cash = cash
+        self.initial_cash = cash
         self.limits = limits or RiskLimits()
         self.positions: dict[str, Position] = {}
         self.pending: list[PendingOrder] = []
@@ -181,8 +236,9 @@ class PaperAccount:
                     order_type: str = "market", price: float | None = None,
                     leverage: float = 1.0,
                     reduce_only: bool = False) -> Fill | PendingOrder:
-        if not _SYMBOL.match(symbol or ""):
-            raise self._reject("invalid symbol", symbol=symbol)
+        if not is_valid_symbol(symbol):
+            raise self._reject("invalid symbol",
+                               symbol=repr(symbol)[:64])
         if side not in ("buy", "sell"):
             raise self._reject("side must be buy or sell", side=side)
         if order_type not in ("market", "limit", "stop_loss",
@@ -191,8 +247,11 @@ class PaperAccount:
         if type(reduce_only) is not bool:
             raise self._reject("reduce_only must be bool",
                                reduce_only=repr(reduce_only))
-        if not qty > 0 or not math.isfinite(qty):
-            raise self._reject("qty must be positive", qty=qty)
+        try:
+            qty = _positive_number(qty, "qty", 1e12)
+            leverage = _finite_number(leverage, "leverage")
+        except ValueError as exc:
+            raise self._reject(str(exc)) from None
         if not 1 <= leverage <= self.limits.max_leverage:
             raise self._reject(
                 f"leverage {leverage} exceeds cap "
@@ -202,8 +261,12 @@ class PaperAccount:
             raise self._reject("no mark price; call on_price first",
                                symbol=symbol)
         ref_price = price if price is not None else mark
-        if not ref_price > 0:
-            raise self._reject("price must be positive", price=price)
+        try:
+            ref_price = _positive_number(ref_price, "price",
+                                         MAX_CANDLE_PRICE)
+        except ValueError:
+            raise self._reject("price must be positive/finite",
+                               price=repr(price)[:64]) from None
         if order_type != "market" and price is None:
             raise self._reject(f"{order_type} order requires price")
         notional = qty * ref_price
@@ -280,6 +343,10 @@ class PaperAccount:
             exec_price = mark * (1 - slip)
         fee = qty * exec_price * (self.limits.maker_fee_rate if maker
                                   else self.limits.taker_fee_rate)
+        if not (math.isfinite(exec_price) and exec_price > 0
+                and math.isfinite(fee)):
+            raise PaperTradingError(
+                "fill price/fee overflow; order refused")
         signed = qty if side == "buy" else -qty
         realized = 0.0
         pos = self.positions.get(symbol)
@@ -332,8 +399,14 @@ class PaperAccount:
     # -- market data / triggers ------------------------------------------
     def on_price(self, symbol: str, price: float, *,
                  day: str | None = None) -> list[Fill]:
-        if not price > 0:
-            raise PaperTradingError("price must be positive")
+        if not is_valid_symbol(symbol):
+            raise PaperTradingError(
+                f"invalid symbol: {symbol!r:.64}")
+        try:
+            price = _positive_number(price, "price", MAX_CANDLE_PRICE)
+        except ValueError:
+            raise PaperTradingError(
+                "price must be positive/finite") from None
         if day is not None and day != self.current_day:
             self.new_day(day)
         self.marks[symbol] = float(price)
@@ -502,23 +575,42 @@ class MovingAverageCross:
     def __init__(self, *, fast: int = 5, slow: int = 20, qty: float = 0.1,
                  leverage: float = 1.0, symbol: str = "BTC-USDT-SWAP",
                  direction: str = "long"):
+        if isinstance(fast, bool) or not isinstance(fast, int) \
+                or isinstance(slow, bool) or not isinstance(slow, int):
+            raise ValueError("fast/slow must be integers")
         if not 1 <= fast < slow:
             raise ValueError("require 1 <= fast < slow")
         if direction not in ("long", "both"):
             raise ValueError("direction must be 'long' or 'both'")
+        _check_strategy_common(qty, leverage, symbol)
         self.fast, self.slow = fast, slow
         self.qty, self.leverage, self.symbol = qty, leverage, symbol
         self.direction = direction
-        self._closes: list[float] = []
+        # Sliding windows with running sums: O(1) per candle instead
+        # of re-summing window slices (quadratic on large windows).
+        self._fast_window: deque[float] = deque(maxlen=fast)
+        self._slow_window: deque[float] = deque(maxlen=slow)
+        self._fast_sum = 0.0
+        self._slow_sum = 0.0
+        self._seen = 0
         self._prev_diff: float | None = None
 
     def on_candle(self, candle: Candle,
                   account: PaperAccount) -> Signal | None:
-        self._closes.append(candle.close)
-        if len(self._closes) < self.slow:
+        close = float(candle.close)
+        if len(self._fast_window) == self.fast:
+            self._fast_sum -= self._fast_window[0]
+        if len(self._slow_window) == self.slow:
+            self._slow_sum -= self._slow_window[0]
+        self._fast_window.append(close)
+        self._slow_window.append(close)
+        self._fast_sum += close
+        self._slow_sum += close
+        self._seen += 1
+        if self._seen < self.slow:
             return None
-        fast_ma = sum(self._closes[-self.fast:]) / self.fast
-        slow_ma = sum(self._closes[-self.slow:]) / self.slow
+        fast_ma = self._fast_sum / self.fast
+        slow_ma = self._slow_sum / self.slow
         diff = fast_ma - slow_ma
         prev, self._prev_diff = self._prev_diff, diff
         if prev is None:
@@ -537,12 +629,40 @@ class MovingAverageCross:
         return None
 
 
+def check_candle(candle: Any) -> Candle:
+    """Type/magnitude fence for one candle (shared by lab/backtest).
+
+    Rejects non-Candle rows, bool/str/non-finite prices and prices
+    outside [MIN_CANDLE_PRICE, MAX_CANDLE_PRICE] whose ratios could
+    overflow equity arithmetic.  OHLC consistency / ordering stay
+    with the stricter lab validator.
+    """
+    if not isinstance(candle, Candle):
+        raise PaperTradingError("candles must be Candle rows")
+    if isinstance(candle.ts, bool) or not isinstance(candle.ts, int) \
+            or abs(candle.ts) > 10**15:
+        raise PaperTradingError("candle timestamp must be a bounded int")
+    for value in (candle.open, candle.high, candle.low, candle.close):
+        number = _finite_number(value, "candle price")
+        if not MIN_CANDLE_PRICE <= number <= MAX_CANDLE_PRICE:
+            raise PaperTradingError(
+                "candle price magnitude out of supported range")
+    return candle
+
+
 def generate_sample_candles(*, count: int = 500, seed: int = 42,
                             start_price: float = 50_000.0) -> list[Candle]:
     """Deterministic synthetic candles (sine trend + seeded noise)."""
+    if isinstance(count, bool) or not isinstance(count, int) \
+            or not 1 <= count <= MAX_SAMPLE_CANDLES:
+        raise PaperTradingError(
+            f"count must be an integer in 1..{MAX_SAMPLE_CANDLES}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise PaperTradingError("seed must be an integer")
+    price = _positive_number(start_price, "start_price",
+                             MAX_CANDLE_PRICE)
     rng = random.Random(seed)
     candles: list[Candle] = []
-    price = start_price
     for i in range(count):
         drift = math.sin(i / 40.0) * 0.0015
         shock = rng.gauss(0, 0.004)
@@ -559,10 +679,19 @@ def run_backtest(strategy: Strategy, candles: list[Candle], *,
                  symbol: str = "BTC-USDT-SWAP",
                  initial_cash: float = 10_000.0,
                  limits: RiskLimits | None = None) -> dict[str, Any]:
+    if not is_valid_symbol(symbol):
+        raise PaperTradingError(f"invalid symbol: {symbol!r:.64}")
+    if isinstance(candles, (str, bytes)) or candles is None:
+        raise PaperTradingError("candles must be a sequence of Candle")
+    try:
+        rows = [check_candle(candle) for candle in candles]
+    except TypeError:
+        raise PaperTradingError(
+            "candles must be a sequence of Candle") from None
     account = PaperAccount(initial_cash=initial_cash, limits=limits)
     equity_curve: list[float] = []
     rejected = 0
-    for candle in candles:
+    for candle in rows:
         # Daily-loss breaker resets per calendar day: real candles carry
         # ms timestamps; synthetic ones are hourly indices.
         day = str(candle.ts // 86_400_000 if candle.ts > 10**11
@@ -593,9 +722,12 @@ def run_backtest(strategy: Strategy, candles: list[Candle], *,
                             qty=signal.qty, leverage=signal.leverage)
             except RiskRejectedError:
                 rejected += 1
-        equity_curve.append(account.equity())
-    if symbol in account.positions and candles:
-        account.on_price(symbol, candles[-1].close)
+        equity = account.equity()
+        if not math.isfinite(equity):
+            raise PaperTradingError("equity overflow during backtest")
+        equity_curve.append(equity)
+    if symbol in account.positions and rows:
+        account.on_price(symbol, rows[-1].close)
         account.close_position(symbol)
         equity_curve.append(account.equity())
     peak, max_drawdown = -math.inf, 0.0
@@ -607,7 +739,7 @@ def run_backtest(strategy: Strategy, candles: list[Candle], *,
     trades = len(account.closed_trades)
     return {
         "simulated": True,
-        "candles": len(candles),
+        "candles": len(rows),
         "initial_cash": initial_cash,
         "final_equity": round(account.equity(), 4),
         "total_return_pct": round(
@@ -640,7 +772,8 @@ def _save(account_name: str, account: PaperAccount) -> None:
     path = _state_path(account_name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(account.to_dict(), ensure_ascii=False),
+    tmp.write_text(json.dumps(account.to_dict(), ensure_ascii=False,
+                               allow_nan=False),
                    encoding="utf-8")
     os.replace(tmp, path)
 
@@ -678,10 +811,11 @@ def paper_trade(arguments: dict[str, Any]) -> str:
             generate_sample_candles(
                 count=int(_num(arguments, "candles", 500)),
                 seed=int(_num(arguments, "seed", 42))))
-        return json.dumps(report, ensure_ascii=False)
+        return json.dumps(report, ensure_ascii=False, allow_nan=False)
     account = _load(account_name)
     if action == "status":
-        return json.dumps(account.status(), ensure_ascii=False)
+        return json.dumps(account.status(), ensure_ascii=False,
+                           allow_nan=False)
     symbol = arguments.get("symbol") or "BTC-USDT-SWAP"
     try:
         if action == "mark":
@@ -718,6 +852,6 @@ def paper_trade(arguments: dict[str, Any]) -> str:
         _save(account_name, account)  # rejection audit must persist
         return json.dumps({"status": "risk_rejected", "reason": str(exc),
                            "account": account.status()},
-                          ensure_ascii=False)
+                          ensure_ascii=False, allow_nan=False)
     _save(account_name, account)
-    return json.dumps(result, ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False, allow_nan=False)

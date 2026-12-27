@@ -200,8 +200,28 @@ def _now(now: datetime | None) -> datetime:
     return stamp.astimezone(timezone.utc)
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    """Symlink/junction/reparse-point check via lstat (no follow)."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    attrs = getattr(info, "st_file_attributes", 0)
+    if stat.S_ISLNK(info.st_mode) or attrs & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
 def validate_write_target(relative_path: str, *, root: Path) -> Path:
-    """Resolve a write target inside root; parent must already exist."""
+    """Resolve a write target inside root; parent must already exist.
+
+    Every ancestor component below root is checked for
+    symlink/junction/reparse (R8 H2): checking only the direct
+    parent let ``docs`` -> ``config`` alias an approved
+    ``docs/sub/note.md`` write into ``config/sub/``.
+    """
     if not isinstance(relative_path, str) or "\x00" in relative_path:
         raise WriteApprovalError("invalid relative path")
     if len(relative_path) > 512 or relative_path.startswith(("/", "\\")) \
@@ -216,6 +236,16 @@ def validate_write_target(relative_path: str, *, root: Path) -> Path:
     if Path(parts[-1]).suffix.lower() not in _ALLOWED_TEXT_SUFFIXES:
         raise WriteApprovalError("file type is not allowed for approved writes")
     base = root.resolve(strict=True)
+    # Ancestor-by-ancestor link/junction/reparse refusal. The
+    # root itself is operator-configured and trusted; every
+    # component below it must be a real directory.
+    ancestor = base
+    for part in parts[:-1]:
+        ancestor = ancestor / part
+        if _is_link_or_reparse(ancestor):
+            raise WriteApprovalError(
+                "ancestor directory is a link/junction/reparse "
+                "point; aliased write targets are not allowed")
     parent = base.joinpath(*parts[:-1]) if len(parts) > 1 else base
     try:
         parent_resolved = parent.resolve(strict=True)
@@ -223,10 +253,10 @@ def validate_write_target(relative_path: str, *, root: Path) -> Path:
     except (OSError, ValueError):
         raise WriteApprovalError(
             "parent directory missing or escapes the project root") from None
-    if not parent_resolved.is_dir() or parent.is_symlink():
+    if not parent_resolved.is_dir() or _is_link_or_reparse(parent):
         raise WriteApprovalError("parent is not a real directory")
     target = parent_resolved / parts[-1]
-    if target.is_symlink():
+    if _is_link_or_reparse(target):
         raise WriteApprovalError("symbolic link targets are not allowed")
     return target
 
@@ -537,7 +567,29 @@ class WriteApprovalGate:
                             "expired before execution", stamp)
                 db.commit()
                 raise WriteApprovalError("approval expired; write refused")
-            target = validate_write_target(path, root=self.root)
+            try:
+                target = validate_write_target(path, root=self.root)
+                # Resolved-path identity recheck (R8 H2): the file
+                # about to be written must be exactly the submitted
+                # project-relative path (case-insensitive compare
+                # for Windows), not an alias into e.g. config/ via
+                # a junction, short name or other redirection that
+                # appeared after approval.
+                resolved_relative = target.relative_to(
+                    self.root.resolve(strict=True)).as_posix()
+                submitted = "/".join(
+                    path.replace("\\", "/").split("/"))
+                if resolved_relative.casefold() \
+                        != submitted.casefold():
+                    raise WriteApprovalError(
+                        "resolved target differs from submitted "
+                        "path; aliased write refused")
+            except WriteApprovalError:
+                self._audit(db, request_id, "execute_refused", "gate",
+                            f"path={path} target validation/alias "
+                            f"check failed", stamp)
+                db.commit()
+                raise
             current_sha = None
             if target.is_file():
                 current_sha = hashlib.sha256(target.read_bytes()).hexdigest()

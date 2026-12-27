@@ -300,7 +300,8 @@ def collect_scheduler_health(
         return empty
     try:
         with closing(sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True)) as db:
+                Path(db_path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             tables = {r[0] for r in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}

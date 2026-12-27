@@ -10,11 +10,14 @@ results are simulated; nothing here can place a real order.
 """
 from __future__ import annotations
 
+import math
+from collections import deque
 from typing import Any, Callable
 
 from xg_platform.paper_trading import (
-    Candle, MovingAverageCross, PaperAccount, RiskLimits, Signal,
-    run_backtest)
+    Candle, MovingAverageCross, PaperAccount, PaperTradingError,
+    RiskLimits, Signal, _check_strategy_common, _finite_number,
+    _positive_number, check_candle, is_valid_symbol, run_backtest)
 
 
 class RsiMeanReversion:
@@ -27,14 +30,20 @@ class RsiMeanReversion:
                  exit_level: float = 55.0, overbought: float = 70.0,
                  qty: float = 0.1, leverage: float = 1.0,
                  symbol: str = "BTC-USDT-SWAP", direction: str = "long"):
+        if isinstance(period, bool) or not isinstance(period, int):
+            raise ValueError("period must be an integer")
         if period < 2:
             raise ValueError("period must be >= 2")
+        oversold = _finite_number(oversold, "oversold")
+        exit_level = _finite_number(exit_level, "exit_level")
+        overbought = _finite_number(overbought, "overbought")
         if not 0 < oversold < exit_level < 100:
             raise ValueError("require 0 < oversold < exit_level < 100")
         if not exit_level < overbought < 100:
             raise ValueError("require exit_level < overbought < 100")
         if direction not in ("long", "both"):
             raise ValueError("direction must be 'long' or 'both'")
+        _check_strategy_common(qty, leverage, symbol)
         self.period, self.oversold = period, oversold
         self.exit_level, self.overbought = exit_level, overbought
         self.qty, self.leverage, self.symbol = qty, leverage, symbol
@@ -99,26 +108,56 @@ class Breakout:
     def __init__(self, *, lookback: int = 20, exit_lookback: int = 10,
                  qty: float = 0.1, leverage: float = 1.0,
                  symbol: str = "BTC-USDT-SWAP", direction: str = "long"):
+        if isinstance(lookback, bool) or not isinstance(lookback, int) \
+                or isinstance(exit_lookback, bool) \
+                or not isinstance(exit_lookback, int):
+            raise ValueError("lookbacks must be integers")
         if lookback < 2 or exit_lookback < 1:
             raise ValueError("lookbacks too small")
         if direction not in ("long", "both"):
             raise ValueError("direction must be 'long' or 'both'")
+        _check_strategy_common(qty, leverage, symbol)
         self.lookback, self.exit_lookback = lookback, exit_lookback
         self.qty, self.leverage, self.symbol = qty, leverage, symbol
         self.direction = direction
-        self._highs: list[float] = []
-        self._lows: list[float] = []
+        # Monotonic deques of (index, value): channel max/min in
+        # amortized O(1) per candle instead of re-scanning window
+        # slices (quadratic on large lookbacks).  Entries only ever
+        # hold prior candles, preserving the no-lookahead semantics.
+        self._max_high: deque[tuple[int, float]] = deque()
+        self._min_low: deque[tuple[int, float]] = deque()
+        self._exit_min_low: deque[tuple[int, float]] = deque()
+        self._exit_max_high: deque[tuple[int, float]] = deque()
+        self._seen = 0
+
+    @staticmethod
+    def _push(window: deque[tuple[int, float]], index: int,
+              value: float, *, want_max: bool) -> None:
+        while window and ((window[-1][1] <= value) if want_max
+                          else (window[-1][1] >= value)):
+            window.pop()
+        window.append((index, value))
+
+    @staticmethod
+    def _evict(window: deque[tuple[int, float]], oldest: int) -> None:
+        while window and window[0][0] < oldest:
+            window.popleft()
 
     def on_candle(self, candle: Candle,
                   account: PaperAccount) -> Signal | None:
         signal = None
         pos = account.positions.get(self.symbol)
         held = pos.qty if pos is not None else 0.0
-        if len(self._highs) >= self.lookback:
-            channel_high = max(self._highs[-self.lookback:])
-            channel_low = min(self._lows[-self.lookback:])
-            exit_low = min(self._lows[-self.exit_lookback:])
-            exit_high = max(self._highs[-self.exit_lookback:])
+        index = self._seen
+        if index >= self.lookback:
+            self._evict(self._max_high, index - self.lookback)
+            self._evict(self._min_low, index - self.lookback)
+            self._evict(self._exit_min_low, index - self.exit_lookback)
+            self._evict(self._exit_max_high, index - self.exit_lookback)
+            channel_high = self._max_high[0][1]
+            channel_low = self._min_low[0][1]
+            exit_low = self._exit_min_low[0][1]
+            exit_high = self._exit_max_high[0][1]
             if candle.close > channel_high and held <= 0:
                 signal = Signal("buy", self.qty + abs(held),
                                 self.leverage)
@@ -130,8 +169,15 @@ class Breakout:
                 signal = Signal("close", abs(held), pos.leverage)
             elif held < 0 and candle.close > exit_high:
                 signal = Signal("close", abs(held), pos.leverage)
-        self._highs.append(candle.high)
-        self._lows.append(candle.low)
+        self._push(self._max_high, index, float(candle.high),
+                   want_max=True)
+        self._push(self._min_low, index, float(candle.low),
+                   want_max=False)
+        self._push(self._exit_min_low, index, float(candle.low),
+                   want_max=False)
+        self._push(self._exit_max_high, index, float(candle.high),
+                   want_max=True)
+        self._seen += 1
         return signal
 
 
@@ -164,21 +210,33 @@ def compare_strategies(candles: list[Candle], *,
                        ) -> list[dict[str, Any]]:
     """Run every default strategy on the same dataset, same account
     terms. Buy-and-hold is included as a reference row (no fees)."""
+    if not is_valid_symbol(symbol):
+        raise PaperTradingError(f"invalid symbol: {symbol!r:.64}")
+    cash = _positive_number(initial_cash, "initial_cash", 1e15)
+    if isinstance(candles, (str, bytes)) or candles is None:
+        raise PaperTradingError("candles must be a sequence of Candle")
+    try:
+        checked = [check_candle(candle) for candle in candles]
+    except TypeError:
+        raise PaperTradingError(
+            "candles must be a sequence of Candle") from None
     rows: list[dict[str, Any]] = []
     for name, strategy in default_strategies(symbol, qty, leverage):
-        report = run_backtest(strategy, candles, symbol=symbol,
-                              initial_cash=initial_cash, limits=limits)
+        report = run_backtest(strategy, checked, symbol=symbol,
+                              initial_cash=cash, limits=limits)
         rows.append({"strategy": name, **report})
-    if len(candles) >= 2 and candles[0].close > 0:
+    if len(checked) >= 2 and checked[0].close > 0:
+        final_equity = cash * checked[-1].close / checked[0].close
+        if not math.isfinite(final_equity):
+            raise PaperTradingError("buy-and-hold equity overflow")
         rows.append({
             "strategy": "buy_and_hold(ref)",
             "simulated": True,
-            "candles": len(candles),
-            "initial_cash": initial_cash,
-            "final_equity": round(
-                initial_cash * candles[-1].close / candles[0].close, 4),
+            "candles": len(checked),
+            "initial_cash": cash,
+            "final_equity": round(final_equity, 4),
             "total_return_pct": round(
-                (candles[-1].close / candles[0].close - 1) * 100, 4),
+                (checked[-1].close / checked[0].close - 1) * 100, 4),
             "max_drawdown_pct": None,
             "trades": 0, "wins": 0, "win_rate_pct": 0.0,
             "fees_paid": 0.0, "risk_rejections": 0,
@@ -193,6 +251,9 @@ def parameter_sensitivity(candles: list[Candle], *,
                           limits: RiskLimits | None = None
                           ) -> list[dict[str, Any]]:
     """Small deterministic parameter grids per strategy family."""
+    if not is_valid_symbol(symbol):
+        raise PaperTradingError(f"invalid symbol: {symbol!r:.64}")
+    initial_cash = _positive_number(initial_cash, "initial_cash", 1e15)
     grids: list[tuple[str, Callable[[], Any]]] = []
     for fast, slow in ((3, 10), (5, 20), (10, 30), (20, 60)):
         grids.append((f"ma_cross({fast},{slow})", lambda f=fast, s=slow:
