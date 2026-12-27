@@ -365,3 +365,131 @@
 - 整合验收升级 20→26 项：新增只读检查「目标终身预算（跨运行上限）」（默认单次×10、硬顶 500 步/50 USD、验收目标用量剩余口径、非法预算拒绝）、「技能风险门（高风险默认禁用）」（七个 elevated 空状态默认关、标准默认开、未传技能 fail-closed）、「联邦审计链（检查点锚点）」（临时目录记录拒绝判定后哈希链+检查点校验、真只读不建库）、「知识文档版本溯源」（临时库 v1→v2、默认只看当前版、历史显式包含、引用哈希复验）、「检索评估与记忆衰减」（合成基准混合 Recall@10=1.00/MRR=1.00 三模式无降级、衰减只建议不删除）、「安全审计 R4 口径」（报告高危/中危修复与残余非对称签名口径）；结论行更新 v0.5，文档一致性新增 R4 报告校验。隔离沙箱口径不变，不污染真实 data/。
 - doctor 同步：安全门新增目标终身预算/技能风险门/联邦审计链/知识文档版本/检索评估与记忆衰减/安全审计 R4 六项只读检查（纯函数/空状态默认口径/真只读 verify/只读统计/合成基准/只读文档，偏离默认 warn、联邦审计链异常 fail+修复建议）；手册同步。
 - 发布包导出验证：`tools/export_package.py` 导出 0.5.0 可移植包并 verify 清单哈希/排除口径（不含 data/密钥，含 agent_goals/skills/federation/knowledge_base/retrieval_eval 与 SECURITY_AUDIT_R4 源码文档），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。
+
+## v0.6 第一轮：生产就绪准备（2026-12-26，零成本、不启动生产）
+- 上线清单 `production_readiness.build_launch_checklist`：五阶段 21 项（preflight→approval→install→verify→rollback），结构校验保证批准门在安装前、安装项带回滚、全部 `auto_execute=False`、H2-D 七项 NOT TESTED 逐项 blocking；生产入口 `tools/production_service_entry.py` 当前未实现，如实列为未满足 blocking。CLI `production_readiness.py checklist`。
+- 演练脚本只生成不执行：`scripts` 把 `production_rehearsal.ps1`（只读查服务状态+doctor+就绪聚合）、`install_production_services.ps1`、`rollback_production_services.ps1` 原子写入 data/ 并报 sha256（utf-8-sig、符号链接拒绝，同 scheduler 口径）。安装/回滚默认 dry-run 只打印计划命令；真正执行须 Cameron 单独批准+管理员+`-Execute`+交互输入确认短语，安装另有生产入口存在（当前必然拒绝）与同名服务不存在硬前置，只安装手动启动不自动启动，回滚只删服务不删数据。
+- UNKNOWN 处置骨架：`unknown-scan` 只读扫描 data/ 下 Guardian ledger 的 UNKNOWN_QUARANTINED 存量与围栏状态（mode=ro 不建库）；`unknown-validate` 校验处置证据包（四类 OS 证据齐全/签名摘要格式/带时区时间不超前/nonce 不重放/审计记录+审计员签字，≤256KB 限长读），缺失判定保持隔离；永不自动清除、永不重放，签名核验与状态迁移仍由既有 Guardian ledger 证据门执行。流程文档 `docs/PRODUCTION_READINESS.md`。
+- 上线前检查聚合：`readiness`（或 `doctor.py --production-readiness`）聚合 doctor 结论/清单校验/脚本生成状态/UNKNOWN 存量/blockers，结论最多 ready_for_approval，硬 blocker 时 not_ready 退出码 1；当前预期 not_ready（生产入口未实现+H2-D 现场验收未做+批准未下）。doctor 安全门新增「生产就绪准备」只读检查（清单校验+UNKNOWN 存量，默认 ok）。手册/quickstart/验收工具清单同步。新增测试 14 例（清单结构/篡改拒绝、脚本 dry-run 守卫、证据包校验、只读扫描、就绪聚合、doctor 集成、CLI，subprocess encoding=utf-8、sqlite closing）。不启动 Listener/SCM、不发真实请求。
+
+## v0.6 第二轮：非对称签名骨架（2026-12-26，零成本、离线）
+- 新增 `asymmetric_signing` 模块：Ed25519 按 RFC 8032 纯标准库实现（hashlib SHA-512 + 扩展坐标曲线运算，固定运算序列标量乘，RFC 向量互验），零第三方依赖。诚实标注：Python 大整数非恒定时间，接真实联邦传输前评估经审计密码库/操作系统密钥库。验签拒绝小阶点/非规范编码/S>=L；种子低熵拒绝；密钥文件 `data/federation/signing_key.json` 0600/拒链接/不覆盖，种子永不外发/入审计链。
+- 公钥钉住 `PinStore`（`data/federation/pinned_keys.json`，严 schema/篡改复验）：每实例至多一把 active，显式 `pin` 才信任，自报公钥不构成身份；有效期窗口按签发时判定，撤销立即生效且已撤销钥不得复用；轮换须旧钥授权+新钥持有双签证明（`build_rotation_proof`/`rotate`，证明 7 天内有效），旧钥转 retiring 过渡（默认 1 天、最长 30 天）后失效。
+- 联邦信封/回执升级：`build_delegation_envelope/build_acceptance_receipt(signing_keypair=...)` 附 `asymmetric_signature` 块（域分离 context=delegation_envelope/acceptance_receipt，旧版无块信封仍兼容）；`evaluate_delegation/verify_receipt(pin_store=...)` 钉住核验通过标注 `asymmetric_signature_verified=True/signature_scheme=ed25519-pinned`，已钉住实例缺失/伪造/未钉住自报钥一律拒绝（防降级，不回退 HMAC）。**传输未批准：验签通过受理上限仍 needs_confirmation，永不 acceptable**；`federation_status` 新增 `asymmetric_signing/transport_approved=False`，doctor/验收同步口径。
+- CLI `federation.py signing-key [--init]|pin-list|pin-add|pin-revoke|rotation-proof|pin-rotate` + `delegate --asymmetric`（UTF-8，拒绝退出码 2）；钉住/轮换/撤销/密钥初始化写入联邦审计链（只记 key_id）。手册/quickstart 同步。新增测试 21 例（RFC 向量、篡改/错钥/小阶/低熵、钉住拦截/撤销/过期、轮换双签与伪造证明、持久化篡改、信封回执验签与防降级、CLI 全流程，subprocess encoding=utf-8）。不启动 Listener/SCM、不发真实请求。
+
+## v0.6 第三轮：性能与可靠性第二轮（2026-12-26，零成本、离线）
+- 慢测试优化（不降覆盖）：多进程竞态测试非 Windows 改 fork 免子进程重导入（spawn 在节流环境撞 barrier 60s 超时，Windows 保持 spawn，断言不变）；`tools/knowledge.py` 重模块（agent_core/retrieval_eval/semantic_search/web_fetch）改按命令惰性导入；PBKDF2 600k 与 CLI 子进程覆盖有意保留。报告 `docs/PERFORMANCE_R2.md`。
+- 数据库索引：记忆 `(namespace, created_at DESC)` + expires 部分索引（recall 命名空间分支补 LIMIT 2000）、知识 `(is_current, fetched_at DESC, doc_id DESC)`、告警 `(acknowledged, last_at DESC)` + `(dedupe_key, acknowledged)`、审计链 NULL 行部分索引；`chain_values` 拆分聚合走索引（语义不变）、`verify_chain` 流式迭代内存 O(1)。EXPLAIN QUERY PLAN 断言走索引。
+- 并发/故障扩展与真 bug 修复：新增 `tests/test_performance_r2.py` 10 例（索引计划、联邦审计 6 线程并发不分叉、记忆+知识混合负载、锁库 fail-closed、DB 截断 verify 不崩、kill -9 中途追加链完整）。并发测试抓到联邦审计检查点窗口 bug（提交后独立事务写检查点，并发误报不一致），修复为插入+检查点同一写事务并去写后全链复验；崩溃窗口检查点领先一行仍 fail-closed。不启动 Listener/SCM、不发真实请求。
+
+## v0.6 收官（版本 0.6.0 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 0.6.0：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README 测试基线更新为 Linux 1943 tests（Windows 复验待连接恢复，不冒充 Windows 全绿）并补生产就绪/非对称签名/性能 R2 能力清单；CHANGELOG 新增 0.6.0 条目（三轮能力 + 未开启与残余）。
+- 整合验收升级 26→29 项：新增只读检查「生产就绪准备（不启动生产）」（21 项清单校验、批准门在安装前、全部手动执行、演练/安装/回滚脚本模板默认 dry-run 与确认短语、UNKNOWN 存量 0 且证据不足保持隔离，验收不生成脚本）、「非对称签名与公钥钉住」（Ed25519 RFC 8032 向量、载荷签名与篡改判定、自报公钥不构成身份、钉住后核验、撤销立即拒绝，内存内完成不落盘密钥、传输未批准）、「性能与可靠性 R2」（临时库记忆/知识/告警/审计链索引与 EXPLAIN QUERY PLAN、审计链校验、报告 1943/零新增/fail-closed 口径，不依赖墙钟）；结论行更新 v0.6，文档一致性新增 PRODUCTION_READINESS/PERFORMANCE_R2 报告校验，隔离沙箱同步拷贝两报告。隔离口径不变，不污染真实 data/。
+- doctor 同步：安全门新增非对称签名与公钥钉住（状态口径 + RFC 向量内存核验，不读本机种子）、性能与可靠性 R2（报告口径 + 索引代码标记 + 内存审计链校验，不写 root/data）；生产就绪准备已于本版首轮接入。偏离默认 warn+修复建议；手册同步验收 29 项与 doctor 检查清单。
+- 发布包导出验证：`tools/export_package.py` 导出 0.6.0 可移植包并 verify 清单哈希/排除口径（不含 data/密钥，含 production_readiness/asymmetric_signing/acceptance/doctor 源码与 PRODUCTION_READINESS/PERFORMANCE_R2 文档），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。Windows 全量复验待连接恢复，预期 1943/1943。
+
+## v0.7 第一轮：智能体协作深化（2026-12-26，零成本、离线模拟）
+- 新增 `team_orchestration` 模块：专家竞标 `TeamAuction`（任务能力由目标领域决定、与专长路由同口径，竞标者须持有该能力；综合分=适配 55%+历史成功率 25%+负载余量 20%；审计员永不竞标、未启用只 plan-only 中标、合格者满载排队不超载、无合格者不派单）；批量分配按优先级贪心更新模拟负载做负载均衡，输出最终负载与方差。负载/容量/成功率为模拟输入，严格校验（未知智能体/NaN/越界 fail-closed）。
+- 冲突仲裁 `ConflictArbiter`（审计员裁决）：安全优先——主张含写/交易/控制等越界动作直接否决并升级 Cameron，能力越界/未注册/审计员提案否决；其余按证据完整度 60%+置信度 40% 评分（未启用降权标注只规划），分差在平局阈值内升级人工不强行裁决，全部否决无胜者。裁决永不构成写/交易授权。
+- 团队绩效 `TeamPerformance`：成功率 45%+审计通过率 35%+低返工 20% 评分分级 A-D，无记录 insufficient_data 不冤枉闲置角色；瓶颈识别（利用率≥85%）与角色优化建议（考虑启用/过载分流/质量/审计/闲置分流）只建议，不自动启用角色/改权限/改注册表。
+- CLI `collaboration.py bid|assign-batch --sample|arbitrate --sample|performance --sample`（UTF-8，拒绝退出码 2）。手册同步。新增测试 16 例（竞标分配/plan-only/无竞标者/满载排队/批量均衡/校验、仲裁采纳/越界升级/能力否决/平局升级/全否决、绩效评分分级/建议/校验、CLI subprocess encoding=utf-8）。不启动 Listener/SCM、不发真实请求、不执行工具。
+
+## v0.7 第二轮：数据可视化深化（2026-12-26，零成本、离线）
+- 可视化聚合扩展 `visualization.collect_visualization`：协作（派单流向 routed→executor、各智能体任务量/成功率/审计 PASS·FAIL）、绩效（每日成功率走势+各智能体成功率）、预算（目标终身预算步数/成本累计用量与利用率、接近上限/耗尽计数，累计以 goal_steps 为准）、趋势异常标注 `detect_trend_anomalies`（中位数/MAD 稳健 z 分数检出尖峰/骤降，样本不足不标注，只标注不处置）。逐源只读降级、计数钳制、标签渲染层转义口径不变。
+- 控制台工作台图表卡新增协作条形/绩效折线/预算利用率条/异常列表（全 esc() 转义、零外部资源、安全口径不变）；静态仪表盘 CHARTS 区同步协作/绩效/预算/异常。
+- 仪表盘报告导出 `report_export` + CLI `tools/report_export.py html|pdf|both [--days]`：HTML 自包含单文件（内联 CSS/SVG、CSP 禁脚本、可打印，含协作/绩效/预算/异常）；PDF 为标准库手写最小 PDF 1.4 ASCII 指标摘要骨架（中文明细见 HTML，如实标注）；只写 data/reports/ 原子落盘。手册/quickstart/验收工具清单同步。不启动 Listener/SCM、不发真实请求。
+
+## v0.7 第三轮：安全审计 R5（2026-12-26，零成本、离线）
+- 三路独立只读审计 v0.6/v0.7 新模块（A production_readiness/asymmetric_signing，B team_orchestration/性能 R2，C visualization/report_export），报告 `docs/SECURITY_AUDIT_R5.md`。高危 3、中危 21、低危多项，全部修复，新增回归 86 例（test_security_audit_r5_a 45 / b 28 / c 13）。
+- A 路：撤销/过期省略签名与 pin_store 漏传降级拒绝、signed_at 回填窗口交集、UNKNOWN 证据结构校验不构成清除依据（恒 keep_quarantined）与扫描 fail-closed blockers、PinStore DoS 缓存与 HMAC 完整性（pinned_keys.key）、祖先 junction 拒绝、生产脚本哈希清单与 scripts --verify、正则 fullmatch/弱种子/同钥多实例拒绝。
+- B 路：仲裁能力白名单分级+规范化扫描（写/交易/代码一律升级）、竞标危险目标 escalated、检查点并发重试与显式 recover_in_flight（持续领先 fail-closed 保尾删检出）、仲裁门槛与 winner_mode、绩效缺失维度重归一与矛盾不评分、recall 私有/共享分限额、verify_chain 单事务与 chain_values DISTINCT 校验、CLI 模拟不建库 plan_only 退出码 3、触发器拒绝追加。
+- C 路：预算聚合与执法口径对齐（units/Decimal/非法全额）、source_health 降级标注、聚合超时与行数上限、截断真实总量、reports symlink 拒绝与 DB URI 编码、数值钳制、标题脱敏、成对导出随机文件名。
+- 行为变化：pin 回滚被拒、祖先 junction 落盘 fail-closed、危险竞标 escalated、报告文件名随机后缀、预算利用率口径变严、UNKNOWN 扫描损坏 DB 为 blocker。残余：纯 Python Ed25519 非恒定时间、检查点领先与尾删不可区分须人工恢复、Windows 密钥 DACL 未强制、确认短语非批准绑定。不启动 Listener/SCM、不发真实请求。Linux 全量 2054 tests（基线失败 6/99/10 不变，零新增相关失败），Windows 复验待连接恢复。
+
+## v0.7 收官（版本 0.7.0 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 0.7.0：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README 测试基线更新为 Linux 2054 tests（Windows 复验待连接恢复，不冒充 Windows 全绿）并补协作竞标仲裁/可视化报告能力清单；CHANGELOG 新增 0.7.0 条目（三轮能力 + 未开启与残余）。
+- 整合验收升级 29→32 项：新增只读检查「协作竞标与仲裁（离线模拟）」（真实注册表竞标 plan-only/assigned 如实标注、危险目标 escalated、安全仲裁 upheld、越界主张升级、绩效只建议不改权限，不执行工具）、「可视化报告（离线渲染）」（验收数据协作/绩效/预算/异常聚合、HTML 零外部资源与 CSP、PDF 骨架、逐源健康标注，内存渲染不落盘）、「安全审计 R5 口径」（高危 3/中危 21/86 例回归与残余、Windows 待复验）；结论行更新 v0.7，文档一致性新增 SECURITY_AUDIT_R5 报告与 README 索引校验、手册命令清单新增 collaboration.py，隔离沙箱同步拷贝 R5 报告。隔离口径不变，不污染真实 data/。
+- doctor 同步：安全门新增协作竞标与仲裁（合成注册表离线模拟：plan-only 中标、危险目标 escalated、越界仲裁升级、能力白名单）、可视化报告（只读聚合+内存渲染不落盘，逐源降级如实标注）、安全审计 R5（报告残余口径）。偏离默认 warn+修复建议；手册同步验收 32 项与 doctor 检查清单。
+- 发布包导出验证：`tools/export_package.py` 导出 `xuangge-ai-platform-0.7.0.zip`（487 文件、zip 2,012,166 字节、sha256 `d4c5c863…c040c`，排除统计全 0）并 verify 清单哈希/排除口径（不含 data/密钥，含 team_orchestration/visualization/report_export/acceptance/doctor 源码与 SECURITY_AUDIT_R5 文档），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。Windows 全量复验待连接恢复，预期 2054/2054。
+
+## v0.8 第一轮：插件与技能市场深化（2026-12-26，零成本、本地离线）
+- 新增 `marketplace` 模块统一已装清单（8 技能+4 插件：版本/启用/分类/评分/依赖/风险）；版本管理与更新检查对离线清单（默认 `data/marketplace_updates.json`，严格 schema：未知字段/重复/超限/符号链接拒绝，不存在按已装同版本样本）逐包判定 update_available（patch/minor/major 破坏性标注）/up_to_date/not_in_manifest/incompatible_platform/dependency_conflict，附依赖计划与未装新包；永不自动下载/安装/启用，技能更新后须重新 enable 口径不变。
+- 依赖冲突解决：版本区间约束（>=min 且 <max）回溯求解（有界节点预算、确定性、选最高可行版本、依赖先行拓扑序），区间无交集/缺失/依赖环判 conflict 并说明原因，永不静默降级；兼容性矩阵逐格标注依赖 ok/missing/too_old/too_new 与清单最新版平台兼容。
+- 使用统计与推荐：插件用量跨日聚合（调用/失败/成功率/活跃天）+ 技能运行只读聚合（成功率/待优化），损坏数据源降级标注；推荐按评分/常用分类亲和/未启用/可用更新/同类替代/查询命中确定性打分并说明理由，只推荐不自动启用/安装。
+- CLI `tools/marketplace.py inventory|check-updates|matrix|resolve|usage|recommend [--json]`（UTF-8，清单/约束非法退出码 2，冲突/不兼容退出码 1）。手册/quickstart/验收工具清单同步。新增测试 14 例（版本分类/约束解析/清单严校验、更新状态与冲突平台、回溯求解/冲突缺失环/矩阵、用量聚合与损坏降级/推荐打分、CLI subprocess encoding=utf-8、sqlite closing）。不启动 Listener/SCM、不发真实请求。
+
+## v0.8 第二轮：自动化深化（2026-12-26，零成本、离线）
+- 规则链：`automation_rules` 新增 `rule_executed` 事件（condition `source_rule` 指定上游名/id、省略为任意其他规则，`status` 默认 executed 可选 failed）；自身执行永不触发自己，跳过/拒绝记录不传播。执行记录新增 `chain_id/chain_depth/parent_execution_id`（旧库加列迁移、历史行不回填伪造链）；tick 拓扑排序使链同格逐级传播（与添加顺序无关），有界防环=同链同一规则只执行一次（`skipped_chain_cycle`）+链深上限 5（`skipped_chain_depth`）+既有冷却/每日上限/tick 上限，跳过留痕去重不刷屏。链中每条规则仍过全部校验与动作白名单，链不构成授权。CLI `rules.py add --event rule_executed --source-rule <上游> [--chain-status failed]`。
+- 新增 `automation_deepening` 只读聚合（不建库、不执行、不联网）：`analyze_rule_chains/collect_rule_chains` 静态链图（边/DFS 环路径/最长链/通配与缺失上游警告）；`build_schedule_calendar` 定时任务（scheduled_jobs）+定时规则（schedule 事件）未来 1..31 天发生投影按日分组（间隔算术跳步、单源 500/总量 2000 截断明示、禁用标明、损坏行警告降级）；`evaluate_automation_effectiveness` 近 1..365 天规则触发/成功率/跳过/逐规则逐动作/链统计+定时任务运行+节省时间估算（透明人工耗时假设表可覆盖、失败扣处理耗时、恒标 estimate 非实测，无数据 insufficient_data 不编造成功率）。CLI `rules.py chains|calendar [--days]|effectiveness [--days] [--json]`，只读命令不建库、参数非法退出码 2。手册/quickstart 同步。新增测试 12 例（同 tick 传播与顺序无关、通配自触发排除、成环有界终止、深度上限、失败链、缺失上游、静态环/最长链、旧库迁移、日历投影/截断/损坏降级、效果指标与估算/空数据、CLI subprocess encoding=utf-8、sqlite closing）。不启动 Listener/SCM、不发真实请求。
+
+## v0.8 第三轮：安全审计 R6（2026-12-26，零成本、离线）
+- 三路独立只读审计 v0.7 收官/v0.8 新模块（A marketplace，B automation chain，C calendar/effectiveness），报告 `docs/SECURITY_AUDIT_R6.md`。高危 1、中危 17（含中高/中低）、低危多项，全部修复，新增回归 70 例（test_security_audit_r6_a 29 / b 24 / c 17）。
+- A 路：依赖求解按 (kind,name) 分池+platform 过滤+降级标 breaking、清单单 fd 围栏读防 TOCTOU/FIFO、用量 sqlite 预算/真表/拒链接、插件与清单文本终端注入统一拒绝、降级错误全命令披露、求解预算降级与全局缓存、JSON 重复键拒绝、推荐高风险降权提示、回退次高可行版、未验证清单来源标注。
+- B 路：并发 tick 原子认领（BEGIN IMMEDIATE+pending 账本+水位条件更新，遗留 pending 转 unknown 不重放）、入队 payload 归一+route 白名单堵同义词报告/抓取、自循环与告警回触发排除、enabled_since 基线防陈旧重放、状态损坏全 fail-closed、名称/id 碰撞禁止与 source 固化、事件按序消费与终局不重报、日计数 SQL 聚合与记录保留、终端注入拒绝、tick_cap 落库、CRUD 审计、报告 pending 不计成功不传播链。
+- C 路：sqlite URI 转义防 #/? 截断读外部库、effectiveness 分母纳入全部失败类与 running/pending 单列、SQL 窗口聚合与投影预算/源上限/字符串截断防 DoS、损坏行降级不崩、chains 迭代 DFS、日历投影 tick 同口径复验与冷却/日限封顶、naive 时间统一 UTC、验收新增日历效果步（33 项）与 R5 结构化校验、doctor 新增日历效果检查。
+- 行为变化：跨 kind 依赖不再互满足、清单异常显式报错；并发 tick 只执行一次、入队特殊面拒绝、陈旧事件不触发；日历无效定义标 invalid 且次数封顶、效果成功率口径变严。残余：离线清单无签名（已标注未验证）、Windows 无 O_NOFOLLOW 靠 reparse+身份兜底、崩溃外部副作用 unknown 人工核对、效果统计无哈希链、README 基线留收官更新。不启动 Listener/SCM、不发真实请求。Linux 全量 2150 tests（基线 2080+70，failures=6/errors=99/skipped=10 不变，零新增相关失败），compileall 通过，Windows 复验待连接恢复，预期 2150/2150。
+
+## v0.8 收官（版本 0.8.0 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 0.8.0：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README 测试基线更新为 Linux 2150 tests（Windows 复验待连接恢复，不冒充 Windows 全绿）并补市场/自动化深化能力清单与 R6 索引；CHANGELOG 新增 0.8.0 条目（三轮能力 + 未开启与残余）。
+- 整合验收升级 33→36 项：新增只读检查「插件与技能市场（本地离线）」（12 包分池清单、离线同版本 up_to_date、依赖求解拓扑序/冲突、推荐不自动启用）、「自动化规则链（有界防环）」（临时库同 tick 传播、chain_id/深度留痕、深度上限 5 超限跳过、水位不重放）、「安全审计 R6 口径」（高危 1/中危 17/70 例回归与残余、Windows 待复验）；结论行更新 v0.8，文档一致性新增 SECURITY_AUDIT_R6 结构化校验与 README 索引、隔离沙箱同步拷贝 R6 报告。隔离口径不变，不污染真实 data/。
+- doctor 同步：安全门新增插件与技能市场（只读清单/离线判定/求解，不安装）、自动化规则链（静态分析合成核验+现有链只读）、安全审计 R6（报告残余口径）三项检查，偏离默认 warn+修复建议；手册同步验收 36 项与 doctor 检查清单。
+- 发布包导出验证：`tools/export_package.py` 导出 `xuangge-ai-platform-0.8.0.zip`（496 文件、zip 2,116,277 字节、sha256 `395eaac9…85bbeeb`，排除统计全 0）并 verify 清单哈希/排除口径（不含 data/密钥，含 marketplace/automation_deepening/automation_rules/acceptance/doctor 源码与 SECURITY_AUDIT_R6 文档），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。Windows 全量复验待连接恢复，预期 2150/2150。
+
+## v0.9 第一轮：量化交易准备深化（2026-12-26，零成本、纯模拟）
+- 新增 `paper_lab` 模块。模拟盘回放仪表 `ReplayDashboardSession/build_replay_dashboard`：离线 K 线逐根确定性回放（play/pause/tick/step/seek/reset 状态机，无线程/定时器/行情源，seek 回退重建精确复现），帧快照有界（max_frames 200 自动放大步长），权益/价格 sparkline、回撤/日亏接近熔断/熔断/kill/保证金占用/风控拒绝告警与告警时间线，finish 评分卡与纯回放一致。
+- 策略参数稳健性扫描 `run_robustness_scan`：逐参数单因素邻域扰动（默认 ±10%/±20%）+ 费用/滑点成本压力（x2/x3），整数取整重复邻居跳过不双计、无效邻居（如 fast>=slow）如实报告不钳制；邻域收益中位数/IQR/最差/盈利占比/评分保留/最差回撤/逐参数敏感度与最敏感参数，判定 robust/watch/fragile/insufficient 与参数尖峰/成本敏感标记；总工作量上限 100 万 candle-runs 拒绝超限（R4 口径）。禁止据此挑参上实盘。
+- 风控熔断演练 `run_circuit_breaker_drill`：合成价格路径五场景逐项 PASS/FAIL+证据——日亏熔断（开仓拦截、reduce-only 平仓放行）、kill switch（拦截/平仓/解除恢复）、挂单触发时拦截丢弃并审计、次日重置可重开、10x 强平保护；参数使强平先于熔断时诚实 FAIL 不调参掩盖；只用内存 kill switch，不碰真实账户/key/文件开关。
+- CLI `strategy_lab.py dashboard|robustness --sample|--file` 与 `drill`（UTF-8，参数非法退出码 2，演练 FAIL 退出码 1）。手册/quickstart 同步。新增测试 15 例（回放控制/seek 精确/finish 一致/帧上限/告警、稳健性结构去重/无效邻居/趋势平台/校验与工作量上限、熔断五场景/强平优先诚实 FAIL/校验/确定性、CLI subprocess encoding=utf-8）。不启动 Listener/SCM、不发真实请求、不接真实交易。Linux 全量 2165 tests（基线 2150+15，failures=6/errors=99/skipped=10 不变，零新增相关失败），compileall 通过，Windows 复验待连接恢复，预期 2165/2165。
+
+## v0.9 第二轮：多模态深化（2026-12-26，零成本、离线模拟）
+- 语音会话状态机 `VoiceSession`（multimodal 扩展）：idle/listening/clarifying/awaiting_confirmation/speaking/ended，逻辑时钟确定性推进（时钟倒退拒绝）；听不清有界澄清重试、待确认可取消/被新指令顶替、播报中 feed 打断（barge-in）、确认/澄清/聆听超时丢弃待确认回 idle（fail-closed，过期确认不被救活）。语音说「确认」只记录意图转 `confirmed_pending_external`，永不构成授权；会话本身不执行工具，历史有界 100 条。
+- 截图任务理解流水线 `run_screenshot_pipeline/run_screenshot_file_pipeline`：元数据→OCR 骨架→路由→确认门四阶段报告；OCR 默认禁用引擎零调用只报 metadata_only 不臆测，启用只接受注入本地引擎；OCR 写意图 blocked_write、execute 须二次确认、问题本身写意图在 OCR 未启用时也不掩盖；流水线 `dispatch_ready` 恒 False，文件版围栏单次读取。附可选脱敏播报稿。
+- 播报队列 `SpeechQueue`：critical>high>normal>low、同级 FIFO；入队一律经播报稿重建脱敏（现成稿件也重建）；dedupe_key 幂等、TTL 逻辑时钟过期、满员仅更紧急条目可淘汰最低优先级最旧条目否则拒绝、打断可回队、取消/清空；只排稿不合成语音、不起线程。
+- CLI `multimodal.py session|screenshot|speech-queue`（UTF-8，拒绝退出码 2）；`multimodal_status` 新增 voice_session/screenshot_pipeline/speech_queue 口径。手册/quickstart 同步。新增测试 19 例（会话就绪/确认不授权/取消顶替/澄清上限/超时/打断/校验、流水线禁用零调用/写拦截/execute 确认/问题写意图/围栏、队列优先级/去重 TTL/溢出/打断脱敏、CLI subprocess encoding=utf-8）。不启动 Listener/SCM、不发真实请求。
+
+## v0.9 第三轮：安全审计 R7（2026-12-26，零成本、离线）
+- 三路独立只读审计 v0.8 收官/v0.9 新模块（A paper_lab，B multimodal deepening，C 集成面 acceptance/doctor/文档），报告 `docs/SECURITY_AUDIT_R7.md`。高危 2、中危 19、低危多项，全部修复，新增回归 77 例（test_security_audit_r7_a 27 / b 30 / c 20）。
+- A 路：二次项 DoS 改增量游标/前缀统计/滑动窗口/单调队列（100k 根约 1.6–2.3s）+grid 预算与窗口上限；--candles 生成前上限；inst_id/symbol/params 终端注入与 K 线文件围栏读；RiskLimits 全字段有限区间、价格量级与溢出业务错误、json allow_nan=False；无有效邻居渲染与畸形文件退出码归一；drill 放宽披露、末帧标注、seek 保护、robust 基准非盈利压 watch。
+- B 路：播报脱敏 NFKC+同形映射补 is 赋值/Basic/Bearer 冒号/私钥头/空格分组/OTP；dispatch_ready 收窄白名单无参只读、敏感工具需确认、确认词非 awaiting 走澄清；空队列注入保留、播报状态同步、回队不丢条目、超时全入口、时钟不被失败毒化、dedupe 紧急升级、OCR 截断与交易意图不掩盖；confirmed 带 requires_external_approval、CLI cap 与 mock 标注。
+- C 路：v0.9 真实探针并入验收既有步（保持 36 项，删 paper_lab/篡改语音确认不再假 PASS）、doctor 新增 paper_lab 检查、REQUIRED_TOOLS 补齐；验收豁免披露 PASS_WITH_WARNINGS；check_docs 项数/子命令真校验；doctor WAL sidecar 报告与 warn 口径变严；审计步措辞诚实化；quickstart critical 退出码 1。
+- 行为变化：非法 RiskLimits/symbol/窗口/K 线拒绝；语音派发收窄；验收 verdict 可带警告；doctor warn 变严。残余：版本/基线统一留 v0.9 收官轮、脱敏模式匹配局限、Windows 围栏竞态。不启动 Listener/SCM、不发真实请求。Linux 全量 2261 tests（基线 2184+77，failures=6/errors=99/skipped=10 不变，零新增相关失败），compileall 通过，Windows 复验待连接恢复，预期 2261/2261。
+
+## v0.9 收官（版本 0.9.0 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 0.9.0：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README 测试基线更新为 Linux 2261 tests（Windows 复验待连接恢复，不冒充 Windows 全绿）并补量化模拟实验室/多模态深化能力清单与 R7 索引；CHANGELOG 新增 0.9.0 条目（三轮能力 + 未开启与残余）。
+- 整合验收升级 36→39 项：v0.9 探针自既有量化/多模态步拆出独立成步——新增只读检查「量化模拟实验室（纯模拟）」（paper_lab 回放 seek 精确/帧上限、robustness 工作量拒绝、drill 五场景 PASS，合成纸面账户）、「多模态深化（会话/截图/播报）」（语音确认不授权/确认超时丢弃、截图 OCR 禁用零调用且 dispatch 恒 False、播报队列优先级+脱敏）、「安全审计 R7 口径」（高危 2/中危 19/77 例回归与残余、Windows 待复验）；结论行更新 v0.9，文档一致性新增 SECURITY_AUDIT_R7 结构化校验与 README 索引、隔离沙箱同步拷贝 R7 报告。隔离口径不变，不污染真实 data/。
+- doctor 同步：安全门新增安全审计 R7（报告残余口径，复用验收结构化校验）；模拟盘实验室 paper_lab 与多模态深化探针此前已接入。偏离默认 warn+修复建议；手册同步验收 39 项与 doctor 检查清单。
+- 发布包导出验证：`tools/export_package.py` 导出 `xuangge-ai-platform-0.9.0.zip`（503 文件、zip 2,191,382 字节、sha256 `1ea3699c…20d96`，排除统计全 0）并 verify 清单哈希/排除口径（不含 data/密钥，含 paper_lab/multimodal/acceptance/doctor 源码与 SECURITY_AUDIT_R7 文档），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。Windows 全量复验待连接恢复，预期 2261/2261。
+
+## v1.0 准备第一轮：全平台整合演练（2026-12-26，零成本、离线）
+- 新增 `integration_drill` 模块 + CLI `tools/integration_drill.py e2e|fault|checklist|all [--json]`（UTF-8，FAIL 退出码 1、参数非法 2）。全部在临时隔离沙箱运行（复用验收沙箱搭建口径：真实 config/skills/plugins/pipelines+版本文档，data 全新隔离），不污染真实 data/，不启动 Listener/SCM、不发网络请求、不连真实/本地模型、不接真实交易、不读凭据值；报告带 safety 标志且不泄漏沙箱绝对路径。
+- 端到端场景演练 6 段：对话（只读执行+审计 id、写意图 blocked_write 拦截文件完好）→自主目标（自分解+自检 PASS、终身预算内）→多智能体协作（研究→执行→审计三段、审计员 safety_supervisor 独立复核 PASS、未启用量化角色 planned_only 只规划不执行）→报告（审批门落盘）→签名备份（verify+restore_drill，不触碰现网）→健康/审计链/控制台聚合（不启动服务）。单段失败如实 FAIL 不拖垮其余段。
+- 故障恢复演练 7 段：队列 stale running 回收 failed 未自动重放；目标中断回收 failed+审计事件、新鲜 running 不误伤；备份字节篡改校验拒绝且原备份完好；审计链行篡改哈希检出；损坏数据库 fail-closed 报 issue 不崩溃；篡改备份拒绝恢复且现网未改动；改动文件经签名备份回滚至原哈希且恢复前自动备份生成。
+- 演练发现并修复：`data_backup.verify_backup` 篡改压缩流可抛 `zlib.error`（非 OSError）穿透调用方，现归一为 ok=False fail-closed 报告；`_extract_verified` 解压压缩流异常归一为 BackupError。回归覆盖多篡改位置+非 zip 垃圾。
+- v1.0 上线清单草案 `docs/V1_LAUNCH_CHECKLIST.md`（由清单数据渲染，文档与数据对照校验）：20 项分 preflight/drill/approval/launch/verify/rollback，状态 draft_not_approved、全部 pending、auto_execute=False、approval_required=True；结构校验强制批准门在 launch 前、必需项齐全（Windows 全量复验/验收/doctor/备份/UNKNOWN 零/演练双项/Cameron 批准及生产 Listener/SCM、真实模型、OKX 实盘、联邦互联各自单独批准/版本统一/发布包/健康复查/回滚双项）、回滚阶段齐全。清单不构成上线批准，v1.0 发布不自动开启任何真实能力。手册/quickstart/验收工具清单同步（验收仍共 39 项，本轮不升版本）。
+- 新增测试 9 例（端到端全链路+安全标志+路径不泄漏、故障恢复七段、备份篡改 fail-closed、清单草案校验/篡改拒绝/文档对照、CLI all --json/checklist/markdown/非法模式退出码，subprocess encoding=utf-8、sqlite closing）。Linux 全量 2270 tests（基线 2261+9，failures=6/errors=99/skipped=10 不变，零新增相关失败），compileall 通过，Windows 复验待连接恢复，预期 2270/2270。
+
+## v1.0 准备第二轮：文档与发布完善（2026-12-26，零成本、离线）
+- 新增 `documentation` 模块 + CLI `tools/docs_check.py check|generate-api [--json]`（UTF-8，校验失败退出码 1、参数非法 2）。check 真只读静态 AST 分析：手册覆盖 tools/ 全部 37 个 CLI（补齐此前未入手册的 fetch_candles/backtest_report/h2d_acceptance 并标注联网/模拟/隔离口径），204 条 `py tools\x.py` 示例逐条校验工具存在、84 个 --选项与 argparse 声明一致、258 个子命令（含表格备选）与声明/分发一致；README/手册/架构/API/迁移/CHANGELOG 相对链接全校验；架构过期口径拒绝；API 参考新鲜度逐字校验；迁移指南版本/口径校验。generate-api 只原子写 docs/API_REFERENCE.md 并拒绝符号链接。
+- 架构文档 `docs/ARCHITECTURE.md` 由第一阶段基线重写为当前口径：设计原则、交互/编排/安全/记忆知识/工具/存储分层、数据流、模块地图、未开启与残余；README 与手册新增架构/API/迁移入口。
+- API 参考 `docs/API_REFERENCE.md` 由源码 AST 确定性生成（125 个公开模块、434 个公开类、387 个公开函数，含类公开方法名；私有模块不收录），无时间戳可复现，docs_check 防漂移。
+- 迁移/升级指南 `docs/MIGRATION_GUIDE.md`：通用升级流程（停进程→升级前备份→保留 data/→逐级升级→doctor/acceptance/docs_check 验证→回滚，UNKNOWN 绝不自动重放）、0.2→0.9 逐版数据兼容与行为变化（备份签名与 --allow-unsigned-legacy、技能重新 enable、终身预算、联邦检查点、知识版本、规则链、市场不自动下载等）、兼容矩阵与验证回滚清单、Windows 复验口径。
+- 集成同步：验收 check_docs 并入文档全校验且 REQUIRED_TOOLS 扩至 37，隔离沙箱拷贝架构/API/迁移文档；doctor 必需路径新增三份文档；quickstart 命令目录新增 docs_check；README 测试基线更新 Linux 2284（Windows 待复验）。新增测试 14 例（手册全覆盖/坏选项子命令/未文档化工具、API 覆盖/新鲜度/原子写与链接拒绝、架构迁移口径、坏链与漂移检出、CLI check/generate-api/非法退出码，subprocess encoding=utf-8）。不启动 Listener/SCM、不发真实请求。Linux 全量 2284 tests（基线 2270+14，failures=6/errors=99/skipped=10 不变，零新增相关失败），compileall 通过，Windows 复验待连接恢复，预期 2284/2284。
+
+## v1.0 准备第三轮：安全审计 R8 全平台终审（2026-12-26，零成本、离线）
+- 三路独立只读审计 integration_drill/documentation/全平台残余（R1–R7 逐项复核），报告 `docs/SECURITY_AUDIT_R8.md`。高危 7、中危 22、低危多项，全部修复，新增回归 69 例（test_security_audit_r8_a 26 / b 26 / c 17）。
+- A 路：沙箱拷贝拒链接/junction+大小数量上限+有界流拷贝（acceptance 共用处统一修）；工具读根参数化透传沙箱根（XG_PROJECT_READ_ROOT 构造方给值，哨兵实测真实 data 不可见）；setup 失败进 FAIL 报告、detail 脱敏（bidi/密钥/多路径）、整体 deadline、磁盘 caveat 降 PASS_WITH_WARNINGS、沙箱 config 收紧、清单校验全函数+render 转义、回滚证据收紧、清理 caveat；验收并入 drill 独立探针、production_started 改未实测口径。
+- B 路：文档围栏限长读（FIFO/设备/链接拒绝，doctor 同步）、链接线性扫描防 ReDoS、API 生成默认值脱敏+docstring 转义、坏模块不 fail-open、手册示例绕过封堵（python/斜杠/短选项/字面量兜底删除，计数 205/85/271 全过）、链接围栏+锚点、README/CHANGELOG 版本校验、write TOCTOU/junction 复检、错根 generate 拒绝、problems 清洗+文档密钥扫描、总量预算。
+- C 路：发布包文本密钥形态扫描（真实树零误报）+sidecar O_EXCL 拒链接、verify_package zip bomb 上限流式哈希、write_approval 祖先链接拒绝+execute 落点复核、SQLite 只读 URI 全仓转义 16 处、code_sandbox 默认不执行+流式限长读、审计链覆盖明示、播报脱敏补 secret key/mnemonic/pin、h2d UTF-8。
+- 行为变化：沙箱/演练工具只读沙箱根、演练 verdict 可带警告、文档校验更严、API 签名默认值渲染 =…、发布包密钥文本排除、写批准祖先链接拒绝、沙箱默认 not_enabled。残余：Windows 实机未验、密钥形态扫描非完备、standard 技能默认启用待拍板、now 注入/审计 status 字段等历轮残余口径如实。不启动 Listener/SCM、不发真实请求。Linux 全量 2353 tests（基线 2284+69，failures=6/errors=99/skipped=10 不变，零新增相关失败），compileall 通过，Windows 复验待连接恢复，预期 2353/2353。
+
+## v1.0 收官准备（版本 1.0.0 候选 + 整合验收升级，2026-12-26，零成本）
+- 版本号统一 1.0.0 候选：`src/xg_platform/__init__.py` `__version__` 唯一版本源，pyproject/README 当前版本/控制台页脚（注入）/doctor/发布包清单同口径；README/CHANGELOG/架构/迁移指南/上线清单全标注候选版，正式发布须 Cameron 批准+Windows 复验。README 测试基线更新为 Linux 2353 tests（Windows 复验待连接恢复，预期 2353/2353，不冒充 Windows 全绿）并补整合演练/文档完善能力清单；CHANGELOG 新增 1.0.0 候选条目（整合演练/文档完善/R8 终审 + 未开启与残余），原「未发布」节并入本版。
+- 整合验收升级 39→42 项：新增只读检查「全平台整合演练（隔离离线）」（真实端到端 6/6+故障恢复 7/7 演练、safety 标志、清单草案不构成上线批准）、「文档完整性（只读校验）」（6 份文档/手册示例 205 条/链接/API 新鲜度/迁移 0.2→1.0 全校验）、「安全审计 R8 口径」（高危 7/中危 22/69 例回归与残余、Windows 待复验）；结论行更新 v1.0 候选，文档一致性新增 SECURITY_AUDIT_R8 结构化校验与 README 索引、隔离沙箱同步拷贝 R8 报告与上线清单。隔离口径不变，不污染真实 data/。
+- doctor 同步：安全门新增全平台整合演练（清单草案只读校验+文档对照，不跑演练）、文档完整性（静态只读全校验）、安全审计 R8（报告残余口径）三项检查，偏离默认 warn+修复建议；手册同步验收 42 项与 doctor 检查清单；迁移指南补 1.0 候选章节，文档校验迁移版本覆盖扩至 1.0，API 参考重新生成。
+- 发布包导出验证：`tools/export_package.py` 导出 `xuangge-ai-platform-1.0.0.zip`（516 文件、zip 2,328,439 字节、sha256 `f2f34053…5e5e0a`，排除统计全 0）并 verify 清单哈希/排除口径（不含 data/密钥，含 integration_drill/documentation/acceptance/doctor 源码与 SECURITY_AUDIT_R8/V1_LAUNCH_CHECKLIST/API_REFERENCE/MIGRATION_GUIDE 文档），验证后清理 staging 生成物。不启动 Listener/SCM、不发真实请求。Windows 全量复验待连接恢复，预期 2353/2353；正式发布须 Cameron 批准。
+
+## v1.0.0 正式发布（2026-12-27，零成本）
+- Cameron 批准正式发布并推 GitHub（「你看着办」，2026-12-27）。v0.6–v1.0 已于 2026-12-27 12:35 同步到 Cameron 电脑并 Windows 复验通过：全量 2353 passed、9 skipped，整合验收 42/42 PASS。
+- 文档去「候选」标注：README/CHANGELOG/架构/迁移指南/上线清单/用户手册/API 参考与 acceptance/doctor/integration_drill 措辞统一为 1.0.0 正式版（2026-12-27 发布），测试断言同步；历史轮次记录与审计报告 R5–R8 的当时口径保留为历史记录，验收探针详情更新为 Windows 已复验。
+- 安全门不变：生产 Listener/SCM、真实远程模型/API key、联邦互联、OKX 实盘仍未开启，各自须 Cameron 单独批准；v1.0 发布不自动开启任何一项。

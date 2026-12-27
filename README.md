@@ -1,9 +1,10 @@
 # 轩哥 AI 智能体平台
 
-> 当前版本：0.5.0（本地优先、零成本离线运行）
-> 测试基线：1898/1898（Windows 全量验证，2026-12-26；v0.5 收官基线）
+> 当前版本：1.0.0（正式版，2026-12-27 发布；本地优先、零成本离线运行）
+> 测试基线：2353 tests（Windows 全量复验 2026-12-27：2353 passed、9 skipped；整合验收 42/42 PASS）
 > 变更记录：[CHANGELOG.md](CHANGELOG.md)；发布前检查：[docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)
 > 新手入口：`py tools\quickstart.py` 一键体检+演示；完整说明见 [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
+> 架构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；API 参考：[docs/API_REFERENCE.md](docs/API_REFERENCE.md)；迁移/升级：[docs/MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md)
 
 ## 项目目标
 
@@ -77,8 +78,8 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
   本地 OCR 骨架默认禁用；语音/OCR 输入永不构成授权。
 - **协作网络骨架（v0.3）**：多实例身份/能力广告/委托信封与回执/
   信任分级/记忆共享策略，全部离线不联网不监听；外部实例默认
-  untrusted、记忆默认不共享、委托受理永不 acceptable
-  （HMAC 无法核验对端），接网前须非对称签名+公钥钉住。
+  untrusted、记忆默认不共享、委托受理永不 acceptable；
+  非对称签名与公钥钉住骨架见 v0.6，真实传输仍须单独批准。
 - **本地模型对话（v0.4）**：对话/总结/审查可走 Ollama 本地模型
   （显式 `--enable-local` 才连回环，默认 Mock 降级并标注来源），
   输出净化+结构校验，审查仅建议不覆盖平台审计结论，
@@ -106,6 +107,75 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 - **安全审计 R4（v0.5）**：三路独立只读审计 v0.4/v0.5 新模块，
   高危 5/中危 28/低危多项全部 fail-closed 修复并配 61 例回归；
   残余见 `docs/SECURITY_AUDIT_R4.md`。
+- **生产就绪准备（v0.6，不启动生产）**：五阶段 21 项上线清单
+  （批准门在安装前、全部手动执行、H2-D 七项 NOT TESTED 逐项
+  blocking）、演练/安装/回滚脚本只生成不执行（默认 dry-run，
+  真执行须批准+管理员+`-Execute`+确认短语）、UNKNOWN 处置
+  证据包校验与只读扫描（证据不足保持隔离、永不自动清除/重放）、
+  上线前就绪聚合（结论最多 ready_for_approval，当前 not_ready）。
+- **非对称签名与公钥钉住（v0.6，离线骨架）**：Ed25519 按
+  RFC 8032 纯标准库实现，密钥种子只存本机；对端公钥须本地
+  显式钉住才核验身份，自报公钥不构成信任，撤销立即生效，
+  轮换须旧钥+新钥双签；已钉住实例缺失/伪造签名防降级拒绝。
+  传输未批准，验签通过受理上限仍为人工确认；纯 Python 非
+  恒定时间，接传输前评估经审计密码库/操作系统密钥库。
+- **性能与可靠性 R2（v0.6）**：慢测试优化不降覆盖、记忆/知识/
+  告警/审计链索引与查询计划断言、审计链流式校验内存 O(1)、
+  并发压力与故障注入扩展；修复联邦审计检查点并发窗口，
+  崩溃窗口仍 fail-closed。报告 `docs/PERFORMANCE_R2.md`。
+- **智能体协作竞标与仲裁（v0.7，离线模拟）**：专家按适配/
+  历史成功率/负载余量竞标，批量分配负载均衡，满载排队不超载；
+  未启用角色只能 plan-only 中标，审计员永不竞标执行，危险目标/
+  能力一律 escalated 不派单。冲突由审计员安全优先仲裁，越界
+  主张否决并升级 Cameron，平局不强行裁决；团队绩效只给优化
+  建议，不自动启用角色或改权限。中标/裁决永不构成执行授权。
+- **数据可视化与报告导出（v0.7）**：协作派单流向与审计裁决、
+  每日/各智能体绩效、目标终身预算利用率、趋势异常标注
+  （中位数/MAD，只标注不处置）进入控制台与静态仪表盘；
+  自包含 HTML 报告（内联 CSS/SVG、CSP 禁脚本、零外部资源，
+  可打印）与标准库 PDF 指标摘要可离线导出到 `data/reports/`，
+  逐源健康/降级如实标注，文件名随机后缀不覆盖。
+- **安全审计 R5（v0.7）**：三路独立只读审计 v0.6/v0.7 新模块
+  （生产就绪/非对称签名/协作/可视化/报告导出），高危 3/中危 21/
+  低危多项全部 fail-closed 修复并配 86 例回归；残余见
+  `docs/SECURITY_AUDIT_R5.md`。
+- **插件与技能市场（v0.8，本地离线）**：已装 8 技能+4 插件统一
+  清单（版本/启用/分类/评分/依赖/风险），对离线清单查更新
+  （破坏性标注、依赖计划、平台兼容、回退次高可行版）、依赖
+  版本区间回溯求解（按 kind 分池、冲突/缺失/环判 conflict、
+  永不静默降级）、兼容性矩阵、使用统计与本地推荐（只推荐
+  不自动启用）；永不自动下载/安装/启用，离线清单未签名
+  如实标注未验证来源。
+- **自动化深化（v0.8）**：规则链（`rule_executed` 事件同 tick
+  拓扑传播、chain_id/深度/父执行留痕、同链只执行一次防环、
+  链深上限 5、并发 tick 原子认领、陈旧事件不重放，链不构成
+  授权）、定时日历投影（投影前同口径复验、无效定义标 invalid
+  不投影、冷却/日限封顶）、效果评估（成功率分母含全部失败类、
+  节省时间透明假设估算非实测），全部只读聚合不执行。
+- **安全审计 R6（v0.8）**：三路独立只读审计市场/规则链/
+  日历效果，高危 1/中危 17/低危多项全部 fail-closed 修复
+  并配 70 例回归；残余见 `docs/SECURITY_AUDIT_R6.md`。
+- **量化模拟实验室（v0.9，纯模拟）**：模拟盘回放仪表（逐根确定性
+  回放、seek 精确重建、帧上限、风控告警时间线）、策略参数稳健性
+  扫描（邻域扰动+成本压力、尖峰/成本敏感标记、工作量上限拒绝）、
+  风控熔断五场景演练（日亏熔断/kill switch/挂单拦截/次日重置/
+  强平保护，诚实 FAIL 不调参掩盖）；不接真实交易，非投资建议。
+- **多模态深化（v0.9，离线模拟）**：语音会话状态机（澄清重试、
+  待确认取消/顶替/超时丢弃、播报打断；语音确认只记录意图、
+  永不构成授权）、截图任务理解流水线（OCR 默认禁用零调用只报
+  元数据、写意图拦截、dispatch 恒 False）、播报队列（优先级/
+  去重/TTL/溢出淘汰，入队一律脱敏重建，只排稿不合成语音）。
+- **安全审计 R7（v0.9）**：三路独立只读审计 paper_lab/多模态
+  深化/集成面，高危 2/中危 19/低危多项全部 fail-closed 修复
+  并配 77 例回归；残余见 `docs/SECURITY_AUDIT_R7.md`。
+- **全平台整合演练与文档完善（v1.0）**：端到端+故障恢复
+  演练（隔离沙箱离线、崩溃回收绝不自动重放、篡改检出与签名
+  备份回滚）、v1.0 上线清单草案（全部 pending、永不自动执行、
+  不构成上线批准）；手册命令/示例全验证、架构文档、API 参考
+  自动生成、0.2→1.0 迁移指南，文档完整性只读校验防漂移。
+- **安全审计 R8（v1.0 终审）**：三路独立只读审计整合演练/
+  文档校验/全平台残余，高危 7/中危 22/低危多项全部 fail-closed
+  修复并配 69 例回归；残余见 `docs/SECURITY_AUDIT_R8.md`。
 - **交易铺路（模拟）**：OKX 只读连接器骨架（GET 白名单、传输禁用、
   无 key）、纸面交易、多策略回测与策略实验室（参数网格、样本外
   过拟合检测、评分卡、逐根回放落表、风控报告）；无实盘，
@@ -128,15 +198,21 @@ set PYTHONPATH=src&& py -m unittest discover -s tests
 - 交易分阶段：只读 → 模拟 → 小额实盘（明确批准+风险限额+熔断开关），
   永不开启提币权限；回测不构成投资建议。
 - 结果未知（崩溃/中断）标记待审计，绝不自动重放。
-- 已知残余风险见 `docs/SECURITY_AUDIT_R4.md`；接真实模型/联邦传输/
-  开启沙箱/网页抓取/实盘前须处理对应项。
+- 已知残余风险见 `docs/SECURITY_AUDIT_R8.md`、`docs/SECURITY_AUDIT_R7.md`、`docs/SECURITY_AUDIT_R6.md`、`docs/SECURITY_AUDIT_R5.md`、
+  `docs/PRODUCTION_READINESS.md` 与 `docs/PERFORMANCE_R2.md`；
+  接真实模型/联邦传输/开启沙箱/网页抓取/实盘前须处理对应项。
 
 ## 文档索引
 
 - [docs/USER_MANUAL.md](docs/USER_MANUAL.md)：用户手册（命令速查+安全边界）
 - `docs/AGENT_RUNTIME.md`：智能体运行时逐轮记录
 - `docs/SECURITY_AUDIT_R1.md` / `docs/SECURITY_AUDIT_R2.md` /
-  `docs/SECURITY_AUDIT_R3.md` / `docs/SECURITY_AUDIT_R4.md`：安全审计报告
+  `docs/SECURITY_AUDIT_R3.md` / `docs/SECURITY_AUDIT_R4.md` /
+  `docs/SECURITY_AUDIT_R5.md` / `docs/SECURITY_AUDIT_R6.md` /
+  `docs/SECURITY_AUDIT_R7.md` /
+  `docs/SECURITY_AUDIT_R8.md`：安全审计报告
+- `docs/PRODUCTION_READINESS.md`：生产上线清单/演练脚本/UNKNOWN 处置
+- `docs/PERFORMANCE_R1.md` / `docs/PERFORMANCE_R2.md`：性能与可靠性报告
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录
 - `docs/RELEASE_CHECKLIST.md`：发布检查清单
 - `docs/H2D_ACCEPTANCE_R1.md`：H2-D 隔离验收记录
