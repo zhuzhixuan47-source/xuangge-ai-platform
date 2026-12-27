@@ -186,7 +186,8 @@ def _ro_query(db_path: Path, query: str, params: tuple = ()):
         return None
     try:
         with closing(sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True)) as db:
+                Path(db_path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             return [dict(r) for r in db.execute(query, params)]
     except sqlite3.Error:
@@ -1499,14 +1500,33 @@ def _trends_section(trends: dict) -> str:
 
 def _viz_count(value) -> int:
     number = _finite_float(value)
-    return max(0, int(number)) if number is not None else 0
+    if number is None:
+        return 0
+    return max(0, min(int(number), 10 ** 9))
+
+
+def _viz_rows(value, limit: int) -> list[dict]:
+    """渲染直调有界：列表截断 + 非 dict 条目容错跳过。"""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [e for e in value[:limit] if isinstance(e, dict)]
+
+
+def _viz_width(width, default: int = 720) -> int:
+    number = _finite_float(width)
+    if number is None:
+        return default
+    return max(320, min(int(number), 2000))
 
 
 def daily_bar_svg(daily: list, width: int = 720,
                   height: int = 200) -> str:
     """按日完成量柱状（完成绿 + 其他琥珀堆叠，纯 SVG）。"""
+    daily = _viz_rows(daily, 90)
     if not daily:
         return ""
+    width = _viz_width(width)
+    height = max(80, min(_viz_count(height) or 200, 600))
     pad, bottom, top = 34, 30, 16
     peak = max([_viz_count(d.get("total")) for d in daily] + [1])
     slot = (width - pad - 14) / len(daily)
@@ -1519,7 +1539,8 @@ def daily_bar_svg(daily: list, width: int = 720,
             f'class="gridline"/><text x="4" y="{y+4:.1f}" '
             f'class="svg-label">{peak * (4 - i) / 4:.0f}</text>')
     for i, entry in enumerate(daily):
-        completed = _viz_count(entry.get("completed"))
+        completed = min(_viz_count(entry.get("total")),
+                        _viz_count(entry.get("completed")))
         other = _viz_count(entry.get("total")) - completed
         x = pad + i * slot + (slot - bar_w) / 2
         base = height - bottom
@@ -1551,10 +1572,12 @@ def daily_bar_svg(daily: list, width: int = 720,
 
 def success_donut_svg(success: dict, size: int = 170) -> str:
     """成功率环形图（纯 SVG stroke-dasharray）。"""
-    rate = _finite_float((success or {}).get("rate"))
+    success = success if isinstance(success, dict) else {}
+    rate = _finite_float(success.get("rate"))
     if rate is None:
         return '<p class="empty">暂无任务记录，成功率待积累。</p>'
     rate = min(1.0, max(0.0, rate))
+    size = max(80, min(_viz_count(size) or 170, 400))
     radius, stroke = 66, 18
     circ = 2 * 3.141592653589793 * radius
     center = size / 2
@@ -1583,7 +1606,10 @@ def success_donut_svg(success: dict, size: int = 170) -> str:
 
 def tool_bars_svg(distribution: dict, width: int = 720) -> str:
     """工具调用分布横向条（纯 SVG，标签转义）。"""
-    tools = (distribution or {}).get("tools") or []
+    tools = _viz_rows(
+        (distribution or {}).get("tools")
+        if isinstance(distribution, dict) else None, 16)
+    width = _viz_width(width)
     if not tools:
         return '<p class="empty">暂无工具调用记录。</p>'
     row_h, label_w = 26, 210
@@ -1594,7 +1620,8 @@ def tool_bars_svg(distribution: dict, width: int = 720) -> str:
     parts = []
     for i, tool in enumerate(tools):
         count = _viz_count(tool.get("count"))
-        share = _finite_float(tool.get("share")) or 0.0
+        share = max(0.0, min(1.0,
+                             _finite_float(tool.get("share")) or 0.0))
         y = 6 + i * row_h
         bar_w = (width - label_w - 110) * count / peak
         color = colors[i % len(colors)]
@@ -1603,7 +1630,8 @@ def tool_bars_svg(distribution: dict, width: int = 720) -> str:
             f'{_esc(str(tool.get("tool_id") or "")[:30])}</text>'
             f'<rect x="{label_w}" y="{y+3}" width="{max(2.0, bar_w):.1f}" '
             f'height="13" rx="3" fill="{color}" fill-opacity=".85">'
-            f'<title>{_esc(tool.get("tool_id"))} {count} 次</title></rect>'
+            f'<title>{_esc(str(tool.get("tool_id") or "")[:80])} '
+            f'{count} 次</title></rect>'
             f'<text x="{label_w+bar_w+8:.1f}" y="{y+14}" '
             f'class="svg-label">{count} · {share*100:.0f}%</text>')
     return (f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
@@ -1612,8 +1640,14 @@ def tool_bars_svg(distribution: dict, width: int = 720) -> str:
 
 def activity_heatmap_svg(activity: dict, width: int = 720) -> str:
     """近 7 天 × 24 小时活动热力（任务+工具调用，纯 SVG）。"""
-    grid = (activity or {}).get("grid") or []
-    dates = (activity or {}).get("dates") or []
+    activity = activity if isinstance(activity, dict) else {}
+    grid = activity.get("grid") or []
+    grid = [row[:24] if isinstance(row, (list, tuple)) else []
+            for row in grid[:31]] if isinstance(grid, (list, tuple)) \
+        else []
+    dates = activity.get("dates") or []
+    dates = dates[:31] if isinstance(dates, (list, tuple)) else []
+    width = _viz_width(width)
     if not grid:
         return '<p class="empty">暂无活动记录。</p>'
     label_w, top, cell_h = 64, 20, 22
@@ -1645,7 +1679,11 @@ def activity_heatmap_svg(activity: dict, width: int = 720) -> str:
 def memory_growth_svg(memory: dict, width: int = 720,
                       height: int = 190) -> str:
     """记忆增长曲线（累计条数面积图，纯 SVG）。"""
-    points = (memory or {}).get("points") or []
+    points = _viz_rows(
+        (memory or {}).get("points")
+        if isinstance(memory, dict) else None, 366)
+    width = _viz_width(width)
+    height = max(80, min(_viz_count(height) or 190, 600))
     if not points:
         return '<p class="empty">暂无长期记忆数据。</p>'
     pad, bottom, top = 40, 26, 14
@@ -1681,6 +1719,107 @@ def memory_growth_svg(memory: dict, width: int = 720,
         f'class="svg-label">{last} · 累计 {values[-1]} 条</text></svg>')
 
 
+def _pct_text(rate) -> str:
+    value = _finite_float(rate)
+    return "—" if value is None else f"{max(0.0, min(1.0, value))*100:.0f}%"
+
+
+def collab_bars_svg(collab: dict, width: int = 720) -> str:
+    agents = _viz_rows(
+        (collab or {}).get("agents")
+        if isinstance(collab, dict) else None, 24)
+    width = _viz_width(width)
+    if not agents:
+        return '<p class="empty">暂无协作任务记录。</p>'
+    row_h, label_w = 26, 170
+    height = row_h * len(agents) + 8
+    peak = max([_viz_count(a.get("total")) for a in agents] + [1])
+    parts = []
+    for i, agent in enumerate(agents):
+        total = _viz_count(agent.get("total"))
+        done = min(total, _viz_count(agent.get("completed")))
+        y = 6 + i * row_h
+        bar_w = (width - label_w - 190) * total / peak
+        done_w = bar_w * done / total if total else 0
+        parts.append(
+            f'<text x="4" y="{y+14}" class="svg-label">'
+            f'{_esc(str(agent.get("agent") or "")[:24])}</text>'
+            f'<rect x="{label_w}" y="{y+3}" width="{max(2.0, bar_w):.1f}" '
+            f'height="13" rx="3" fill="#ffb020" fill-opacity=".55">'
+            f'<title>{_esc(str(agent.get("agent") or "")[:80])} '
+            f'共 {total} 任务</title></rect>'
+            f'<rect x="{label_w}" y="{y+3}" width="{max(0.0, done_w):.1f}" '
+            f'height="13" rx="3" fill="#8b5cff" fill-opacity=".9"/>'
+            f'<text x="{label_w+bar_w+8:.1f}" y="{y+14}" '
+            f'class="svg-label">{total} · 成功 '
+            f'{_pct_text(agent.get("success_rate"))} · 审计 PASS '
+            f'{_viz_count(agent.get("audit_pass"))}/FAIL '
+            f'{_viz_count(agent.get("audit_fail"))}</text>')
+    return (f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="协作智能体任务量">{"".join(parts)}</svg>')
+
+
+def budget_bars_svg(budget: dict, width: int = 720) -> str:
+    goals = _viz_rows(
+        (budget or {}).get("goals")
+        if isinstance(budget, dict) else None, 24)
+    width = _viz_width(width)
+    if not goals:
+        return '<p class="empty">暂无目标预算数据。</p>'
+    row_h, label_w = 26, 230
+    height = row_h * len(goals) + 8
+    track = width - label_w - 150
+    parts = []
+    for i, goal in enumerate(goals):
+        util = _finite_float(goal.get("utilization"))
+        ratio = max(0.0, min(1.0, util)) if util is not None else 0.0
+        y = 6 + i * row_h
+        color = ("#ff4d6d" if ratio >= 1 else
+                 "#ffb020" if ratio >= 0.8 else "#00b7ff")
+        parts.append(
+            f'<text x="4" y="{y+14}" class="svg-label">'
+            f'{_esc(str(goal.get("title") or "")[:26])}</text>'
+            f'<rect x="{label_w}" y="{y+3}" width="{track}" height="13" '
+            f'rx="3" fill="#1d3557"/>'
+            f'<rect x="{label_w}" y="{y+3}" '
+            f'width="{max(2.0, track*ratio):.1f}" height="13" rx="3" '
+            f'fill="{color}" fill-opacity=".9">'
+            f'<title>{_esc(str(goal.get("title") or "")[:80])} 利用率 '
+            f'{_pct_text(util)}</title></rect>'
+            f'<text x="{width-142}" y="{y+14}" class="svg-label">'
+            f'{_pct_text(util)} · {_viz_count(goal.get("steps_used"))}/'
+            f'{_viz_count(goal.get("steps_cap"))} 步</text>')
+    return (f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="目标终身预算利用率">{"".join(parts)}</svg>')
+
+
+def _performance_html(perf: dict) -> str:
+    daily = _viz_rows(
+        (perf or {}).get("daily")
+        if isinstance(perf, dict) else None, 90)
+    rated = [p for p in daily if p.get("success_rate") is not None]
+    if not rated:
+        return '<p class="empty">绩效走势待积累。</p>'
+    rows = "".join(
+        f"<tr><td>{_esc(str(p.get('date') or '')[5:])}</td>"
+        f"<td>{_pct_text(p.get('success_rate'))}</td>"
+        f"<td>{_viz_count(p.get('completed'))}/"
+        f"{_viz_count(p.get('total'))}</td></tr>" for p in rated)
+    return ('<div class="tablewrap"><table><tr><th>日期</th>'
+            '<th>成功率</th><th>完成/总数</th></tr>'
+            + rows + "</table></div>")
+
+
+def _anomalies_html(anomalies: list) -> str:
+    if not anomalies:
+        return ('<p class="empty">近窗口未检出趋势异常'
+                '（中位数/MAD 稳健口径，只标注不处置）。</p>')
+    items = "".join(
+        f"<li>⚠️ {_esc(str(a.get('note') or '')[:200])}</li>"
+        for a in _viz_rows(anomalies, 50))
+    return f"<ul>{items}</ul>"
+
+
 def _visualization_section(viz: dict) -> str:
     head = '<section class="card"><h2>数据图表 CHARTS</h2>'
     viz = viz or {}
@@ -1712,6 +1851,14 @@ def _visualization_section(viz: dict) -> str:
             + activity_heatmap_svg(activity)
             + f'<h3>记忆增长曲线（近 {days} 天）</h3>'
             + memory_growth_svg(viz.get("memory_growth") or {})
+            + '<h3>协作：智能体任务量与审计裁决</h3>'
+            + collab_bars_svg(viz.get("collaboration") or {})
+            + '<h3>绩效：每日成功率</h3>'
+            + _performance_html(viz.get("performance") or {})
+            + '<h3>预算：目标终身预算利用率</h3>'
+            + budget_bars_svg(viz.get("budget") or {})
+            + '<h3>趋势异常标注</h3>'
+            + _anomalies_html(viz.get("anomalies") or [])
             + "</section>")
 
 

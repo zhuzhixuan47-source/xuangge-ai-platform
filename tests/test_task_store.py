@@ -1,5 +1,6 @@
 import tempfile
 import multiprocessing
+import os
 import threading
 import unittest
 from unittest.mock import patch
@@ -55,7 +56,7 @@ class TaskStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = str(Path(temp) / "tasks.json")
             TaskStore(path)
-            ctx = multiprocessing.get_context("spawn")
+            ctx = multiprocessing.get_context("spawn" if os.name == "nt" else "fork")
             processes = [ctx.Process(target=_create_tasks_in_process, args=(path, 12, i))
                          for i in range(4)]
             for process in processes: process.start()

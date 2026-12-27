@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(format_acceptance(report))
-    return 0 if report["verdict"] == "PASS" else 1
+    return 0 if report["verdict"] in ("PASS", "PASS_WITH_WARNINGS") else 1
 
 
 if __name__ == "__main__":

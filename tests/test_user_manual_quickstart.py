@@ -70,8 +70,10 @@ class UserManualTests(unittest.TestCase):
                               f"quickstart 命令未进手册：{tool}")
 
     def test_readme_current_status_and_quickstart(self):
-        self.assertIn("1898/1898", self.readme)
-        self.assertIn("0.5.0", self.readme)
+        self.assertIn("2353", self.readme)
+        self.assertIn("Windows 全量复验", self.readme)
+        self.assertIn("42/42", self.readme)
+        self.assertIn("1.0.0", self.readme)
         self.assertIn("quickstart", self.readme)
         self.assertIn("USER_MANUAL", self.readme)
         self.assertIn("能力清单", self.readme)
@@ -132,7 +134,8 @@ class QuickstartTests(unittest.TestCase):
             proc = subprocess.run(base, capture_output=True, text=True,
                                   encoding="utf-8", errors="replace",
                                   timeout=120)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # R7: 健康 critical 时退出码 1（迷你根在低磁盘 tmpfs 可触发）
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
             self.assertIn("新手引导", proc.stdout)
             self.assertIn("健康分", proc.stdout)
             self.assertIn("命令速查", proc.stdout)
@@ -140,8 +143,11 @@ class QuickstartTests(unittest.TestCase):
                                   capture_output=True, text=True,
                                   encoding="utf-8", errors="replace",
                                   timeout=120)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
             payload = json.loads(proc.stdout)
+            self.assertEqual(
+                proc.returncode,
+                1 if payload["health"].get("status") == "critical" else 0)
             self.assertTrue(payload["env_ok"])
             self.assertIsNone(payload["demo"])
             self.assertEqual(payload["manual"], "docs/USER_MANUAL.md")

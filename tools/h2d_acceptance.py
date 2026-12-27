@@ -29,6 +29,14 @@ import time
 from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
+
+# UTF-8 stdio（R8 L2）：Windows 控制台默认代码页下中文证据/
+# JSON 输出不乱码、不因编码错误崩溃。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
 RESULTS: list[dict] = []
 
 
@@ -927,7 +935,8 @@ def check_crash_reconcile(win: Win32) -> str:
     with tempfile.TemporaryDirectory(prefix="xg-h2d-crash-") as td:
         proc = subprocess.run(
             [sys.executable, "-c", _CRASH_CHILD, td, src],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30)
         if "RUNNING_SEEDED" not in proc.stdout:
             raise AssertionError(
                 f"child did not seed RUNNING: rc={proc.returncode} "

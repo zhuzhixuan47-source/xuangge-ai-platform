@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import stat
 import sys
@@ -31,15 +32,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from xg_platform.agent_core import AgentMemoryStore  # noqa: E402
 from xg_platform.knowledge_base import KnowledgeBase  # noqa: E402
-from xg_platform.retrieval_eval import (  # noqa: E402
-    evaluate_retrieval, evaluate_sample_benchmark, make_cases,
-)
-from xg_platform.semantic_search import hybrid_search  # noqa: E402
-from xg_platform.web_fetch import (  # noqa: E402
-    WebFetchConfig, WebFetchDeniedError, WebFetchError, WebFetcher,
-)
+# R2 惰性导入：agent_core（全量模块图）/retrieval_eval/
+# semantic_search/web_fetch 只在对应命令内导入，list/search/
+# history/show 等常用命令不付重模块导入成本。
 
 _TEXT_SUFFIXES = {".md", ".txt", ".py", ".json", ".toml", ".yaml",
                   ".yml", ".rst"}
@@ -185,10 +181,18 @@ def main(argv: list[str] | None = None) -> int:
             print("拒绝：--limit 须在 1..50。", file=sys.stderr)
             return 2
         if args.semantic:
-            memory = AgentMemoryStore(
-                data_dir / "agent_memory.sqlite3")
+            # 不建库口径：知识/记忆库不存在时该来源报空，
+            # 不为一次只读检索创建数据库文件或 data 目录。
+            from xg_platform.semantic_search import hybrid_search
+            knowledge = kb() if (
+                data_dir / "knowledge.sqlite3").is_file() else None
+            memory = None
+            if (data_dir / "agent_memory.sqlite3").is_file():
+                from xg_platform.agent_core import AgentMemoryStore
+                memory = AgentMemoryStore(
+                    data_dir / "agent_memory.sqlite3")
             hits = hybrid_search(
-                args.query, knowledge_base=kb(),
+                args.query, knowledge_base=knowledge,
                 memory_store=memory, limit=args.limit,
                 include_history=args.include_history)
             if not hits:
@@ -277,6 +281,13 @@ def main(argv: list[str] | None = None) -> int:
         if not 1 <= args.limit <= 200:
             print("拒绝：--limit 须在 1..200。", file=sys.stderr)
             return 2
+        # half-life 先校验（记忆库不存在也校验）：nan/inf/负数/
+        # 超界一律拒绝，保证 JSON 输出合法（无 NaN/Infinity）。
+        if not math.isfinite(args.half_life_days) \
+                or not 1.0 <= args.half_life_days <= 3650.0:
+            print("拒绝：--half-life-days 须为 [1, 3650] 内有限数。",
+                  file=sys.stderr)
+            return 2
         memory_path = data_dir / "agent_memory.sqlite3"
         if not memory_path.is_file():
             report = {"total_memories": 0, "flagged": 0,
@@ -285,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
                       "half_life_days": args.half_life_days}
         else:
             try:
+                from xg_platform.agent_core import AgentMemoryStore
                 report = AgentMemoryStore(memory_path).decay_report(
                     half_life_days=args.half_life_days,
                     limit=args.limit, namespace=args.namespace)
@@ -312,6 +324,8 @@ def main(argv: list[str] | None = None) -> int:
             print("  （暂无整理建议）")
         return 0
     if args.command == "eval":
+        from xg_platform.retrieval_eval import (
+            evaluate_retrieval, evaluate_sample_benchmark, make_cases)
         if args.sample and args.cases:
             print("拒绝：--sample 与 --cases 二选一。", file=sys.stderr)
             return 2
@@ -329,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, RecursionError, UnicodeError) as exc:
                 print(f"拒绝：标注集无效：{exc}", file=sys.stderr)
                 return 2
+            from xg_platform.agent_core import AgentMemoryStore
             memory_path = data_dir / "agent_memory.sqlite3"
             memory = AgentMemoryStore(memory_path) \
                 if memory_path.is_file() else None
@@ -385,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  自动摘要：{doc['summary'][:300]}")
         return 0
     if args.command == "fetch":
+        from xg_platform.web_fetch import (
+            WebFetchConfig, WebFetchDeniedError, WebFetchError,
+            WebFetcher)
         config = WebFetchConfig.from_file()
         fetcher = WebFetcher(WebFetchConfig(
             allowed_domains=config.allowed_domains,

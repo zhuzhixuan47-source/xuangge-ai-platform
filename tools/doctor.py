@@ -4,6 +4,7 @@
     py tools\\doctor.py            全检报告
     py tools\\doctor.py --json     机器可读输出
     py tools\\doctor.py --strict   警告也算失败（退出码 1）
+    py tools\\doctor.py --production-readiness  上线前检查聚合（只读）
 
 不创建文件、不写数据库、不启动 Listener/SCM、不发网络请求、
 不读凭据值（只报环境变量存在与否）。退出码：有 fail=1，否则 0
@@ -38,7 +39,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--strict", action="store_true",
                         help="警告也返回退出码 1")
+    parser.add_argument("--production-readiness", action="store_true",
+                        help="上线前检查聚合（只读，不启动生产）")
     args = parser.parse_args(argv)
+    if args.production_readiness:
+        from xg_platform.production_readiness import (
+            collect_production_readiness, format_production_readiness)
+        readiness = collect_production_readiness(
+            Path(args.root) if args.root else None,
+            Path(args.data_dir) if args.data_dir else None)
+        if args.json:
+            print(json.dumps(readiness, ensure_ascii=False, indent=2))
+        else:
+            print(format_production_readiness(readiness))
+        return 1 if readiness["hard_blockers"] else 0
     report = collect_doctor(
         Path(args.root) if args.root else None,
         Path(args.data_dir) if args.data_dir else None)
