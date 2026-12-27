@@ -122,7 +122,8 @@ class ConsoleAudit:
 
     def _row_count(self) -> int:
         with closing(sqlite3.connect(
-                f"file:{self.db_path}?mode=ro", uri=True,
+                Path(self.db_path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True,
                 timeout=30)) as db:
             row = db.execute(
                 "SELECT COUNT(*) FROM console_audit").fetchone()
@@ -194,7 +195,8 @@ class ConsoleAudit:
     def recent(self, limit: int = 20) -> list[dict]:
         try:
             with closing(sqlite3.connect(
-                    f"file:{self.db_path}?mode=ro", uri=True)) as db:
+                    Path(self.db_path).expanduser().resolve()
+                        .as_uri() + "?mode=ro", uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 return [dict(r) for r in db.execute(
                     "SELECT at, kind, endpoint, status, detail "
@@ -210,7 +212,8 @@ def _ro_query(db_path: Path, query: str, params: tuple = ()):
         return None
     try:
         with closing(sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True)) as db:
+                Path(db_path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             return [dict(r) for r in db.execute(query, params)]
     except sqlite3.Error:
@@ -873,7 +876,9 @@ if(fb){var f=fb.getAttribute('data-font');
 document.documentElement.setAttribute('data-font',f);
 localStorage.setItem('xg-console-font',f);syncAppearance();}
 }catch(e){}});
-function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){
+function esc(v){return String(v==null?'':v)
+.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069\\ufeff]/g,' ')
+.replace(/[&<>"']/g,function(c){
 return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function api(path,options){
 options=options||{};options.headers=Object.assign(
@@ -1044,6 +1049,79 @@ esc(String(points[0].date||'').slice(5))+'</text>'+
 '<text x="'+(W-14)+'" y="'+(H-6)+'" text-anchor="end" '+
 'class="svg-label">'+esc(String(points[n-1].date||'').slice(5))+
 ' · 累计 '+vals[vals.length-1]+' 条</text></svg>';}
+function collabBarsSvg(collab){
+var agents=(collab&&collab.agents)||[];
+if(!agents.length)return '<p class="dim">暂无协作任务记录。</p>';
+var W=720,rowH=26,labelW=170,H=rowH*agents.length+8;
+var peak=Math.max.apply(null,agents.map(function(a){
+return cnt(a.total);}).concat([1])),out='';
+agents.forEach(function(a,i){
+var total=cnt(a.total),done=cnt(a.completed),y=6+i*rowH;
+var bw=(W-labelW-190)*total/peak,dw=total?bw*done/total:0;
+var rate=num(a.success_rate);
+out+='<text x="4" y="'+(y+14)+'" class="svg-label">'+
+esc(String(a.agent||'').slice(0,24))+'</text>'+
+'<rect x="'+labelW+'" y="'+(y+3)+'" width="'+Math.max(2,bw)+
+'" height="13" rx="3" fill="#ffb020" fill-opacity=".55"><title>'+
+esc(a.agent)+' 共 '+total+' 任务</title></rect>'+
+'<rect x="'+labelW+'" y="'+(y+3)+'" width="'+Math.max(0,dw)+
+'" height="13" rx="3" fill="#8b5cff" fill-opacity=".9"></rect>'+
+'<text x="'+(labelW+bw+8)+'" y="'+(y+14)+'" class="svg-label">'+
+total+' · 成功 '+(rate==null?'—':Math.round(rate*100)+'%')+
+' · 审计 PASS '+cnt(a.audit_pass)+'/FAIL '+cnt(a.audit_fail)+
+'</text>';});
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="协作智能体任务量">'+out+'</svg>';}
+function perfLineSvg(perf){
+var daily=(perf&&perf.daily)||[];
+var pts=daily.map(function(p,i){
+var r=num(p.success_rate);return r==null?null:[i,Math.min(1,Math.max(0,r))];})
+.filter(function(p){return p;});
+if(pts.length<2)return '<p class="dim">绩效走势待积累（需至少两天有任务）。</p>';
+var W=720,H=170,pad=38,bottom=24,top=12,n=daily.length,out='';
+for(var i=0;i<5;i++){var y=top+i*(H-top-bottom)/4;
+out+='<line x1="'+pad+'" x2="'+(W-14)+'" y1="'+y+'" y2="'+y+
+'" class="gridline"/><text x="4" y="'+(y+4)+'" class="svg-label">'+
+(100-i*25)+'%</text>';}
+var coords=pts.map(function(p){
+return [pad+(W-pad-14)*(n>1?p[0]/(n-1):0.5),
+top+(1-p[1])*(H-top-bottom),p[1],daily[p[0]].date];});
+out+='<polyline fill="none" stroke="#00d68f" stroke-width="2.2" points="'+
+coords.map(function(c){return c[0].toFixed(1)+','+c[1].toFixed(1);})
+.join(' ')+'"/>';
+coords.forEach(function(c){
+out+='<circle cx="'+c[0]+'" cy="'+c[1]+'" r="3" fill="#00d68f"><title>'+
+esc(String(c[3]||'').slice(5))+' 成功率 '+Math.round(c[2]*100)+
+'%</title></circle>';});
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="每日成功率走势">'+out+'</svg>';}
+function budgetBarsSvg(budget){
+var goals=(budget&&budget.goals)||[];
+if(!goals.length)return '<p class="dim">暂无目标预算数据。</p>';
+var W=720,rowH=26,labelW=230,H=rowH*goals.length+8,out='';
+goals.forEach(function(g,i){
+var u=num(g.utilization),ratio=u==null?0:Math.min(1,Math.max(0,u));
+var pct=u==null?'—':Math.min(100,Math.max(0,Math.round(u*100)))+'%';
+var y=6+i*rowH,bw=(W-labelW-150)*ratio;
+var color=ratio>=1?'#ff4d6d':(ratio>=0.8?'#ffb020':'#00b7ff');
+out+='<text x="4" y="'+(y+14)+'" class="svg-label">'+
+esc(String(g.title||'').slice(0,26))+'</text>'+
+'<rect x="'+labelW+'" y="'+(y+3)+'" width="'+(W-labelW-150)+
+'" height="13" rx="3" fill="#1d3557"></rect>'+
+'<rect x="'+labelW+'" y="'+(y+3)+'" width="'+Math.max(2,bw)+
+'" height="13" rx="3" fill="'+color+'" fill-opacity=".9"><title>'+
+esc(g.title)+' 利用率 '+pct+
+'</title></rect><text x="'+(W-142)+'" y="'+(y+14)+
+'" class="svg-label">'+pct+' · '+
+cnt(g.steps_used)+'/'+cnt(g.steps_cap)+' 步</text>';});
+return '<svg class="chart" viewBox="0 0 '+W+' '+H+'" role="img" '+
+'aria-label="目标终身预算利用率">'+out+'</svg>';}
+function anomalyListHtml(anomalies){
+var items=anomalies||[];
+if(!items.length)return '<p class="dim">近窗口未检出趋势异常'+
+'（中位数/MAD 稳健口径，只标注不处置）。</p>';
+return '<ul class="anomalies">'+items.map(function(a){
+return '<li>⚠️ '+esc(a.note)+'</li>';}).join('')+'</ul>';}
 function renderCharts(d){
 var viz=d.visualization||{},days=cnt(viz.days)||14;
 var spark=viz.home_sparkline||{};
@@ -1064,7 +1142,12 @@ esc(dist.source)+'）</p>':'')+toolBarsSvg(dist)+
 (activity.total?'<p class="dim">活动总量 '+cnt(activity.total)+
 '（任务+工具调用）</p>':'')+heatmapSvg(activity)+
 '<h3>记忆增长曲线（近 '+days+' 天）</h3>'+
-memoryGrowthSvg(viz.memory_growth);}
+memoryGrowthSvg(viz.memory_growth)+
+'<h3>协作：智能体任务量与审计裁决</h3>'+
+collabBarsSvg(viz.collaboration)+
+'<h3>绩效：每日成功率走势</h3>'+perfLineSvg(viz.performance)+
+'<h3>预算：目标终身预算利用率</h3>'+budgetBarsSvg(viz.budget)+
+'<h3>趋势异常标注</h3>'+anomalyListHtml(viz.anomalies);}
 function trendSvg(points){
 var series=[['健康分','#00b7ff',points.map(function(p){
 return num(p.health_score);})],

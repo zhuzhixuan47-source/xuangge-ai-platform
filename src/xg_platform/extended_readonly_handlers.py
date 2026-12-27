@@ -18,10 +18,17 @@ import sys
 from pathlib import Path
 
 from .project_readonly_handlers import (
-    _ALLOWED_TEXT_SUFFIXES, _FORBIDDEN, MAX_OUTPUT_CHARS, PROJECT_ROOT,
+    _ALLOWED_TEXT_SUFFIXES, _FORBIDDEN, MAX_OUTPUT_CHARS,
     ReadOnlyHandlerError, _is_reparse_point, _is_secret_component,
-    _json, _resolve_project_path,
+    _json, _resolve_project_path, project_root_from_env,
 )
+
+# R8 H2: same import-time env binding as project_readonly_handlers
+# (XG_PROJECT_READ_ROOT set by the executor from the service root;
+# sandbox during acceptance/drill, real root otherwise). Walk
+# relative paths and system_info disk usage follow this root, and
+# _resolve_project_path defaults to the identical root.
+PROJECT_ROOT = project_root_from_env()
 
 MAX_SEARCH_RESULTS = 200
 MAX_GREP_MATCHES = 200

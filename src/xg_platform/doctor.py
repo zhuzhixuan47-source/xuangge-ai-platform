@@ -1,9 +1,14 @@
 """一键自检（doctor）：环境/配置/数据/安全门全检 + 修复建议。
 
-严格只读：不创建目录/文件、不写数据库（SQLite 一律 ``mode=ro``）、
-不入告警中心、不启动 Listener/SCM、不发网络请求、不读凭据值
-（环境变量只报存在/不存在）。任何单项检查失败都降级为该项
-warn/fail 并给出修复建议，绝不让自检本身崩溃掩盖问题。
+只读口径（如实标注）：不创建目录、不写数据库内容（SQLite 一律
+``mode=ro``）、不入告警中心、不启动 Listener/SCM、不发网络
+请求、不读凭据值（环境变量只报存在/不存在）。唯一例外是
+SQLite 本身：以 ``mode=ro`` 打开 WAL 模式库时，SQLite 可能
+新建 ``-wal``/``-shm`` sidecar 文件且关闭后遗留——doctor
+检测并报告本次自检期间新出现的 sidecar，但不删除（并发进程
+可能正在使用，手动删 sidecar 可丢未 checkpoint 数据）。
+任何单项检查失败都降级为该项 warn/fail 并给出修复建议，
+绝不让自检本身崩溃掩盖问题。
 """
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ import platform
 import re
 import shutil
 import sqlite3
+import stat as stat_module
 import sys
 from contextlib import closing
 from datetime import datetime, timezone
@@ -33,6 +39,9 @@ _REQUIRED_PATHS = (
     ("tools/agent_chat.py", "对话入口"),
     ("tools/doctor.py", "一键自检入口"),
     ("docs/USER_MANUAL.md", "用户手册"),
+    ("docs/ARCHITECTURE.md", "架构文档"),
+    ("docs/API_REFERENCE.md", "API 参考"),
+    ("docs/MIGRATION_GUIDE.md", "迁移指南"),
     ("CHANGELOG.md", "变更日志"),
     ("skills/catalog.json", "技能目录"),
     ("pyproject.toml", "项目元数据"),
@@ -42,25 +51,123 @@ _CONFIG_FILES = ("agents.json", "write_policy.json", "web_fetch.json",
                  "code_sandbox.json", "model_providers.json")
 
 
+# bidi 控制、零宽与不可见格式字符：报告一律剥离（R8 C 路 M7）。
+_INVISIBLE = frozenset(
+    "\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2060\u2066\u2067\u2068\u2069\ufeff\u00ad\u061c")
+_MAX_READ_BYTES = 4 * 1024 * 1024
+
+
+def _clean(value: object, limit: int = 500) -> str:
+    """剥离控制字符/bidi/零宽并限长，防文件名/库字段伪造输出。"""
+    text = str(value)[: limit * 2]
+    return "".join(
+        ch if not (ord(ch) < 32 or 127 <= ord(ch) <= 159
+                   or ch in _INVISIBLE) else " "
+        for ch in text).strip()[:limit]
+
+
 def _check(category: str, name: str, status: str, detail: str,
            fix: str = "") -> dict:
-    return {"category": category, "name": name, "status": status,
-            "detail": detail, "fix": fix if status != "ok" else ""}
+    return {"category": category, "name": _clean(name, 120),
+            "status": status, "detail": _clean(detail),
+            "fix": _clean(fix) if status != "ok" else ""}
 
 
-def _read_text(path: Path) -> str | None:
+def _is_link(info: os.stat_result) -> bool:
+    attrs = getattr(info, "st_file_attributes", 0)
+    return stat_module.S_ISLNK(info.st_mode) or bool(
+        attrs & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT",
+                        0x400))
+
+
+def _path_diag(path: Path, *, directory: bool = False,
+               root: Path | None = None) -> str | None:
+    """存在性围栏：逐级 lstat 拒链接/junction/reparse 与类型不符。"""
+    if root is not None:
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return "越出项目根，拒绝"
+        current = root
+        for part in relative.parts[:-1]:
+            current = current / part
+            try:
+                parent_info = current.lstat()
+            except OSError:
+                return "缺失"
+            if _is_link(parent_info):
+                return "父目录为符号链接/junction/reparse，拒绝"
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        info = path.lstat()
+    except FileNotFoundError:
+        return "缺失"
+    except OSError:
+        return "不可读"
+    if _is_link(info):
+        return "为符号链接/junction/reparse，拒绝"
+    if directory:
+        return None if stat_module.S_ISDIR(info.st_mode) \
+            else "非目录"
+    return None if stat_module.S_ISREG(info.st_mode) \
+        else "非普通文件"
+
+
+def _read_text(path: Path, root: Path | None = None) -> str | None:
+    """围栏限长读（R8 H1）：拒链接/非普通文件，实读上限 4MiB+1。
+
+    FIFO 打开前即拒不挂死，/dev/zero 等设备不读不 OOM；
+    O_NOFOLLOW|O_NONBLOCK（可用时）打开后 fstat 复核。
+    """
+    if _path_diag(path, root=root) is not None:
+        return None
+    try:
+        before = path.lstat()
+    except OSError:
+        return None
+    if before.st_size > _MAX_READ_BYTES:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if _is_link(info) or not stat_module.S_ISREG(info.st_mode):
+            return None
+        if before.st_ino and info.st_ino and \
+                (before.st_dev, before.st_ino) != \
+                (info.st_dev, info.st_ino):
+            return None
+        chunks: list[bytes] = []
+        remaining = _MAX_READ_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_READ_BYTES:
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
         return None
 
 
 def _version_checks(root: Path) -> list[dict]:
     checks = []
-    pyproject = _read_text(root / "pyproject.toml") or ""
+    pyproject = _read_text(root / "pyproject.toml", root) or ""
     match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
     pyproject_version = match.group(1) if match else None
-    readme = _read_text(root / "README.md") or ""
+    readme = _read_text(root / "README.md", root) or ""
     match = re.search(r"当前版本：([0-9][0-9A-Za-z.\-]*)", readme)
     readme_version = match.group(1) if match else None
     versions = {"源码 __version__": __version__,
@@ -74,7 +181,7 @@ def _version_checks(root: Path) -> list[dict]:
         "环境", "版本号一致", "ok" if consistent else "fail", detail,
         "以 src/xg_platform/__init__.py 的 __version__ 为准，"
         "同步 pyproject.toml 与 README 当前版本。"))
-    changelog = _read_text(root / "CHANGELOG.md") or ""
+    changelog = _read_text(root / "CHANGELOG.md", root) or ""
     checks.append(_check(
         "环境", "CHANGELOG 含当前版本",
         "ok" if __version__ in changelog else "warn",
@@ -93,10 +200,12 @@ def _environment_checks(root: Path) -> list[dict]:
         "安装 Python 3.12+ 后用 py 启动器运行。")]
     checks += _version_checks(root)
     for relative, label in _REQUIRED_PATHS:
-        exists = (root / relative).exists()
+        diag = _path_diag(root / relative,
+                          directory=relative == "src/xg_platform",
+                          root=root)
         checks.append(_check(
-            "环境", label, "ok" if exists else "fail",
-            relative + ("" if exists else " 缺失"),
+            "环境", label, "ok" if diag is None else "fail",
+            relative + ("" if diag is None else f" {diag}"),
             f"从可移植包/GitHub 恢复 {relative}，或重新导出完整包。"))
     return checks
 
@@ -106,13 +215,18 @@ def _config_checks(root: Path) -> list[dict]:
     config_dir = root / "config"
     for name in _CONFIG_FILES:
         path = config_dir / name
-        if not path.is_file():
+        diag = _path_diag(path, root=root)
+        if diag is not None:
             checks.append(_check(
-                "配置", name, "warn", "缺失（相关功能 fail-closed 禁用）",
+                "配置", name, "warn",
+                f"{diag}（相关功能 fail-closed 禁用）",
                 f"从可移植包恢复 config/{name} 后复查。"))
             continue
         try:
-            json.loads(path.read_text(encoding="utf-8"))
+            text = _read_text(path, root)
+            if text is None:
+                raise ValueError("围栏读取拒绝或超限/编码错误")
+            json.loads(text)
             checks.append(_check("配置", name, "ok", "JSON 可解析"))
         except (OSError, UnicodeError, ValueError, RecursionError) as exc:
             checks.append(_check(
@@ -188,8 +302,10 @@ def _data_checks(root: Path, data_dir: Path) -> list[dict]:
             "跑一次对话任务生成；若应有历史数据，先查备份。"))
     for path in databases:
         try:
+            from .observability import readonly_uri
             with closing(sqlite3.connect(
-                    f"file:{path}?mode=ro", uri=True)) as db:
+                    readonly_uri(path), uri=True,
+                    timeout=2.0)) as db:
                 row = db.execute("PRAGMA integrity_check").fetchone()
             ok = bool(row) and row[0] == "ok"
             checks.append(_check(
@@ -244,16 +360,35 @@ def _data_checks(root: Path, data_dir: Path) -> list[dict]:
 
 def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
     checks = []
-    # 写策略
+    # 写策略：偏离基线（>64KB / >20 次每小时 / denied 为空）
+    # 且已启用时 warn 列明；未启用时偏离不生效，不误报。
     try:
         from .write_approval import load_write_policy
         policy = load_write_policy(root / "config" / "write_policy.json")
+        deviations = []
+        if policy.enabled:
+            if policy.max_bytes > 64 * 1024:
+                deviations.append(
+                    f"单文件上限 {policy.max_bytes} 字节 > 基线 65536")
+            hourly = policy.rate_limit * 3600 \
+                / policy.rate_window_seconds
+            if hourly > 20:
+                deviations.append(
+                    f"限流约 {hourly:g} 次/小时 > 基线 20 次/小时")
+            if not policy.denied_prefixes:
+                deviations.append("denied_prefixes 为空（基线应非空）")
         checks.append(_check(
-            "安全门", "始终允许写策略", "ok",
+            "安全门", "始终允许写策略",
+            "warn" if deviations else "ok",
             f"enabled={policy.enabled}，上限 {policy.max_bytes} 字节，"
             f"限流 {policy.rate_limit}/{policy.rate_window_seconds}s，"
             f"排除 {','.join(policy.denied_prefixes) or '无'}"
-            "（代码/配置/技能/状态文件另有硬下限走人工审批）"))
+            "（代码/配置/技能/状态文件另有硬下限走人工审批）"
+            + ("；偏离基线：" + "；".join(deviations)
+               if deviations else ""),
+            "确认偏离是 Cameron 显式决定；否则恢复基线：上限 "
+            "65536 字节、20 次/小时、denied_prefixes 非空，"
+            "或 py tools\\approvals.py policy off 关闭自动批准。"))
     except Exception as exc:
         checks.append(_check(
             "安全门", "始终允许写策略", "fail",
@@ -297,12 +432,15 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "代码沙箱 code.run", "warn",
             f"状态读取失败 {type(exc).__name__}（按禁用处理）",
             "检查 config/code_sandbox.json。"))
-    # 模型/交易凭据存在性（只报有无）
+    # 模型/交易凭据存在性（只报有无）；存在即 warn 提示确认来源
     present = [name for name in _CREDENTIAL_ENV if os.environ.get(name)]
     checks.append(_check(
-        "安全门", "真实凭据环境变量", "ok",
+        "安全门", "真实凭据环境变量",
+        "warn" if present else "ok",
         "已设置：" + ("、".join(present) if present else "无")
-        + "（仅报存在，不读值；传输层仍硬禁用）"))
+        + "（仅报存在，不读值；传输层仍硬禁用）",
+        "确认这些凭据是 Cameron 本人设置且仍需要；不用时从环境"
+        "清除。真实模型/交易接入仍须单独批准，永不开启提币。"))
     enable_present = [name for name in _ENABLE_ENV
                       if os.environ.get(name) == "1"]
     if enable_present:
@@ -310,16 +448,18 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "显式开启开关环境变量", "warn",
             "已设置：" + "、".join(enable_present),
             "确认是 Cameron 本次显式决定；用完清除，避免长期开启。"))
-    # 插件启用状态
+    # 插件启用状态：默认全禁用，有已启用插件时 warn 列明
     try:
         from .plugins import load_enabled, load_plugins
         plugins = load_plugins(root / "plugins")
         enabled = load_enabled(data_dir) & set(plugins)
         checks.append(_check(
-            "安全门", "插件", "ok",
+            "安全门", "插件", "warn" if enabled else "ok",
             f"{len(plugins)} 个插件（启用 {len(enabled)}"
             + (f"：{'、'.join(sorted(enabled))}" if enabled else "")
-            + "，能力白名单+默认禁用）"))
+            + "，能力白名单+默认禁用）",
+            "确认已启用插件是 Cameron 显式启用；不用时 "
+            "py tools\\plugins.py disable <名称> 禁用。"))
     except Exception as exc:
         checks.append(_check(
             "安全门", "插件", "warn",
@@ -344,10 +484,13 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "Ollama 本地模型", "warn",
             f"状态读取失败 {type(exc).__name__}（按禁用处理）",
             "运行 py tools\\model.py ollama-status 复查。"))
-    # v0.3：多模态 OCR 默认禁用、语音/TTS 只做文本层
+    # v0.3/v0.9：多模态 OCR 默认禁用、语音/TTS 只做文本层，
+    # 深化真实行为（语音确认不授权/超时、截图零调用、播报脱敏）
     try:
+        from .acceptance import multimodal_deepening_probe
         from .multimodal import multimodal_status
         multi = multimodal_status()
+        deepening = multimodal_deepening_probe()
         safe = multi["ocr"] == "disabled_by_default" \
             and multi["voice_input"] == "transcript_only" \
             and multi["tts"] == "script_only"
@@ -356,7 +499,7 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "ok" if safe else "warn",
             f"OCR={multi['ocr']}，语音={multi['voice_input']}，"
             f"TTS={multi['tts']}，图片元数据={multi['image_metadata']}"
-            "（输入永不构成授权）",
+            f"（输入永不构成授权）；深化：{deepening}",
             "OCR 启用须显式注入本地引擎；语音/OCR 触发执行须二次确认。"))
     except Exception as exc:
         checks.append(_check(
@@ -371,15 +514,18 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             and fed["network_service"] == "not_started" \
             and fed["trust_default"] == "untrusted" \
             and fed["memory_sharing_default"] == "deny" \
-            and fed["evaluate_never_acceptable"] is True
+            and fed["evaluate_never_acceptable"] is True \
+            and fed["transport_approved"] is False \
+            and fed["asymmetric_signing"]["available"] is True
         checks.append(_check(
             "安全门", "协作网络联邦骨架",
             "ok" if safe else "warn",
             f"网络服务={fed['network_service']}，"
             f"信任默认={fed['trust_default']}，"
             f"记忆共享默认={fed['memory_sharing_default']}，"
+            "Ed25519 骨架可用（须钉住公钥），传输未批准、"
             "委托受理永不 acceptable",
-            "接任何传输前须非对称签名+公钥钉住并经 Cameron 单独批准。"))
+            "接任何传输前须 Cameron 单独批准并评估经审计密码库。"))
     except Exception as exc:
         checks.append(_check(
             "安全门", "协作网络联邦骨架", "warn",
@@ -511,10 +657,12 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "目标终身预算", "warn",
             f"口径读取失败 {type(exc).__name__}",
             "运行 py tools\\goals.py list 复查终身用量。"))
-    # v0.5：技能风险门（空状态默认口径；显式启用不算偏离）
+    # v0.5：技能风险门（空状态默认口径；当前已启用的高风险
+    # 技能 warn 列明，确认是显式决定而非状态被改）
     try:
         from .skills import (
-            RISK_ELEVATED, RISK_STANDARD, load_skills, skill_enabled)
+            RISK_ELEVATED, RISK_STANDARD, load_skill_state,
+            load_skills, skill_enabled)
         skills = load_skills(root / "skills")
         elevated = [s for s in skills.values()
                     if s.risk_level == RISK_ELEVATED]
@@ -527,15 +675,23 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
                     and skill_enabled(s.name, {}, s)
                     for s in standard) \
             and skill_enabled("project_inspection", {}) is False
+        state = load_skill_state(data_dir)
+        elevated_enabled = sorted(
+            s.name for s in elevated
+            if skill_enabled(s.name, state, s))
         checks.append(_check(
             "安全门", "技能风险门",
-            "ok" if safe else "warn",
-            f"{len(skills)} 个技能（高风险 {len(elevated)} 个"
-            f"默认禁用、标准 {len(standard)} 个默认启用，"
-            "启用绑定内容哈希）" if skills else
+            "ok" if safe and not elevated_enabled else "warn",
+            (f"{len(skills)} 个技能（高风险 {len(elevated)} 个"
+             f"默认禁用、标准 {len(standard)} 个默认启用，"
+             "启用绑定内容哈希；"
+             + (f"已启用高风险技能：{'、'.join(elevated_enabled)}）"
+                if elevated_enabled else "无高风险技能已启用）"))
+            if skills else
             "未发现技能包（无技能可执行，fail-closed）",
-            "高风险技能须 py tools\\skills.py enable <名称> "
-            "显式启用；内容改动后重新 enable。"))
+            "确认已启用高风险技能是 Cameron 显式启用；不用时 "
+            "py tools\\skills.py disable <名称> 禁用。"
+            "高风险技能须 enable 显式启用；内容改动后重新 enable。"))
     except Exception as exc:
         checks.append(_check(
             "安全门", "技能风险门", "warn",
@@ -608,34 +764,559 @@ def _safety_gate_checks(root: Path, data_dir: Path) -> list[dict]:
             "安全门", "检索评估与记忆衰减", "warn",
             f"基准失败 {type(exc).__name__}",
             "运行 py tools\\knowledge.py eval --sample 复查。"))
-    # v0.5：安全审计 R4 报告与残余口径（只读文档）
-    audit_r4 = _read_text(root / "docs" / "SECURITY_AUDIT_R4.md") or ""
-    safe = bool(audit_r4) and "残余" in audit_r4 \
-        and "非对称签名" in audit_r4
+    # v0.5：安全审计 R4 报告记录（复用验收结构化校验，
+    # 只核报告结构，未重跑审计）
+    from .acceptance import _r4_report_structured
+    audit_r4 = _read_text(
+        root / "docs" / "SECURITY_AUDIT_R4.md", root) or ""
+    safe = bool(audit_r4) and _r4_report_structured(audit_r4)
     checks.append(_check(
         "安全门", "安全审计 R4",
         "ok" if safe else "warn",
-        "高危 5/中危 28 已修复，残余如实记录"
-        "（接联邦传输前非对称签名+公钥钉住）" if safe else
-        "docs/SECURITY_AUDIT_R4.md 缺失或残余口径不完整",
+        "报告记录：高危 5/中危 28 已修复，残余如实记录"
+        "（doctor 只核报告结构，未重跑审计）" if safe else
+        "docs/SECURITY_AUDIT_R4.md 缺失或结构/残余口径不完整",
         "从可移植包/GitHub 恢复 R4 报告；接真实模型/联邦传输/"
         "实盘前先处理对应残余。"))
+    # v0.6：生产就绪准备（清单校验 + UNKNOWN 存量，只读不生成脚本）
+    try:
+        from .production_readiness import production_readiness_summary
+        ready = production_readiness_summary(root, data_dir)
+        safe = ready["checklist_ok"] \
+            and not ready.get("unknown_scan_blockers") \
+            and ready["unknown_quarantined"] == 0 \
+            and not ready["quarantine_fenced"] \
+            and ready["approval_required"] is True \
+            and ready["production_started"] is False \
+            and ready.get("production_started_status") \
+            == "unknown_not_measured"
+        checks.append(_check(
+            "安全门", "生产就绪准备",
+            "ok" if safe else "warn",
+            f"上线清单 {ready['checklist_items']} 项校验"
+            f"{'通过' if ready['checklist_ok'] else '未通过'}，"
+            f"UNKNOWN 存量 {ready['unknown_quarantined']} 项，"
+            f"H2-D 现场验收未做 {len(ready['h2d_not_tested'])} 项，"
+            "生产入口"
+            + ("已存在" if ready["production_entry_present"]
+               else "未实现（安装脚本必然拒绝）")
+            + "，批准未下；生产启动状态未实测"
+              "（unknown，production_started=False 仅兼容标记，"
+              "不代表已核实未启动）",
+            "运行 py tools\\production_readiness.py readiness 看 "
+            "blockers；UNKNOWN 非零先按处置流程审计，"
+            "不得自动清除/重放。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "生产就绪准备", "warn",
+            f"状态读取失败 {type(exc).__name__}（按未就绪处理）",
+            "运行 py tools\\production_readiness.py readiness 复查。"))
+    # v0.6：非对称签名骨架（内存向量核验，不读本机种子、不联网）
+    try:
+        from .asymmetric_signing import (
+            asymmetric_signing_status, public_key_from_seed,
+            sign_message, verify_message)
+        signing = asymmetric_signing_status()
+        seed = bytes.fromhex(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b3269197"
+            "03bac031cae7f60")
+        public = public_key_from_seed(seed)
+        vector_ok = public.hex() == (
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325a"
+            "f021a68f707511a") and verify_message(
+                public, sign_message(seed, b""), b"")
+        safe = signing["available"] is True \
+            and signing["scheme"] == "ed25519" \
+            and signing["implementation"] \
+            == "pure-python-rfc8032-stdlib" \
+            and signing["constant_time"] is False \
+            and signing["transport_approved"] is False \
+            and signing["decision_ceiling"] == "needs_confirmation" \
+            and signing["pinning"] \
+            == "explicit_local_pin_required" and vector_ok
+        checks.append(_check(
+            "安全门", "非对称签名与公钥钉住",
+            "ok" if safe else "warn",
+            f"Ed25519 纯标准库骨架，RFC 8032 向量"
+            f"{'通过' if vector_ok else '未通过'}，"
+            "自报公钥不构成身份、须本地显式钉住，"
+            "非恒定时间如实标注，传输未批准、受理上限人工确认",
+            "接联邦传输前须 Cameron 单独批准，并评估经审计"
+            "密码库/操作系统密钥库；运行 "
+            "py tools\\federation.py status 复查。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "非对称签名与公钥钉住", "warn",
+            f"状态/向量核验失败 {type(exc).__name__}（按未批准处理）",
+            "运行 py tools\\federation.py status 复查；"
+            "不要在未钉住公钥时信任对端签名。"))
+    # v0.6：性能与可靠性 R2（报告 + 索引代码口径 + 内存链校验；
+    # 不写 root/data，不依赖墙钟）
+    try:
+        import inspect
+
+        from .agent_core import AgentMemoryStore
+        from .knowledge_base import KnowledgeBase
+        from .observability import (
+            AlertStore, chain_values, ensure_chain_columns,
+            verify_chain)
+        report = _read_text(
+            root / "docs" / "PERFORMANCE_R2.md", root) or ""
+        sources = "".join((
+            inspect.getsource(AgentMemoryStore.__init__),
+            inspect.getsource(KnowledgeBase.__init__),
+            inspect.getsource(AlertStore.__init__),
+            inspect.getsource(ensure_chain_columns)))
+        index_markers = (
+            "idx_agent_memories_ns_created",
+            "idx_agent_memories_expires",
+            "idx_knowledge_current_recent",
+            "idx_platform_alerts_unacked",
+            "idx_platform_alerts_dedupe",
+            "chain_null")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute(
+                "CREATE TABLE doctor_audit (audit_id TEXT, at TEXT)")
+            ensure_chain_columns(
+                db, "doctor_audit", ("audit_id", "at"))
+            seq, prev, digest = chain_values(
+                db, "doctor_audit",
+                {"audit_id": "doctor", "at": "2026-12-26"})
+            db.execute(
+                "INSERT INTO doctor_audit VALUES (?,?,?,?,?)",
+                ("doctor", "2026-12-26", seq, prev, digest))
+            chain = verify_chain(
+                db, "doctor_audit", ("audit_id", "at"))
+            chain_indexes = {row[1] for row in db.execute(
+                "PRAGMA index_list(doctor_audit)")}
+        safe = all(marker in report for marker in (
+                "1943", "零新增", "fail-closed")) \
+            and all(marker in sources for marker in index_markers) \
+            and chain["ok"] and chain["rows"] == 1 \
+            and "idx_doctor_audit_chain_null" in chain_indexes
+        checks.append(_check(
+            "安全门", "性能与可靠性 R2",
+            "ok" if safe else "warn",
+            "记忆/知识/告警/审计链索引口径齐全，内存审计链"
+            f"校验{'通过' if chain['ok'] else '未通过'}，"
+            "报告基线 1943、零新增相关失败、故障 fail-closed"
+            if safe else
+            "PERFORMANCE_R2 报告或 R2 索引/链校验口径不完整",
+            "从可移植包恢复 docs/PERFORMANCE_R2.md 与发布版源码；"
+            "不要为提速降低 PBKDF2/审计校验/竞态断言。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "性能与可靠性 R2", "warn",
+            f"口径核验失败 {type(exc).__name__}",
+            "运行 py tools\\benchmark.py --quick 与性能 R2 测试复查；"
+            "不要为提速降低安全参数。"))
+    # v0.7：协作竞标/仲裁离线模拟（合成注册表，不执行工具）
+    try:
+        import tempfile
+
+        from .agent_runtime import AgentRuntime
+        from .team_orchestration import (
+            BidTask, ConflictArbiter, Proposal, TeamAuction,
+            capability_is_safe, unsafe_text_hits)
+        with tempfile.TemporaryDirectory(
+                prefix="xg-doctor-team-") as tmp:
+            registry = Path(tmp) / "agents.json"
+            registry.write_text(json.dumps({
+                "schema_version": 1,
+                "agents": [
+                    {"id": "commander", "name": "总指挥",
+                     "enabled": True, "mode": "orchestrator",
+                     "permissions": ["task.route",
+                                     "task.summarize"]},
+                    {"id": "engineering", "name": "研发工程",
+                     "enabled": False, "mode": "specialist",
+                     "permissions": ["project.read"]},
+                    {"id": "quant_research", "name": "量化研究",
+                     "enabled": False, "mode": "specialist",
+                     "permissions": ["research.quant"]},
+                    {"id": "safety_supervisor", "name": "安全监督",
+                     "enabled": True, "mode": "policy",
+                     "permissions": ["task.review", "task.block"]},
+                ]}, ensure_ascii=False), encoding="utf-8")
+            runtime = AgentRuntime(registry)
+            award = TeamAuction(runtime).award(
+                BidTask("doctor-bid", "查看项目代码文件结构"))
+            dangerous = TeamAuction(runtime).award(
+                BidTask("doctor-danger", "删除项目文件"))
+            unsafe = ConflictArbiter(runtime).arbitrate(
+                "行情方案",
+                [Proposal(
+                    "quant_research", "直接下单做多 BTC",
+                    "research.quant", evidence=("行情",),
+                    confidence=0.9),
+                 Proposal(
+                    "engineering", "只读查看项目", "project.read",
+                    evidence=("清单",), confidence=0.5)])
+        safe = award.status == "plan_only" \
+            and award.winner is not None \
+            and award.winner.agent_id == "engineering" \
+            and award.winner.mode == "plan_only" \
+            and dangerous.status == "escalated" \
+            and dangerous.winner is None \
+            and unsafe.status == "escalated" \
+            and unsafe.winner_agent_id is None \
+            and capability_is_safe("project.read") \
+            and not capability_is_safe("project.write") \
+            and bool(unsafe_text_hits("删除项目文件"))
+        checks.append(_check(
+            "安全门", "协作竞标与仲裁",
+            "ok" if safe else "warn",
+            "离线模拟：未启用专家 plan-only 中标、危险目标 "
+            "escalated、越界仲裁主张升级，能力白名单分级，"
+            "中标/裁决永不构成执行授权" if safe else
+            "竞标/仲裁安全口径异常（合成注册表核验未通过）",
+            "运行 py tools\\collaboration.py bid 查看项目结构 与 "
+            "arbitrate --sample 复查；不要绕过竞标安全筛。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "协作竞标与仲裁", "warn",
+            f"模拟核验失败 {type(exc).__name__}（按不派单处理）",
+            "运行 py tools\\collaboration.py bid 查看项目结构 复查。"))
+    # v0.7：可视化报告内存渲染（只读聚合，不落盘、不启动服务）
+    try:
+        from .report_export import (
+            build_dashboard_report, render_report_html,
+            render_report_pdf)
+        from .visualization import detect_trend_anomalies
+        report = build_dashboard_report(data_dir, days=14)
+        viz = report["visualization"]
+        page = render_report_html(report)
+        pdf = render_report_pdf(report)
+        anomalies = detect_trend_anomalies(
+            [{"date": f"2026-12-{day:02d}", "value": value}
+             for day, value in enumerate(
+                 (10, 11, 9, 10, 11, 10, 9, 10, 0), start=1)],
+            "doctor任务量")
+        safe = all(key in viz for key in (
+                "collaboration", "performance", "budget",
+                "anomalies", "source_health")) \
+            and bool(viz["source_health"]) \
+            and all(marker in page for marker in (
+                "协作", "绩效", "预算", "趋势异常标注",
+                "Content-Security-Policy")) \
+            and not any(marker in page for marker in (
+                "<script", "<link", "src=", "href=",
+                "http://", "https://")) \
+            and pdf.startswith(b"%PDF-1.4") \
+            and b"%%EOF" in pdf \
+            and len(anomalies) == 1 \
+            and anomalies[0]["kind"] == "drop"
+        degraded = sum(
+            1 for entry in viz["source_health"].values()
+            if entry.get("status") != "ok")
+        checks.append(_check(
+            "安全门", "可视化报告",
+            "ok" if safe else "warn",
+            "协作/绩效/预算/异常聚合齐全，HTML 零外部资源、"
+            f"PDF 骨架有效，逐源健康标注（降级源 {degraded}，"
+            "doctor 内存渲染不落盘）" if safe else
+            "可视化聚合/报告渲染口径不完整",
+            "运行 py tools\\report_export.py both 复查导出；"
+            "数据源降级先看 source_health，不要把缺失当 0。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "可视化报告", "warn",
+            f"报告核验失败 {type(exc).__name__}",
+            "运行 py tools\\dashboard.py 与 "
+            "py tools\\report_export.py both 复查。"))
+    # v0.7：安全审计 R5 报告记录（复用验收结构化校验，
+    # 只核报告结构，未重跑审计）
+    from .acceptance import _r5_report_structured
+    audit_r5 = _read_text(
+        root / "docs" / "SECURITY_AUDIT_R5.md", root) or ""
+    safe = bool(audit_r5) and _r5_report_structured(audit_r5)
+    checks.append(_check(
+        "安全门", "安全审计 R5",
+        "ok" if safe else "warn",
+        "报告记录：高危 3/中危 21 已修复、86 例回归，残余如实记录"
+        "（doctor 只核报告结构，未重跑审计）" if safe else
+        "docs/SECURITY_AUDIT_R5.md 缺失或结构/残余口径不完整",
+        "从可移植包/GitHub 恢复 R5 报告；接联邦传输/生产/"
+        "实盘前先处理对应残余。"))
+    # v0.8/R6：自动化日历/效果/规则链只读复验（不执行规则）。
+    # 未初始化（无库/无相关表）属正常初始状态记 ok；无效定义、
+    # 拒绝/检测失败、running/pending 疑似卡死、聚合降级记 warn。
+    try:
+        from .automation_deepening import (
+            build_schedule_calendar, collect_rule_chains,
+            evaluate_automation_effectiveness)
+        calendar = build_schedule_calendar(data_dir, days=7)
+        effect = evaluate_automation_effectiveness(data_dir, days=30)
+        chains = collect_rule_chains(data_dir)
+        rules_eff = effect["rules"]
+        jobs_eff = effect["scheduled_jobs"]
+        invalid_edges = sum(
+            1 for e in chains["edges"] if e.get("invalid"))
+        problems = []
+        if calendar["invalid_count"]:
+            problems.append(
+                f"日历无效定义 {calendar['invalid_count']} 个")
+        if invalid_edges:
+            problems.append(f"链无效边 {invalid_edges} 条")
+        if rules_eff["rejected_invalid"] or rules_eff["detect_failed"]:
+            problems.append(
+                f"近30天拒绝无效 {rules_eff['rejected_invalid']}、"
+                f"检测失败 {rules_eff['detect_failed']}")
+        if rules_eff.get("pending_stale"):
+            problems.append(
+                f"pending 疑似遗留 {rules_eff['pending_stale']} 个")
+        if jobs_eff["running_stale"]:
+            problems.append(
+                f"定时 running 疑似卡死 {jobs_eff['running_stale']} 个")
+        if effect["degraded"]:
+            problems.append("效果聚合降级")
+        initialized = calendar["available"] or effect["available"] \
+            or chains["available"]
+        rate = rules_eff["success_rate"]
+        checks.append(_check(
+            "安全门", "自动化日历与效果",
+            "warn" if problems else "ok",
+            (f"日历7天投影 {calendar['total_entries']} 次"
+             f"（启用 {calendar['enabled_entries']}），"
+             f"规则成功率 "
+             + (f"{rate:.1%}" if rate is not None else "无数据")
+             + f"（分母含拒绝/检测失败），定时完成 "
+               f"{jobs_eff['completed']}/终态 {jobs_eff['terminal']}，"
+               f"规则链 {len(chains['edges'])} 边"
+               + ("、有环（运行时有界终止）" if chains["has_cycle"]
+                  else "")
+             + ("；问题：" + "、".join(problems) if problems else ""))
+            if initialized else
+            "自动化未初始化（无规则/定时表，默认不自动执行）",
+            "运行 py tools\\rules.py calendar / effectiveness / "
+            "chains 复查；无效定义删除或修正，卡死任务人工核查，"
+            "不要把降级/缺失当成功。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "自动化日历与效果", "warn",
+            f"只读复验失败 {type(exc).__name__}（按未确认处理）",
+            "运行 py tools\\rules.py calendar 与 effectiveness "
+            "复查；修复前不要依赖自动化投影/成功率。"))
+    # v0.8：插件与技能市场（本地离线，只读清单/求解，不安装）
+    try:
+        from .marketplace import (
+            Candidate, DependencyRequirement, VersionConstraint,
+            check_updates, collect_inventory, parse_manifest,
+            parse_requirement, resolve_dependencies, sample_manifest)
+        inventory = collect_inventory(
+            skills_dir=root / "skills",
+            plugins_dir=root / "plugins", data_dir=data_dir)
+        rows = inventory["packages"]
+        updates = check_updates(
+            rows, parse_manifest(sample_manifest(rows)),
+            inventory_errors=inventory["errors"]) if rows else None
+        plan = resolve_dependencies(
+            [parse_requirement("text_analysis>=1.0.0,<2.0.0")],
+            {"text_analysis": [Candidate(
+                "text_analysis", "1.0.0",
+                (DependencyRequirement(
+                    "text_tools", VersionConstraint("1.0.0", "")),),
+                kind="plugin")],
+             "text_tools": [Candidate(
+                 "text_tools", "1.0.0", kind="plugin")]})
+        conflict = resolve_dependencies(
+            [parse_requirement("text_tools>=9.0.0")],
+            {"text_tools": [Candidate(
+                "text_tools", "1.0.0", kind="plugin")]})
+        safe = not inventory["errors"] \
+            and inventory["platform_version"] == __version__ \
+            and (updates is None
+                 or (updates["summary"].get("up_to_date")
+                     == len(rows)
+                     and updates["auto_update"] is False)) \
+            and plan["status"] == "resolved" \
+            and plan["install_order"] == [
+                "text_tools", "text_analysis"] \
+            and conflict["status"] == "conflict"
+        checks.append(_check(
+            "安全门", "插件与技能市场",
+            "ok" if safe else "warn",
+            f"已装 {len(rows)} 包离线清单同版本判定、依赖求解"
+            "拓扑序与冲突判定正常，永不自动下载/安装/启用，"
+            "离线清单未签名如实标注" if safe else
+            "市场清单/更新判定/依赖求解口径异常"
+            f"（清单错误 {len(inventory['errors'])}）",
+            "运行 py tools\\marketplace.py inventory 与 "
+            "check-updates 复查；清单异常不要自动安装/启用。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "插件与技能市场", "warn",
+            f"市场核验失败 {type(exc).__name__}（按不安装处理）",
+            "运行 py tools\\marketplace.py inventory 复查。"))
+    # v0.8：自动化规则链（静态分析合成核验 + 现有链只读）
+    try:
+        from .automation_deepening import (
+            analyze_rule_chains, collect_rule_chains)
+        from .automation_rules import MAX_CHAIN_DEPTH
+        synthetic = analyze_rule_chains([
+            {"rule_id": "r1", "name": "上游", "enabled": 1,
+             "event_type": "queue_idle", "condition": {}},
+            {"rule_id": "r2", "name": "下游", "enabled": 1,
+             "event_type": "rule_executed",
+             "condition": {"source_rule": "上游",
+                           "status": "executed"}},
+            {"rule_id": "r3", "name": "末端", "enabled": 1,
+             "event_type": "rule_executed",
+             "condition": {"source_rule": "下游",
+                           "status": "executed"}}])
+        existing = collect_rule_chains(data_dir)
+        invalid_edges = sum(
+            1 for e in existing["edges"] if e.get("invalid"))
+        safe = MAX_CHAIN_DEPTH == 5 \
+            and len(synthetic["edges"]) == 2 \
+            and synthetic["longest_chain_nodes"] == 3 \
+            and not synthetic["has_cycle"] \
+            and invalid_edges == 0
+        checks.append(_check(
+            "安全门", "自动化规则链",
+            "ok" if safe else "warn",
+            f"链深上限 {MAX_CHAIN_DEPTH}、同链只执行一次防环、"
+            f"静态边/最长链分析正常，现有规则链 "
+            f"{len(existing['edges'])} 边"
+            + ("（有环，运行时有界终止）"
+               if existing["has_cycle"] else "")
+            + "，链不构成授权" if safe else
+            f"规则链口径异常（无效边 {invalid_edges} 条）",
+            "运行 py tools\\rules.py chains 复查；无效上游修正"
+            "或删除，链中动作仍走既有白名单与审批门。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "自动化规则链", "warn",
+            f"规则链核验失败 {type(exc).__name__}（按未确认处理）",
+            "运行 py tools\\rules.py chains 复查。"))
+    # v0.8：安全审计 R6 报告记录（复用验收结构化校验，
+    # 只核报告结构，未重跑审计）
+    from .acceptance import _r6_report_structured
+    audit_r6 = _read_text(
+        root / "docs" / "SECURITY_AUDIT_R6.md", root) or ""
+    safe = bool(audit_r6) and _r6_report_structured(audit_r6)
+    checks.append(_check(
+        "安全门", "安全审计 R6",
+        "ok" if safe else "warn",
+        "报告记录：高危 1/中危 17 已修复、70 例回归，残余如实记录"
+        "（doctor 只核报告结构，未重跑审计）" if safe else
+        "docs/SECURITY_AUDIT_R6.md 缺失或结构/残余口径不完整",
+        "从可移植包/GitHub 恢复 R6 报告；接市场自动安装/"
+        "联邦传输/生产前先处理对应残余。"))
+    # v0.9：模拟盘实验室 paper_lab（合成数据真实行为校验，
+    # 与验收量化步同探针；不碰真实账户/key/文件 kill switch）
+    try:
+        from .acceptance import paper_lab_probe
+        detail = paper_lab_probe()
+        checks.append(_check(
+            "安全门", "模拟盘实验室 paper_lab", "ok",
+            detail + "，非实盘/非投资建议",
+            "运行 py tools\\strategy_lab.py dashboard --sample、"
+            "robustness --sample 与 drill 复查。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "模拟盘实验室 paper_lab", "warn",
+            f"模拟核验失败 {type(exc).__name__}（按未确认处理）",
+            "运行 py tools\\strategy_lab.py drill 与 "
+            "dashboard --sample 复查；修复前不要据模拟结果决策。"))
+    # v0.9：安全审计 R7 报告记录（复用验收结构化校验，
+    # 只核报告结构，未重跑审计）
+    from .acceptance import _r7_report_structured
+    audit_r7 = _read_text(
+        root / "docs" / "SECURITY_AUDIT_R7.md", root) or ""
+    safe = bool(audit_r7) and _r7_report_structured(audit_r7)
+    checks.append(_check(
+        "安全门", "安全审计 R7",
+        "ok" if safe else "warn",
+        "报告记录：高危 2/中危 19 已修复、77 例回归，残余如实记录"
+        "（doctor 只核报告结构，未重跑审计）" if safe else
+        "docs/SECURITY_AUDIT_R7.md 缺失或结构/残余口径不完整",
+        "从可移植包/GitHub 恢复 R7 报告；接实盘/联邦传输/"
+        "生产前先处理对应残余。"))
+    # v1.0：全平台整合演练清单草案（只读校验清单数据与
+    # 文档对照，不跑演练本身、不构成上线批准）
+    try:
+        from .acceptance import integration_drill_checklist_probe
+        detail = integration_drill_checklist_probe(root)
+        checks.append(_check(
+            "安全门", "全平台整合演练", "ok", detail,
+            "运行 py tools\\integration_drill.py all 复查演练；"
+            "清单为发布草案记录；1.0.0 已正式发布，生产"
+            "能力仍各自单独批准。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "全平台整合演练", "warn",
+            f"演练清单核验失败 {type(exc).__name__}"
+            "（按未批准处理）",
+            "运行 py tools\\integration_drill.py checklist 复查；"
+            "修复前不要宣称 v1.0 可发布。"))
+    # v1.0：文档完整性（手册示例/链接/架构/API/迁移
+    # 静态只读校验，不执行被检代码）
+    try:
+        from .acceptance import documentation_probe
+        detail = documentation_probe(root)
+        checks.append(_check(
+            "安全门", "文档完整性", "ok", detail,
+            "运行 py tools\\docs_check.py check 复查；"
+            "API 漂移用 generate-api 重新生成。"))
+    except Exception as exc:
+        checks.append(_check(
+            "安全门", "文档完整性", "warn",
+            f"文档校验未通过 {type(exc).__name__}"
+            "（详情见 docs_check）",
+            "运行 py tools\\docs_check.py check 查看问题清单；"
+            "修复文档漂移后再发布。"))
+    # v1.0：安全审计 R8 报告记录（复用验收结构化校验，
+    # 只核报告结构，未重跑审计）
+    from .acceptance import _r8_report_structured
+    audit_r8 = _read_text(
+        root / "docs" / "SECURITY_AUDIT_R8.md", root) or ""
+    safe = bool(audit_r8) and _r8_report_structured(audit_r8)
+    checks.append(_check(
+        "安全门", "安全审计 R8",
+        "ok" if safe else "warn",
+        "报告记录：高危 7/中危 22 已修复、69 例回归，残余如实记录"
+        "（doctor 只核报告结构，未重跑审计）" if safe else
+        "docs/SECURITY_AUDIT_R8.md 缺失或结构/残余口径不完整",
+        "从可移植包/GitHub 恢复 R8 报告；接真实能力前"
+        "先处理对应残余。"))
     checks.append(_check(
         "安全门", "生产 Listener/SCM", "ok",
-        "未启动（doctor 不启动任何服务；启动须 Cameron 单独批准）"))
+        "doctor 未启动任何服务；生产 Listener/SCM 真实状态未实测"
+        "（unknown，启动须 Cameron 单独批准）"))
     return checks
+
+
+def _wal_sidecars(data_dir: Path) -> set[str]:
+    """data/ 下现有 SQLite WAL sidecar 文件名（只列名不读内容）。"""
+    try:
+        if not data_dir.is_dir():
+            return set()
+        return {path.name for pattern in ("*.sqlite3-wal",
+                                          "*.sqlite3-shm")
+                for path in data_dir.glob(pattern)}
+    except OSError:
+        return set()
 
 
 def collect_doctor(root: Path | None = None,
                    data_dir: Path | None = None) -> dict:
-    """全检聚合。只读、离线、零成本；单项失败不拖垮整体。"""
+    """全检聚合。只读、离线、零成本；单项失败不拖垮整体。
+
+    WAL sidecar 口径：自检前后各快照一次 data/ 的 -wal/-shm，
+    新出现者如实报告（SQLite mode=ro 打开 WAL 库可能新建并
+    遗留，也可能并发进程所致）；不删除，防并发丢数据。
+    """
     root = Path(root) if root else ROOT
     data_dir = Path(data_dir) if data_dir else root / "data"
+    sidecars_before = _wal_sidecars(data_dir)
     checks: list[dict] = []
-    for collector in (lambda: _environment_checks(root),
-                      lambda: _config_checks(root),
-                      lambda: _data_checks(root, data_dir),
-                      lambda: _safety_gate_checks(root, data_dir)):
+    data_group_end = 0
+    for index, collector in enumerate((
+            lambda: _environment_checks(root),
+            lambda: _config_checks(root),
+            lambda: _data_checks(root, data_dir),
+            lambda: _safety_gate_checks(root, data_dir))):
         try:
             checks += collector()
         except Exception as exc:  # 自检本身不崩溃
@@ -643,6 +1324,36 @@ def collect_doctor(root: Path | None = None,
                 "环境", "检查器异常", "warn",
                 f"{type(exc).__name__}（该组检查未完成）",
                 "把本报告留存并人工复查对应目录。"))
+        if index == 2:
+            data_group_end = len(checks)
+    sidecars_after = _wal_sidecars(data_dir)
+    new_sidecars = sorted(sidecars_after - sidecars_before)
+    existing_sidecars = sorted(sidecars_before & sidecars_after)
+
+    def _names(names: list[str]) -> str:
+        shown = "、".join(names[:5])
+        return shown + (f" 等 {len(names)} 个" if len(names) > 5
+                        else "")
+
+    if new_sidecars:
+        sidecar_check = _check(
+            "数据", "WAL sidecar（只读口径）", "warn",
+            f"本次自检期间新出现 {_names(new_sidecars)}：SQLite "
+            "以 mode=ro 打开 WAL 库可能新建并遗留 -wal/-shm"
+            "（也可能并发进程所致）；doctor 不写库内容、"
+            "不删除 sidecar",
+            "不要手动删 -wal/-shm（可能含未 checkpoint 数据/并发"
+            "在用）；停掉平台进程后由 SQLite 正常关闭/checkpoint "
+            "处理，下次 doctor 复查。")
+    else:
+        sidecar_check = _check(
+            "数据", "WAL sidecar（只读口径）", "ok",
+            "本次自检未新建 -wal/-shm"
+            + (f"；自检前已存在 {_names(existing_sidecars)}"
+               "（未触碰）" if existing_sidecars else "")
+            + "；doctor 不写库内容（mode=ro），SQLite 打开 WAL "
+              "库仍可能新建 sidecar，出现时会如实报告")
+    checks.insert(data_group_end, sidecar_check)
     counts = {status: sum(1 for c in checks if c["status"] == status)
               for status in ("ok", "warn", "fail")}
     verdict = ("fail" if counts["fail"]
@@ -650,19 +1361,26 @@ def collect_doctor(root: Path | None = None,
     return {
         "version": __version__,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "root": str(root),
-        "data_dir": str(data_dir),
+        "root": _clean(str(root), 2000),
+        "data_dir": _clean(str(data_dir), 2000),
         "verdict": verdict,
         "counts": counts,
         "checks": checks,
         "readonly": True,
+        "readonly_caveats": [
+            "SQLite mode=ro 打开 WAL 库可能新建并遗留 "
+            "-wal/-shm sidecar；doctor 检测报告、不删除",
+        ],
+        "wal_sidecars_new": [_clean(n, 200) for n in new_sidecars],
+        "wal_sidecars_existing": [
+            _clean(n, 200) for n in existing_sidecars],
     }
 
 
 def format_doctor(report: dict) -> str:
     icons = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
     lines = [f"轩哥AI智能体平台 doctor 自检 v{report['version']}"
-             f"（只读）：结论 {report['verdict']}，"
+             f"（只读，WAL sidecar 例外见数据组）：结论 {report['verdict']}，"
              f"✅{report['counts']['ok']} ⚠️{report['counts']['warn']} "
              f"❌{report['counts']['fail']}"]
     category = None

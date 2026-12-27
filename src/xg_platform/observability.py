@@ -17,6 +17,12 @@ DB 外 HMAC 检查点锚点（链头 rows/head_seq/head_hash，密钥与
 tool_audit 的 status/finished_at/output_chars 为完成时更新字段，
 不纳入哈希（纳入不可变字段：audit_id/at/agent/tool/capability/
 arguments_digest）；其余表全字段纳入。
+
+覆盖范围口径（R8 M7）：哈希链仅覆盖上述五张审计表
+（tool_audit / coordination_audit / write_audit /
+console_audit / federation_audit）。goal_audit、rule_audit、
+intake_audit 等业务审计表不在链内，其行篡改/删除不由哈希链
+检出，不得宣称「全部审计防篡改」。
 """
 from __future__ import annotations
 
@@ -62,6 +68,33 @@ AUDIT_CHAINS = {
 }
 
 SEVERITIES = ("info", "warning", "critical")
+
+# 审计链覆盖范围明示（R8 M7）：仅 AUDIT_CHAINS 五表入链；
+# goal/rule/intake 等业务审计表不在链内。文案口径，不改
+# 哈希字段（改字段会破既有链）。
+AUDIT_CHAIN_COVERAGE_NOTE = (
+    "审计哈希链仅覆盖 tool_audit/coordination_audit/write_audit/"
+    "console_audit/federation_audit 五表；goal_audit、rule_audit、"
+    "intake_audit 等业务审计表不在链内，其篡改/删除不由哈希链检出")
+
+# 回显清洗：ANSI 转义、控制字符、零宽/bidi 字符。告警与健康
+# 详情会进控制台/日志/播报，原文中的双向控制符可视觉伪造
+# 内容、零宽字符可藏匿文本（R8 M7）。
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|"
+    r"[@-Z\\-_])")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_INVISIBLE_RE = re.compile(
+    "[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069"
+    "\u061c\u180e\ufeff\u00ad]")
+
+
+def _clean_text(text: object) -> str:
+    """剥 ANSI/控制/零宽/bidi 字符（保留制表符）；非字符串转 str。"""
+    cleaned = text if isinstance(text, str) else str(text)
+    cleaned = _ANSI_RE.sub("", cleaned)
+    cleaned = _CONTROL_RE.sub("", cleaned)
+    return _INVISIBLE_RE.sub("", cleaned)
 
 
 def _now() -> datetime:
@@ -121,6 +154,15 @@ def ensure_chain_columns(db: sqlite3.Connection, table: str,
             f"idx_{table}_chain_seq_unique ON {table}(chain_seq)")
     except sqlite3.Error:
         pass
+    # NULL 行部分索引：正常链上恒为空，chain_values 的洗白
+    # 检查走此索引点查而非全表 SUM 扫描（R2）。
+    try:
+        db.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{table}_chain_null "
+            f"ON {table}(chain_seq) WHERE chain_seq IS NULL "
+            "OR prev_hash IS NULL OR row_hash IS NULL")
+    except sqlite3.Error:
+        pass
     if not newly_added:
         return False
     rows = db.execute(
@@ -154,18 +196,32 @@ def chain_values(db: sqlite3.Connection, table: str,
     不在被篡改或未入链行之后继续建链洗白。
     """
     _check_ident(table)
-    stats = db.execute(
-        f"SELECT COUNT(*), "
-        f"SUM(CASE WHEN chain_seq IS NULL OR prev_hash IS NULL "
-        f"OR row_hash IS NULL THEN 1 ELSE 0 END), "
-        f"MIN(chain_seq), MAX(chain_seq) FROM {table}").fetchone()
-    count, null_rows = int(stats[0]), int(stats[1] or 0)
+    # R2：拆分聚合使查询走索引——NULL 检查走部分索引
+    # idx_<table>_chain_null（旧库无此索引时退化为扫描，
+    # 口径不变），MIN/MAX 走 chain_seq 唯一索引两端，
+    # COUNT(*) 走最小索引。语义与原单查询完全一致。
+    null_rows = int(db.execute(
+        f"SELECT COUNT(*) FROM {table} WHERE chain_seq IS NULL "
+        "OR prev_hash IS NULL OR row_hash IS NULL").fetchone()[0])
     if null_rows:
         raise ValueError(
             f"{table} 存在 {null_rows} 行 NULL 哈希未入链行，"
             "拒绝追加（疑似插入洗白）")
+    count, distinct_count = db.execute(
+        f"SELECT COUNT(*), COUNT(DISTINCT chain_seq) "
+        f"FROM {table}").fetchone()
+    count, distinct_count = int(count), int(distinct_count)
+    if distinct_count != count:
+        # 重复序号+缺口可骗过 min/max/count 三查（如 1,2,2,4）：
+        # distinct 不等即拒绝追加，不在坏链后继续建链。
+        raise ValueError(
+            f"{table} chain_seq 重复/缺口（rows={count} "
+            f"distinct={distinct_count}），拒绝追加")
     if count:
-        low, high = stats[2], stats[3]
+        low = db.execute(
+            f"SELECT MIN(chain_seq) FROM {table}").fetchone()[0]
+        high = db.execute(
+            f"SELECT MAX(chain_seq) FROM {table}").fetchone()[0]
         if type(low) is not int or type(high) is not int \
                 or low != 1 or high != count:
             raise ValueError(
@@ -195,25 +251,50 @@ def verify_chain(db: sqlite3.Connection, table: str,
     _check_ident(table)
     for field_name in hash_fields:
         _check_ident(field_name)
+    # 单只读事务包住列检查+COUNT+迭代：同一快照内校验，防并发
+    # 追加/删除使 count 与迭代行集不一致（head 口径漂移）。
+    # 已在事务内（如写路径复验）用 SAVEPOINT 嵌套，不打断外层。
+    nested = db.in_transaction
+    db.execute("SAVEPOINT verify_chain_sp" if nested else "BEGIN")
+    try:
+        return _verify_chain_snapshot(db, table, hash_fields)
+    finally:
+        if nested:
+            db.execute("RELEASE verify_chain_sp")
+        else:
+            db.execute("ROLLBACK")
+
+
+def _verify_chain_snapshot(db: sqlite3.Connection, table: str,
+                           hash_fields: tuple[str, ...]) -> dict:
     columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
     if not columns:
         return {"table": table, "available": False, "ok": True,
                 "rows": 0, "issues": [], "head_seq": 0,
-                "head_hash": GENESIS_HASH}
+                "head_hash": GENESIS_HASH, "truncated": False}
     if not {"chain_seq", "prev_hash", "row_hash"} <= columns:
         count = db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         return {"table": table, "available": True, "ok": count == 0,
                 "rows": count,
                 "issues": ["哈希链列缺失（旧库未迁移）"] if count else [],
-                "head_seq": 0, "head_hash": GENESIS_HASH}
-    rows = db.execute(
+                "head_seq": 0, "head_hash": GENESIS_HASH,
+                "truncated": False}
+    # R2：流式迭代代替 fetchall，长链校验内存 O(1)；
+    # 总行数走 COUNT(*)（最小索引），issues 达上限提前停
+    # 时 rows 口径与原实现一致，head 标注 truncated（部分链头，
+    # 不得当作完整链头与检查点比对口径误读）。
+    total_rows = int(db.execute(
+        f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    cursor = db.execute(
         f"SELECT chain_seq, prev_hash, row_hash, "
         f"{', '.join(hash_fields)} FROM {table} "
-        "ORDER BY chain_seq").fetchall()
+        "ORDER BY chain_seq")
     issues: list[str] = []
     prev = GENESIS_HASH
     head_seq, head_hash = 0, GENESIS_HASH
-    for index, row in enumerate(rows, start=1):
+    scanned = 0
+    for index, row in enumerate(cursor, start=1):
+        scanned = index
         seq, prev_hash, row_hash = row[0], row[1], row[2]
         if seq is None or prev_hash is None or row_hash is None:
             issues.append(
@@ -243,9 +324,16 @@ def verify_chain(db: sqlite3.Connection, table: str,
             head_seq = seq
         if len(issues) >= 10:
             break
+    cursor.close()
+    truncated = scanned < total_rows
+    if truncated:
+        issues.append(
+            f"校验提前停止（已扫 {scanned}/{total_rows} 行，"
+            "head_seq/head_hash 为部分链头 truncated）")
     return {"table": table, "available": True, "ok": not issues,
-            "rows": len(rows), "issues": issues,
-            "head_seq": head_seq, "head_hash": head_hash}
+            "rows": total_rows, "issues": issues,
+            "head_seq": head_seq, "head_hash": head_hash,
+            "truncated": truncated}
 
 
 # ---------------------------------------------- 联邦链检查点锚点
@@ -477,6 +565,9 @@ def verify_audit_chains(data_dir: Path) -> list[dict]:
     其余链无锚点：中间删除/篡改/重排可检出，尾删/整链重算
     不可检出（不宣称）。federation 删库而检查点尚在时
     available=False 但 ok=False。
+    覆盖范围仅 AUDIT_CHAINS 五表；goal_audit/rule_audit/
+    intake_audit 不在链内（见 AUDIT_CHAIN_COVERAGE_NOTE，
+    每条结果以 coverage_note 明示）。
     """
     results = []
     for table, (filename, fields) in AUDIT_CHAINS.items():
@@ -494,6 +585,7 @@ def verify_audit_chains(data_dir: Path) -> list[dict]:
                 # 全无文件才是未初始化。
                 result["issues"] = issues
                 result["ok"] = not issues
+            result["coverage_note"] = AUDIT_CHAIN_COVERAGE_NOTE
             results.append(result)
             continue
         try:
@@ -513,6 +605,7 @@ def verify_audit_chains(data_dir: Path) -> list[dict]:
                 result["issues"] = list(result["issues"]) + issues
                 result["ok"] = False
         result["database"] = filename
+        result["coverage_note"] = AUDIT_CHAIN_COVERAGE_NOTE
         results.append(result)
     return results
 
@@ -537,6 +630,14 @@ class AlertStore:
                     occurrences INTEGER NOT NULL DEFAULT 1,
                     acknowledged INTEGER NOT NULL DEFAULT 0,
                     ack_at TEXT)""")
+            # R2 索引：未确认列表/计数按 last_at 倒序、去重合并
+            # 按 (dedupe_key, acknowledged) 点查。
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_platform_alerts_unacked "
+                "ON platform_alerts(acknowledged, last_at DESC)")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_platform_alerts_dedupe "
+                "ON platform_alerts(dedupe_key, acknowledged)")
             db.commit()
 
     def raise_alert(self, *, source: str, severity: str, category: str,
@@ -544,21 +645,38 @@ class AlertStore:
                     now: datetime | None = None) -> dict:
         if severity not in SEVERITIES:
             raise ValueError(f"severity must be one of {SEVERITIES}")
+        # 入库前清洗回显文本，防 bidi/零宽/ANSI 伪造（R8 M7）。
+        source = _clean_text(source)
+        category = _clean_text(category)
+        message = _clean_text(message)
+        if dedupe_key is not None:
+            dedupe_key = _clean_text(dedupe_key)
         stamp = (now or _now()).isoformat()
         key = dedupe_key or f"{source}:{category}:{message[:80]}"
         with closing(sqlite3.connect(self.db_path, timeout=30,
                                      isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
+            # 存量重复（历史竞态/手工插入的多条未确认同 key）
+            # 全部合并进最早一条：occurrences 求和+1，其余删除，
+            # 不只合并第一条留下重复刷屏。
+            rows = db.execute(
                 "SELECT alert_id, occurrences FROM platform_alerts "
-                "WHERE dedupe_key=? AND acknowledged=0", (key,)).fetchone()
-            if row:
+                "WHERE dedupe_key=? AND acknowledged=0 "
+                "ORDER BY at, alert_id", (key,)).fetchall()
+            if rows:
+                alert_id = rows[0][0]
+                occurrences = sum(
+                    int(r[1]) if type(r[1]) is int else 1
+                    for r in rows) + 1
                 db.execute(
                     "UPDATE platform_alerts SET last_at=?, message=?, "
-                    "severity=?, occurrences=occurrences+1 "
-                    "WHERE alert_id=?",
-                    (stamp, message[:500], severity, row[0]))
-                alert_id, occurrences = row[0], row[1] + 1
+                    "severity=?, occurrences=? WHERE alert_id=?",
+                    (stamp, message[:500], severity, occurrences,
+                     alert_id))
+                for duplicate in rows[1:]:
+                    db.execute(
+                        "DELETE FROM platform_alerts "
+                        "WHERE alert_id=?", (duplicate[0],))
             else:
                 alert_id = f"alert-{uuid.uuid4().hex[:12]}"
                 occurrences = 1
@@ -580,7 +698,12 @@ class AlertStore:
         query += " ORDER BY last_at DESC LIMIT ?"
         with closing(sqlite3.connect(self.db_path)) as db:
             db.row_factory = sqlite3.Row
-            return [dict(r) for r in db.execute(query, (limit,))]
+            rows = [dict(r) for r in db.execute(query, (limit,))]
+        for row in rows:  # 存量行回显清洗（R8 M7）
+            for field in ("source", "category", "message"):
+                if isinstance(row.get(field), str):
+                    row[field] = _clean_text(row[field])
+        return rows
 
     def acknowledge(self, alert_id: str,
                     now: datetime | None = None) -> bool:
@@ -629,6 +752,10 @@ def collect_alerts(data_dir: Path, limit: int = 20) -> dict:
                             "ORDER BY at DESC LIMIT ?", (limit,))]
         except sqlite3.Error:
             pass
+    for alert in alerts:  # 存量行回显清洗（R8 M7）
+        for field in ("source", "category", "message"):
+            if isinstance(alert.get(field), str):
+                alert[field] = _clean_text(alert[field])
     alerts.sort(key=lambda a: a.get("at") or "", reverse=True)
     unacked = [a for a in alerts if not a.get("acknowledged")]
     return {"alerts": alerts[:limit], "unacknowledged": len(unacked),
@@ -638,7 +765,8 @@ def collect_alerts(data_dir: Path, limit: int = 20) -> dict:
 
 # ------------------------------------------------------------ 健康检查
 def _check(name: str, status: str, detail: str) -> dict:
-    return {"name": name, "status": status, "detail": detail}
+    return {"name": _clean_text(name), "status": status,
+            "detail": _clean_text(detail)}
 
 
 def collect_health(root: Path | None = None,

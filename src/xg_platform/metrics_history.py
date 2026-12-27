@@ -188,7 +188,8 @@ def collect_trends(data_dir: str | Path,
         return empty
     try:
         with closing(sqlite3.connect(
-                f"file:{path}?mode=ro", uri=True)) as db:
+                Path(path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             rows = [dict(r) for r in db.execute(
                 f"SELECT {', '.join(_COLUMNS)} FROM metric_snapshots "

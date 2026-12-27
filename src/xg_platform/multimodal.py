@@ -26,9 +26,16 @@
 图片 OCR 文本与语音转写都只是不可信输入，永不构成授权。
 写意图判定在 multimodal 侧做零宽/繁体/全角/插分隔符归一，
 不依赖 agent_chat 词表扩充。
+
+v0.9 深化（仍离线模拟）：语音会话状态机（聆听/澄清/待确认/
+播报/打断/超时，逻辑时钟确定性推进，语音「确认」只记录意图、
+永不替代人工审批）、截图任务理解流水线（元数据→OCR 骨架→
+路由→确认门分阶段报告，OCR 默认禁用零调用）、播报队列
+（优先级/去重/TTL/溢出淘汰/打断，只排播报稿不合成语音）。
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 import re
@@ -68,19 +75,22 @@ _ANSI_RE = re.compile(
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 # 零宽/双向控制/软连字符：可藏在写意图词中间绕过子串匹配。
 _INVISIBLE_RE = re.compile(
-    "[\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\ufeff\\u00ad]")
+    "[\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u2069"
+    "\\u061c\\u180e\\ufeff\\u00ad]")
 
 
 def sanitize_echo_text(text: str) -> str:
-    """回显卫生：去 ANSI 转义与控制字符，保留换行/制表。
+    """回显卫生：去 ANSI/控制/零宽/bidi 字符，保留换行/制表。
 
     原文回显（转写/OCR/键名/CLI 输出）一律先过这里，防终端
-    转义注入与日志伪造。非字符串直接拒绝，不做隐式 str()。
+    转义注入、日志伪造与双向文本视觉欺骗。非字符串直接
+    拒绝，不做隐式 str()。
     """
     if not isinstance(text, str):
         raise MultimodalError("text must be a string")
     text = _ANSI_RE.sub("", text)
-    return _CONTROL_RE.sub("", text)
+    text = _CONTROL_RE.sub("", text)
+    return _INVISIBLE_RE.sub("", text)
 
 
 def _strip_invisible(text: str) -> str:
@@ -164,21 +174,47 @@ def _block_write(routed: RoutedTask, word: str, source: str) -> RoutedTask:
 # 敏感只读工具：能读文件内容/全文搜索/抓网页/跑代码的工具，
 # 不可信输入（语音/OCR）命中必须二次确认，不得无确认执行。
 _SENSITIVE_TOOL_IDS = frozenset({
-    "project.read_text", "project.grep_files",
+    "project.read_text", "project.read", "project.grep_files",
     "project.search_files", "project.read_test_result",
-    "doc.parse", "data.analyze", "web.fetch",
-    "code.run", "test.run",
+    "project.system_info", "project.git_status",
+    "doc.parse", "data.analyze", "web.fetch", "web.read",
+    "code.run", "test.run", "tests.run",
 })
 
 
-def _is_sensitive_tool(tool_id: str | None) -> bool:
+def _is_sensitive_tool(tool_id: str | None,
+                       arguments: dict | None = None) -> bool:
     if not tool_id:
         return False
     if tool_id in _SENSITIVE_TOOL_IDS:
         return True
+    if tool_id == "project.list_directory":
+        # 带 path 的目录枚举可探项目结构，属敏感；无参（根目录
+        # 巡检）才在白名单内。arguments 形态异常一律敏感。
+        if not isinstance(arguments, dict):
+            return True
+        if set(arguments) - {"path"}:
+            return True
+        return arguments.get("path", "") not in ("", ".", "./")
     # 插件类工具（text./math./format.）以载荷文本为参数，
     # 同样不让不可信输入无确认触发。
     return tool_id.split(".", 1)[0] in ("text", "math", "format")
+
+
+# dispatch_ready 白名单：仅无参只读巡检（根目录枚举）。
+# 其余 execute（带 path/system_info/git_status/搜索/插件等）
+# 语音通道一律先二次确认，dispatch_ready 永不置真。
+_DISPATCH_WHITELIST = frozenset({"project.list_directory"})
+
+
+def _dispatch_whitelisted(routed: RoutedTask | None) -> bool:
+    if routed is None or routed.action != "execute" \
+            or routed.tool_id not in _DISPATCH_WHITELIST:
+        return False
+    arguments = routed.arguments
+    return isinstance(arguments, dict) \
+        and not (set(arguments) - {"path"}) \
+        and arguments.get("path", "") in ("", ".", "./")
 
 
 # ------------------------------------------------------------ 语音指令
@@ -301,9 +337,12 @@ def parse_voice_command(transcript: str) -> VoiceCommand:
         reason = "未启用领域（交易/外部能力）语音只规划，开启需单独批准"
     elif routed.action == "report":
         reason = "报告落盘走写审批门，语音指令需二次确认"
-    elif routed.action == "execute" and _is_sensitive_tool(routed.tool_id):
+    elif routed.action == "execute" \
+            and not _dispatch_whitelisted(routed):
         needs_confirmation = True
-        reason = (f"语音转写是不可信输入：将调用敏感只读工具 "
+        kind = "敏感只读工具" if _is_sensitive_tool(
+            routed.tool_id, routed.arguments) else "非白名单工具"
+        reason = (f"语音转写是不可信输入：将调用{kind} "
                   f"{routed.tool_id}，执行前须二次确认")
     confidence = 0.6
     if wake:
@@ -350,9 +389,11 @@ class SpeechScript:
 # 把密钥留在播报稿里。行内代码内容一律不保留。
 _CODE_FENCE_RE = re.compile(r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)", re.S)
 _INLINE_CODE_RE = re.compile(r"``[^`]{0,500}``|`[^`\n]{0,500}`")
+# 私钥头：大小写不敏感，含 PGP PRIVATE KEY BLOCK 与小写形。
 _PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
-    r"(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
+    r"-{3,}\s*BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?\s*-{3,}.*?"
+    r"(?:-{3,}\s*END [A-Z ]*PRIVATE KEY(?: BLOCK)?\s*-{3,}|\Z)",
+    re.I | re.S)
 _URL_RE = re.compile(
     r"(?:[a-zA-Z][a-zA-Z0-9+.-]{0,31}://|www\.)[^\s，。；;）)\"'<>]+")
 _FILE_URL_RE = re.compile(r"file:[^\s，。；;）)\"'<>]+", re.I)
@@ -392,8 +433,9 @@ _INDENTED_CODE_RE = re.compile(r"(?m)^(?: {4}|\t)\S.*$")
 # 密钥形态：OpenAI sk-、AWS AKIA、GitHub、Slack、Google、Bearer、JWT。
 # 边界不用 \b：密钥紧贴中文时 \b 不成立会漏脱敏。
 _SECRET_TOKEN_RES = (
-    re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-)?[A-Za-z0-9_-]{8,}"
-               r"(?![A-Za-z0-9_-])"),
+    # sk- 及 sk - 空格形（sk - proj - xxx）。
+    re.compile(r"(?<![A-Za-z0-9_-])sk\s*-\s*(?:proj\s*-\s*)?"
+               r"[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])", re.I),
     re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_"
                r"[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
@@ -403,33 +445,84 @@ _SECRET_TOKEN_RES = (
                r"(?![A-Za-z0-9-])"),
     re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}"
                r"(?![A-Za-z0-9_-])"),
-    re.compile(r"(?i)(?<![A-Za-z])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\."
-               r"[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    # Bearer X / Bearer: X / Bearer=X（冒号形旧版漏脱敏）。
+    re.compile(r"(?i)(?<![A-Za-z])Bearer\s*[:=]?\s*"
+               r"[A-Za-z0-9._~+/=-]{8,}"),
+    # Authorization 整值：Basic/Bearer/Digest/Token 后凭据一并略。
+    re.compile(r"(?i)(?<![A-Za-z])Authorization\s*[:=]?\s*"
+               r"(?:Basic|Bearer|Digest|Token)\s+"
+               r"[A-Za-z0-9._~+/=,\-]{4,}"),
+    # 裸 Basic + base64 凭据（须含 = 填充或足够长，防误伤英文）。
+    re.compile(r"(?<![A-Za-z])Basic\s+"
+               r"(?:[A-Za-z0-9+/]{8,}={1,2}|[A-Za-z0-9+/]{20,})"
+               r"(?![A-Za-z0-9+/=])"),
+    # JWT 及空格点分隔形（eyJ... . ... . ...）。
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\s*\.\s*"
+               r"[A-Za-z0-9_-]{4,}\s*\.\s*[A-Za-z0-9_-]{4,}"
                r"(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{10,}\."
-               r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{10,}\s*\.\s*"
+               r"[A-Za-z0-9_-]{10,}\s*\.\s*[A-Za-z0-9_-]{10,}"
                r"(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![0-9a-fA-F-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
                r"(?![0-9a-fA-F-])"),
 )
-# 密码/密钥赋值：password: x、密码是x、api_key=x、口令 x。
+# 密码/密钥赋值：password: x、password is x、api key is x、
+# 密码是x、api_key=x、口令 x、验证码 123456、OTP is 123456。
+_SECRET_KEYWORDS = (
+    r"password|passwd|pwd|secret[ _-]?key|secret|token|api[ _-]?key|"
+    r"(?<![A-Za-z])pin(?:[ _-]?code)?(?![A-Za-z])|"
+    r"access[ _-]?key|private[ _-]?key|auth[ _-]?token|bearer|"
+    r"authorization|verification[ _-]?code|one[ _-]?time[ _-]?"
+    r"(?:code|password|pin)|otp|密码|口令|密钥|令牌|私钥|凭证|"
+    r"验证码|校验码|动态码|一次性密码")
+# "is" 后常见非密钥词不误伤（password is required/wrong…）。
+_IS_STOPWORDS = (
+    r"(?!(?:required|wrong|incorrect|correct|valid|invalid|"
+    r"empty|missing|expired|changed|reset|too|the|a|an|not|now|"
+    r"needed|set|unset|enabled|disabled|on|in|at|for|to|of|and|or)"
+    r"\b)")
 _SECRET_ASSIGN_RE = re.compile(
-    r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|"
-    r"access[_-]?key|private[_-]?key|authorization|密码|口令|"
-    r"密钥|令牌|私钥|凭证)\s*(?:[:=：]|是|为)\s*"
+    r"(?i)(" + _SECRET_KEYWORDS + r")\s*"
+    r"(?:[:=：]\s*(?:is\s+)?|(?:是|为)\s*|\bis\b\s*[:=：]?\s*"
+    + _IS_STOPWORDS + r"|\bwas\b\s+" + _IS_STOPWORDS + r")"
     r"[\"']?[^\s,，。;；\"'）)]{1,200}")
 _SECRET_ASSIGN_SPACE_RE = re.compile(
-    r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|"
-    r"access[_-]?key|private[_-]?key|密码|口令|密钥|令牌|私钥|凭证)"
-    r"[ \t]+[\"']?[A-Za-z0-9][A-Za-z0-9._~+/=-]{3,199}")
+    r"(?i)(" + _SECRET_KEYWORDS + r")"
+    r"[ \t]+[\"']?(?!(?:code|key|phrase)(?![A-Za-z0-9]))"
+    r"[A-Za-z0-9][A-Za-z0-9._~+/=-]{3,199}")
+# 验证码/OTP 纯数字形（关键词后可无连接词）；code is 123456。
+_OTP_RE = re.compile(
+    r"(?i)(验证码|校验码|动态码|一次性密码|otp|"
+    r"verification[ _-]?code|one[ _-]?time[ _-]?(?:code|password|pin)|"
+    r"(?<![A-Za-z])pin(?:[ _-]?code)?(?![A-Za-z])|"
+    r"\bcode)\s*(?:[:=：]|是|为|\bis\b)?\s*\d{4,8}(?!\d)")
+# 助记词短语（R8 播报补漏）：值是多词序列，单 token 赋值规则
+# 盖不住。带连接词时吃到分句末；无连接词时须跟 >=6 个词才
+# 判定为种子短语，避免误伤 "mnemonic devices help memory"
+# 类正常播报。
+_MNEMONIC_RE = re.compile(
+    r"(?i)(mnemonic(?:[ _-]?phrase)?|seed[ _-]?phrase|助记词)"
+    r"\s*(?:[:=：]|是|为|\bis\b)\s*[^,，。；;\n]{1,300}")
+_MNEMONIC_BARE_RE = re.compile(
+    r"(?i)(mnemonic(?:[ _-]?phrase)?|seed[ _-]?phrase|助记词)"
+    r"(?:[ \t]+[^\s,，。；;]{1,32}){6,24}")
 _EMAIL_RE = re.compile(
     r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}")
+# [at]/(at)/{at} 与 "at ... dot ..." 邮箱形。
+_EMAIL_AT_RE = re.compile(
+    r"(?i)[A-Za-z0-9._%+-]{1,64}\s*(?:\[at\]|\(at\)|\{at\})\s*"
+    r"[A-Za-z0-9-]{1,63}(?:\s*(?:\[dot\]|\(dot\)|\{dot\}|\.)\s*"
+    r"[A-Za-z0-9-]{1,63})+")
+_EMAIL_AT_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}\s+at\s+"
+    r"[A-Za-z0-9-]{1,63}\s+dot\s+[A-Za-z]{2,24}(?![A-Za-z])")
+# 手机号：全角经 NFKC 归一；允许逐位空格/连字符分隔。
 _MOBILE_RE = re.compile(
-    r"(?<![0-9])(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?![0-9])")
+    r"(?<![0-9])(?:\+?86[-\s]?)?1[3-9](?:[-\s]?\d){9}(?![0-9])")
+# 身份证：连续或空格/连字符分组形（共 18 位，末位可 X）。
 _ID_CARD_RE = re.compile(
-    r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
+    r"(?<![0-9A-Za-z])(?:\d[-\s]?){17}[\dXx](?![0-9A-Za-z])")
 _IPV4_RE = re.compile(
     r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
 _IPV6_RE = re.compile(
@@ -474,9 +567,14 @@ def _redact_sensitive(text: str) -> str:
     text = _WIN_PATH_RE.sub("文件路径略", text)
     for pattern in _SECRET_TOKEN_RES:
         text = pattern.sub("密钥略", text)
+    text = _MNEMONIC_RE.sub(r"\1略", text)
+    text = _MNEMONIC_BARE_RE.sub(r"\1略", text)
+    text = _OTP_RE.sub(r"\1略", text)
     text = _SECRET_ASSIGN_RE.sub(r"\1略", text)
     text = _SECRET_ASSIGN_SPACE_RE.sub(r"\1略", text)
     text = _EMAIL_RE.sub("邮箱略", text)
+    text = _EMAIL_AT_RE.sub("邮箱略", text)
+    text = _EMAIL_AT_WORD_RE.sub("邮箱略", text)
     text = _ID_CARD_RE.sub("证件号略", text)
     text = _MOBILE_RE.sub("手机号略", text)
     text = _LANDLINE_RE.sub("电话略", text)
@@ -492,10 +590,31 @@ def _redact_sensitive(text: str) -> str:
     return text
 
 
+# 西里尔/希腊同形字→拉丁（pаssword、ѕk- 等绕过脱敏关键词）。
+# 只映射与 ASCII 字母视觉同形的字符，正常中文不受影响。
+_HOMOGLYPH_MAP = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
+    "х": "x", "к": "k", "м": "m", "н": "h", "т": "t", "в": "b",
+    "ѕ": "s", "і": "i", "ј": "j", "ԁ": "d", "ɡ": "g", "ℓ": "l",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J",
+    "α": "a", "β": "b", "ε": "e", "ι": "i", "κ": "k", "ν": "v",
+    "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "ı": "i", "ſ": "s",
+})
+
+
 def _speech_clean(text: str) -> str:
     # 调用方已限长；此处再兜底截断，防内部直调无界正则。
+    # 先 NFKC（全角→半角，含全角手机号/ｓｋ－）+ 同形映射，
+    # 再脱敏，防全角/西里尔同形绕过关键词与形态规则。
     text = sanitize_echo_text(text[:MAX_SPEECH_SOURCE_CHARS])
     text = _strip_invisible(text)
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(_HOMOGLYPH_MAP)
     text = _CODE_FENCE_RE.sub("。代码内容略。", text)
     text = _TABLE_RE.sub("", text)
     text = _INDENTED_CODE_RE.sub("", text)
@@ -1297,10 +1416,17 @@ class OcrResult:
     truncated: bool = False
     reason: str = ""
 
+    @property
+    def is_mock(self) -> bool:
+        return self.engine == "mock"
+
     def to_dict(self) -> dict:
         return {"status": self.status, "text": self.text,
                 "engine": self.engine, "truncated": self.truncated,
-                "reason": self.reason}
+                "reason": self.reason, "is_mock": self.is_mock,
+                "demo": self.is_mock,
+                "demo_note": ("演示 Mock OCR 文本，非真实识别结果"
+                              if self.is_mock else "")}
 
 
 # 本地引擎签名：(image_bytes, language) -> text。注入方负责真实
@@ -1344,9 +1470,14 @@ def extract_image_text(data: bytes, config: OcrConfig | None = None,
     engine_truncated = len(text) > MAX_OCR_ENGINE_CHARS
     bounded = text[:MAX_OCR_ENGINE_CHARS]
     cleaned = sanitize_echo_text(bounded).strip()
-    truncated = engine_truncated or len(cleaned) > config.max_chars
-    return OcrResult("ok", cleaned[:config.max_chars], config.engine,
-                     truncated, "")
+    # 按引擎原文长度判截断：全空白超长输出清洗后为空，
+    # 也须标记 truncated，尾部未判定不得掩盖。
+    truncated = engine_truncated or len(bounded) > config.max_chars \
+        or len(cleaned) > config.max_chars
+    return OcrResult(
+        "ok", cleaned[:config.max_chars], config.engine, truncated,
+        "演示 Mock OCR 文本，非真实识别结果"
+        if config.engine == "mock" else "")
 
 
 def mock_ocr_engine(canned_text: str) -> OcrEngine:
@@ -1387,7 +1518,7 @@ class MultimodalRoute:
             "image": self.image.to_dict() if self.image else None,
             "ocr": self.ocr.to_dict() if self.ocr else None,
             "speech": self.speech.to_dict() if self.speech else None,
-            "entities": self.entities,
+            "entities": copy.deepcopy(self.entities),
         }
 
 
@@ -1479,14 +1610,38 @@ def route_multimodal(modality: str, *, text: str = "",
         ocr = extract_image_text(image_data, ocr_config, engine=ocr_engine)
         question = text.strip()
         if ocr.status != "ok" or not ocr.text:
+            # 问题本身的写/交易意图不被 metadata_only 掩盖；
+            # OCR 截断但保留段为空：尾部未判定，强制确认。
+            action = "metadata_only"
+            needs_confirmation = False
+            extra = ""
+            if question:
+                q_write = _detect_write_intent(question)
+                q_routed = route_task(_normalize_untrusted(question))
+                if q_write or q_routed.action == "blocked_write":
+                    action = "blocked_write"
+                    needs_confirmation = True
+                    extra = "；问题含写意图，OCR 未启用也不掩盖"
+                elif q_routed.action == "planned_only":
+                    action = "planned_only"
+                    needs_confirmation = True
+                    extra = ("；问题含交易/未启用领域意图，"
+                             "只规划不执行，开启需单独批准")
+            if ocr.truncated:
+                needs_confirmation = True
+                extra += ("；OCR 文本已截断且保留段为空，"
+                          "尾部内容未判定，确认前不得执行")
             reason = (
                 f"图片 {metadata.format} {metadata.width}x"
                 f"{metadata.height}，{ocr.reason or 'OCR 未提取到文字'}；"
-                "未启用 OCR 前不臆测图片内容")
+                "未启用 OCR 前不臆测图片内容" + extra)
             return MultimodalRoute(
-                "image", "metadata_only", reason,
+                "image", action, reason,
+                needs_confirmation=needs_confirmation,
                 image=metadata, ocr=ocr,
-                speech=build_speech_script(reason) if with_speech else None)
+                speech=build_speech_script(
+                    {"status": action, "summary": reason})
+                if with_speech else None)
         combined = f"{question} {ocr.text}".strip() \
             if question else ocr.text
         # 先对全文（问题+OCR 保留段）查写意图，再截断送路由，
@@ -1500,10 +1655,12 @@ def route_multimodal(modality: str, *, text: str = "",
             "blocked_write", "planned_only", "report", "execute")
         reason = ("OCR 文本经同一路由判定（不可信输入，不构成授权）："
                   + routed.reason)
+        if ocr.is_mock:
+            reason += "；OCR 文本为演示 Mock，非真实识别结果"
         if routed.action == "execute":
             reason += (f"；OCR 触发的执行（工具 {routed.tool_id}）"
                        "须二次确认后才可调用")
-            if _is_sensitive_tool(routed.tool_id):
+            if _is_sensitive_tool(routed.tool_id, routed.arguments):
                 reason += "，且为敏感只读工具"
         if ocr.truncated:
             needs_confirmation = True
@@ -1520,6 +1677,824 @@ def route_multimodal(modality: str, *, text: str = "",
     raise MultimodalError(f"unknown modality: {modality}")
 
 
+# ------------------------------------------------------------ 播报队列
+SPEECH_PRIORITIES = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+_PRIORITY_LABELS = {value: name for name, value in
+                    SPEECH_PRIORITIES.items()}
+MAX_SPEECH_QUEUE_ITEMS = 100
+
+
+MAX_LOGICAL_TIME = 1e15
+
+
+def _check_logical_time(value: Any, name: str = "now") -> float:
+    # 超大整数先限幅再转 float，防 OverflowError 穿透成非
+    # MultimodalError 异常（10**400 的 isfinite 即溢出）。
+    if type(value) is int:
+        if not 0 <= value <= MAX_LOGICAL_TIME:
+            raise MultimodalError(
+                f"{name} must be within [0, {MAX_LOGICAL_TIME:g}]")
+        return float(value)
+    if type(value) is not float or not math.isfinite(value) \
+            or not 0 <= value <= MAX_LOGICAL_TIME:
+        raise MultimodalError(
+            f"{name} must be a finite number within "
+            f"[0, {MAX_LOGICAL_TIME:g}]")
+    return value
+
+
+def _speech_priority(priority: Any) -> int:
+    if isinstance(priority, str):
+        key = priority.strip().casefold()
+        if key in SPEECH_PRIORITIES:
+            return SPEECH_PRIORITIES[key]
+    elif type(priority) is int and priority in _PRIORITY_LABELS:
+        return priority
+    raise MultimodalError(
+        "speech priority must be critical|high|normal|low")
+
+
+@dataclass(frozen=True)
+class SpeechQueueItem:
+    item_id: str
+    priority: int
+    script: SpeechScript
+    enqueued_at: float
+    expires_at: float | None = None
+    dedupe_key: str = ""
+    playing: bool = False       # 是否实际开播（current 为 True）
+
+    @property
+    def priority_label(self) -> str:
+        return _PRIORITY_LABELS[self.priority]
+
+    def to_dict(self) -> dict:
+        return {
+            "item_id": self.item_id, "priority": self.priority,
+            "priority_label": self.priority_label,
+            "script": self.script.to_dict(),
+            "enqueued_at": self.enqueued_at,
+            "expires_at": self.expires_at,
+            "dedupe_key": self.dedupe_key,
+            "playing": self.playing,
+        }
+
+
+class SpeechQueue:
+    """播报稿优先级队列（离线模拟，不合成语音、不起线程）。
+
+    - 顺序：critical>high>normal>low，同级 FIFO（逻辑序号）。
+    - 入队一律经 build_speech_script 重建稿件（脱敏/限长），
+      调用方传入的现成 SpeechScript 也只取其文本重建，
+      不得借现成稿件把密钥/PII 带进队列。
+    - dedupe_key 相同且仍在队/播报中：幂等返回既有条目。
+    - 满员溢出：新条目更紧急才淘汰最低优先级最旧条目，
+      否则拒绝入队（fail-closed，不静默丢高优先级）。
+    - TTL 用调用方逻辑时钟判定；过期只清待播条目。
+    """
+
+    def __init__(self, max_items: int = 20):
+        if type(max_items) is not int \
+                or not 1 <= max_items <= MAX_SPEECH_QUEUE_ITEMS:
+            raise MultimodalError(
+                f"max_items must be within [1, {MAX_SPEECH_QUEUE_ITEMS}]")
+        self.max_items = max_items
+        self._pending: list[SpeechQueueItem] = []
+        self._current: SpeechQueueItem | None = None
+        self._seq = 0
+        self._last_now = 0.0
+        self.evicted_count = 0
+        self.expired_count = 0
+        self.deduped_count = 0
+
+    def _validate_clock(self, now: float | None) -> float:
+        """只校验不推进：失败调用不得毒化逻辑时钟。"""
+        if now is None:
+            return self._last_now
+        moment = _check_logical_time(now)
+        if moment < self._last_now:
+            raise MultimodalError("logical clock must not go backwards")
+        return moment
+
+    def _advance_clock(self, now: float | None) -> float:
+        moment = self._validate_clock(now)
+        self._last_now = moment
+        return moment
+
+    @property
+    def current(self) -> SpeechQueueItem | None:
+        return self._current
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def _ordered(self) -> list[SpeechQueueItem]:
+        return sorted(
+            self._pending,
+            key=lambda item: (item.priority,
+                              int(item.item_id.rsplit("-", 1)[1])))
+
+    def enqueue(self, source: Any, *, priority: Any = "normal",
+                dedupe_key: str = "", ttl_seconds: float | None = None,
+                now: float | None = None,
+                greeting: str = "") -> SpeechQueueItem:
+        # 先全校验（时钟/优先级/键/TTL/稿件/容量）再推进时钟
+        # 与过期清理：失败调用不毒化逻辑时钟、不动队列状态。
+        moment = self._validate_clock(now)
+        level = _speech_priority(priority)
+        if not isinstance(dedupe_key, str) or len(dedupe_key) > 128 \
+                or sanitize_echo_text(dedupe_key) != dedupe_key:
+            raise MultimodalError("dedupe_key is invalid")
+        if ttl_seconds is not None:
+            ttl_seconds = _check_logical_time(ttl_seconds, "ttl_seconds")
+            if not 0 < ttl_seconds <= 3600:
+                raise MultimodalError("ttl_seconds must be within (0, 3600]")
+        if isinstance(source, SpeechScript):
+            source = source.plain_text
+        script = build_speech_script(source, greeting=greeting)
+        if not script.plain_text:
+            raise MultimodalError("speech source produced an empty script")
+        alive = [item for item in self._pending
+                 if item.expires_at is None or item.expires_at > moment]
+        existing = None
+        if dedupe_key:
+            for item in alive:
+                if item.dedupe_key == dedupe_key:
+                    existing = item
+                    break
+            if existing is None and self._current is not None \
+                    and self._current.dedupe_key == dedupe_key \
+                    and (self._current.expires_at is None
+                         or self._current.expires_at > moment):
+                # current 已过 TTL 则释放 dedupe，允许同键新条目
+                # 入队（旧条目继续播报，不被静默打断）。
+                existing = self._current
+        victim = None
+        if existing is None and len(alive) >= self.max_items:
+            victim = max(
+                alive,
+                key=lambda item: (item.priority,
+                                  -int(item.item_id.rsplit("-", 1)[1])))
+            if level >= victim.priority:
+                raise MultimodalError(
+                    "speech queue is full and new item is not more "
+                    "urgent than the lowest queued item")
+        # 校验全过：推进时钟并清理过期。
+        self._advance_clock(moment)
+        self.expire(now=moment)
+        if existing is not None:
+            self.deduped_count += 1
+            if existing is not self._current and level < existing.priority:
+                # 紧急升级：替换待播条目的优先级/稿件（保留序号
+                # 与入队时刻；新 TTL 覆盖旧 TTL）。
+                upgraded = replace(
+                    existing, priority=level, script=script,
+                    expires_at=(moment + ttl_seconds
+                                if ttl_seconds is not None
+                                else existing.expires_at))
+                self._pending[self._pending.index(existing)] = upgraded
+                return upgraded
+            return existing
+        if victim is not None:
+            self._pending.remove(victim)
+            self.evicted_count += 1
+        self._seq += 1
+        item = SpeechQueueItem(
+            item_id=f"speech-{self._seq}", priority=level, script=script,
+            enqueued_at=moment,
+            expires_at=None if ttl_seconds is None
+            else moment + ttl_seconds,
+            dedupe_key=dedupe_key)
+        self._pending.append(item)
+        return item
+
+    def expire(self, *, now: float | None = None) -> int:
+        moment = self._advance_clock(now)
+        kept = [item for item in self._pending
+                if item.expires_at is None or item.expires_at > moment]
+        removed = len(self._pending) - len(kept)
+        self._pending = kept
+        self.expired_count += removed
+        return removed
+
+    def peek(self, *, now: float | None = None) -> SpeechQueueItem | None:
+        self.expire(now=now)
+        ordered = self._ordered()
+        return ordered[0] if ordered else None
+
+    def start_next(self, *, now: float | None = None) \
+            -> SpeechQueueItem | None:
+        """取最高优先级条目进入播报中；已有播报中条目则拒绝。"""
+        if self._current is not None:
+            # 先校验状态再动时钟：失败不毒化逻辑时钟。
+            self._validate_clock(now)
+            raise MultimodalError(
+                "a speech item is already playing; finish or "
+                "interrupt it first")
+        item = self.peek(now=now)
+        if item is None:
+            return None
+        self._pending.remove(item)
+        self._current = replace(item, playing=True)
+        return self._current
+
+    def finish_current(self) -> SpeechQueueItem | None:
+        item, self._current = self._current, None
+        return item
+
+    def interrupt_current(self, *, requeue: bool = False) \
+            -> SpeechQueueItem | None:
+        """打断当前播报；requeue=True 时按原优先级/序号回队。
+
+        满员先查容量再动 current：回队失败时条目仍在播报中，
+        不丢条目、状态不脱节。
+        """
+        if type(requeue) is not bool:
+            raise MultimodalError("requeue must be a bool")
+        if self._current is not None and requeue \
+                and len(self._pending) >= self.max_items:
+            raise MultimodalError(
+                "speech queue is full; cannot requeue interrupted item")
+        item = self.finish_current()
+        if item is not None and requeue:
+            self._pending.append(replace(item, playing=False))
+        return item
+
+    def cancel(self, item_id: str) -> bool:
+        if not isinstance(item_id, str):
+            raise MultimodalError("item_id must be a string")
+        if self._current is not None \
+                and self._current.item_id == item_id:
+            self._current = None
+            return True
+        for item in self._pending:
+            if item.item_id == item_id:
+                self._pending.remove(item)
+                return True
+        return False
+
+    def clear(self, *, include_current: bool = False) -> int:
+        if type(include_current) is not bool:
+            raise MultimodalError("include_current must be a bool")
+        removed = len(self._pending)
+        self._pending = []
+        if include_current and self._current is not None:
+            self._current = None
+            removed += 1
+        return removed
+
+    def snapshot(self, *, now: float | None = None) -> dict:
+        self.expire(now=now)
+        return copy.deepcopy({
+            "max_items": self.max_items,
+            "pending": [item.to_dict() for item in self._ordered()],
+            "current": self._current.to_dict() if self._current else None,
+            "evicted_count": self.evicted_count,
+            "expired_count": self.expired_count,
+            "deduped_count": self.deduped_count,
+            "synthesis": "script_only",
+        })
+
+
+# ------------------------------------------------------------ 语音会话
+VOICE_SESSION_STATES = ("idle", "listening", "clarifying",
+                        "awaiting_confirmation", "speaking", "ended")
+_CONFIRM_WORDS = frozenset({
+    "确认", "确定", "是的", "对", "可以", "好", "好的", "嗯",
+    "确认执行", "就这样", "没问题", "yes", "ok", "confirm"})
+_CANCEL_WORDS = frozenset({
+    "取消", "不用了", "算了", "不要", "停止", "别了", "不确认",
+    "cancel", "stop", "no"})
+
+
+@dataclass(frozen=True)
+class VoiceSessionTurn:
+    state_before: str
+    state_after: str
+    outcome: str    # ready|needs_confirmation|clarification|
+                    # confirmed_pending_external|cancelled|superseded|
+                    # clarification_exhausted|barge_in_ready|...
+    message: str
+    voice: VoiceCommand | None = None
+    pending_action: str = ""
+    dispatch_ready: bool = False
+    requires_external_approval: bool = False
+    pending_summary: str = ""   # 待确认摘要绑定（动作/工具/指令）
+
+    def to_dict(self) -> dict:
+        return {
+            "state_before": self.state_before,
+            "state_after": self.state_after,
+            "outcome": self.outcome, "message": self.message,
+            "voice": self.voice.to_dict() if self.voice else None,
+            "pending_action": self.pending_action,
+            "dispatch_ready": self.dispatch_ready,
+            "requires_external_approval":
+                self.requires_external_approval,
+            "pending_summary": self.pending_summary,
+            "voice_is_authorization": False,
+        }
+
+
+def _pending_summary(voice: VoiceCommand | None) -> str:
+    """待确认摘要绑定：外部审批须对这一条摘要批准，不得偷换。"""
+    if voice is None:
+        return ""
+    routed = voice.routed
+    action = routed.action if routed else ""
+    tool = routed.tool_id if routed and routed.tool_id else "无工具"
+    return sanitize_echo_text(
+        f"{action}/{tool}: {voice.command_text[:120]}")
+
+
+class VoiceSession:
+    """语音会话状态机（离线模拟：只吃转写文本，不录音/不执行）。
+
+    状态流：idle --start--> listening --feed--> listening(ready)
+    / clarifying（听不清，有界重试）/ awaiting_confirmation
+    （写/交易/报告/敏感只读）；awaiting 下说「确认」只记录
+    意图转 confirmed_pending_external 并回 listening——语音
+    永不构成授权，真正执行仍须人工审批/二次确认通道；
+    「取消」丢弃待确认；新指令顶替待确认（superseded）。
+    speaking 时 feed 视为打断（barge-in）：取消当前播报后
+    处理新指令。超时（逻辑时钟 tick）一律丢弃待确认回 idle，
+    fail-closed。会话本身从不调用工具。
+    """
+
+    def __init__(self, *, confirmation_timeout_seconds: float = 30.0,
+                 clarification_timeout_seconds: float = 30.0,
+                 listening_timeout_seconds: float = 120.0,
+                 speaking_timeout_seconds: float | None = None,
+                 max_clarifications: int = 3, max_turns: int = 200,
+                 speech_queue: SpeechQueue | None = None):
+        if speaking_timeout_seconds is None:
+            speaking_timeout_seconds = listening_timeout_seconds
+        for name, value in (
+                ("confirmation_timeout_seconds",
+                 confirmation_timeout_seconds),
+                ("clarification_timeout_seconds",
+                 clarification_timeout_seconds),
+                ("listening_timeout_seconds",
+                 listening_timeout_seconds),
+                ("speaking_timeout_seconds",
+                 speaking_timeout_seconds)):
+            checked = _check_logical_time(value, name)
+            if not 0 < checked <= 3600:
+                raise MultimodalError(f"{name} must be within (0, 3600]")
+            setattr(self, name, checked)
+        if type(max_clarifications) is not int \
+                or not 1 <= max_clarifications <= 10:
+            raise MultimodalError("max_clarifications out of bounds")
+        if type(max_turns) is not int or not 1 <= max_turns <= 1000:
+            raise MultimodalError("max_turns out of bounds")
+        if speech_queue is not None \
+                and not isinstance(speech_queue, SpeechQueue):
+            raise MultimodalError("speech_queue must be a SpeechQueue")
+        self.max_clarifications = max_clarifications
+        self.max_turns = max_turns
+        # 注入的空队列 __len__ 为 0 但 is not None，不得被 or 丢弃。
+        self.speech_queue = speech_queue if speech_queue is not None \
+            else SpeechQueue()
+        self.state = "idle"
+        self._pending: VoiceCommand | None = None
+        self._clarifications = 0
+        self._turns = 0
+        self._last_now = 0.0
+        self._state_since = 0.0
+        self.history: list[dict] = []
+
+    def _validate_clock(self, now: float | None) -> float:
+        """只校验不推进：失败调用不得毒化逻辑时钟。"""
+        if now is None:
+            return self._last_now
+        moment = _check_logical_time(now)
+        if moment < self._last_now:
+            raise MultimodalError("logical clock must not go backwards")
+        return moment
+
+    def _advance_clock(self, now: float | None) -> float:
+        moment = self._validate_clock(now)
+        self._last_now = moment
+        return moment
+
+    def _set_state(self, state: str, moment: float) -> None:
+        self.state = state
+        self._state_since = moment
+
+    def _record(self, turn: VoiceSessionTurn) -> VoiceSessionTurn:
+        self.history.append({
+            "state_before": turn.state_before,
+            "state_after": turn.state_after,
+            "outcome": turn.outcome,
+            "pending_action": turn.pending_action,
+            "command_text": (turn.voice.command_text[:200]
+                             if turn.voice else ""),
+        })
+        del self.history[:-100]     # 历史有界，防长会话无界增长
+        return turn
+
+    @property
+    def pending(self) -> VoiceCommand | None:
+        return self._pending
+
+    def start(self, *, now: float | None = None) -> str:
+        # 先校验状态再推进时钟；max_turns 按每次激活（start）
+        # 计，重启清零轮次/澄清计数，历史仍有界保留。
+        moment = self._validate_clock(now)
+        if self.state == "ended":
+            raise MultimodalError(
+                "voice session has ended; create a new session")
+        if self.state != "idle":
+            raise MultimodalError(
+                f"voice session already active: {self.state}")
+        self._advance_clock(moment)
+        self._turns = 0
+        self._clarifications = 0
+        self._pending = None
+        self._set_state("listening", moment)
+        return self.state
+
+    def end(self, *, now: float | None = None) -> str:
+        moment = self._advance_clock(now)
+        self._pending = None
+        self._clarifications = 0
+        self.speech_queue.clear(include_current=True)
+        self._set_state("ended", moment)
+        return self.state
+
+    def tick(self, *, now: float) -> bool:
+        """推进逻辑时钟；超时丢弃待确认/澄清/播报回 idle。
+
+        speaking 同样有超时（speaking_timeout_seconds，默认
+        复用 listening）：超时打断当前播报，不卡 speaking。
+        返回是否超时。
+        """
+        moment = self._advance_clock(now)
+        timeout = {
+            "awaiting_confirmation": self.confirmation_timeout_seconds,
+            "clarifying": self.clarification_timeout_seconds,
+            "listening": self.listening_timeout_seconds,
+            "speaking": self.speaking_timeout_seconds,
+        }.get(self.state)
+        if timeout is None or moment - self._state_since < timeout:
+            return False
+        self._pending = None
+        self._clarifications = 0
+        if self.state == "speaking":
+            self.speech_queue.interrupt_current()
+        self._set_state("idle", moment)
+        return True
+
+    def _tick_or_raise(self, moment: float) -> None:
+        """enqueue/finish/interrupt/feed 先判超时再动作。"""
+        if self.tick(now=moment):
+            raise MultimodalError(
+                "voice session timed out and returned to idle; "
+                "start() again (pending confirmation discarded)")
+
+    def enqueue_speech(self, source: Any, *, priority: Any = "normal",
+                       dedupe_key: str = "",
+                       ttl_seconds: float | None = None,
+                       now: float | None = None) -> SpeechQueueItem:
+        """入队并在空闲时实际开播；返回条目 playing 标注实况。
+
+        先校验状态/参数再推进时钟，失败不毒化时钟；再 tick
+        判超时（过期会话不得借 enqueue 复活）。开播的可能是
+        队中更紧急的既有条目，此时返回条目 playing=False、
+        会话状态与实际 current 同步为 speaking。
+        """
+        moment = self._validate_clock(now)
+        if self.state == "ended":
+            raise MultimodalError("voice session has ended")
+        if self.state == "idle":
+            raise MultimodalError(
+                "voice session is idle; start() before speaking")
+        if self.state in ("awaiting_confirmation", "clarifying"):
+            raise MultimodalError(
+                f"cannot start speaking while {self.state}; "
+                "resolve the pending turn first")
+        # 参数预校验（与队列同口径），失败不动时钟/状态。
+        _speech_priority(priority)
+        if not isinstance(dedupe_key, str) or len(dedupe_key) > 128 \
+                or sanitize_echo_text(dedupe_key) != dedupe_key:
+            raise MultimodalError("dedupe_key is invalid")
+        if ttl_seconds is not None:
+            checked_ttl = _check_logical_time(ttl_seconds, "ttl_seconds")
+            if not 0 < checked_ttl <= 3600:
+                raise MultimodalError("ttl_seconds must be within (0, 3600]")
+        probe = source.plain_text if isinstance(source, SpeechScript) \
+            else source
+        if not build_speech_script(probe, greeting="").plain_text:
+            raise MultimodalError("speech source produced an empty script")
+        self._tick_or_raise(moment)
+        item = self.speech_queue.enqueue(
+            source, priority=priority, dedupe_key=dedupe_key,
+            ttl_seconds=ttl_seconds, now=moment)
+        if self.speech_queue.current is None:
+            self.speech_queue.start_next(now=moment)
+        if self.speech_queue.current is not None:
+            if self.state != "speaking":
+                self._set_state("speaking", moment)
+            if self.speech_queue.current.item_id == item.item_id:
+                return self.speech_queue.current
+        elif self.state == "speaking":
+            self._set_state("listening", moment)
+        return item
+
+    def _require_speaking(self, action: str, moment: float) -> None:
+        if self.state != "speaking":
+            raise MultimodalError(
+                f"cannot {action} speech while session is "
+                f"{self.state}; nothing is playing in this session")
+        if self.speech_queue.current is None:
+            # 状态与队列脱节（外部改队列）：同步回 listening，
+            # 不卡 speaking，再报告无可操作条目。
+            self._set_state("listening", moment)
+            raise MultimodalError(
+                f"cannot {action} speech: no current speech item")
+
+    def finish_speech(self, *, now: float | None = None) \
+            -> SpeechQueueItem | None:
+        """播完当前条目并续播下一条；非 speaking 状态拒绝。"""
+        moment = self._validate_clock(now)
+        self._require_speaking("finish", moment)
+        self._tick_or_raise(moment)
+        finished = self.speech_queue.finish_current()
+        nxt = self.speech_queue.start_next(now=moment)
+        if nxt is None:
+            self._set_state("listening", moment)
+        else:
+            self._set_state("speaking", moment)
+        return finished
+
+    def interrupt_speech(self, *, now: float | None = None,
+                         requeue: bool = False) \
+            -> SpeechQueueItem | None:
+        """打断当前播报回 listening；非 speaking 状态拒绝。
+
+        requeue 满员时队列先查容量：条目保留在 current、
+        会话仍 speaking（一致状态，可 finish 后重试），
+        不丢条目也不卡死。
+        """
+        if type(requeue) is not bool:
+            raise MultimodalError("requeue must be a bool")
+        moment = self._validate_clock(now)
+        self._require_speaking("interrupt", moment)
+        self._tick_or_raise(moment)
+        interrupted = self.speech_queue.interrupt_current(
+            requeue=requeue)
+        self._set_state("listening", moment)
+        return interrupted
+
+    def feed(self, transcript: str, *,
+             now: float | None = None) -> VoiceSessionTurn:
+        # 先验类型/长度/时钟/状态再动任何状态：失败调用不
+        # 毒化逻辑时钟、不丢待确认、不耗轮次。
+        if not isinstance(transcript, str):
+            raise MultimodalError("transcript must be a string")
+        if len(transcript) > MAX_INPUT_CHARS:
+            raise MultimodalError("transcript exceeds size limit")
+        moment = self._validate_clock(now)
+        if self.state == "idle":
+            raise MultimodalError(
+                "voice session is idle; start() before feeding")
+        if self.state == "ended":
+            raise MultimodalError("voice session has ended")
+        if self._turns >= self.max_turns:
+            raise MultimodalError(
+                "voice session turn limit reached for this "
+                "activation; end() or wait for timeout and start()")
+        # 先按当前时刻判超时：过期确认不得被本轮「确认」救活。
+        self._tick_or_raise(moment)
+        before = self.state
+        self._turns += 1
+        prefix = ""
+        if before == "speaking":
+            self.speech_queue.interrupt_current()
+            self._set_state("listening", moment)
+            prefix = "已打断播报。"
+        verdict = _normalize_untrusted(transcript).strip(
+            "。．.！!？?，,、；;：: \t").casefold()
+        if self.state == "awaiting_confirmation" \
+                and self._pending is not None:
+            pending = self._pending
+            if verdict in _CANCEL_WORDS:
+                self._pending = None
+                self._set_state("listening", moment)
+                return self._record(VoiceSessionTurn(
+                    before, self.state, "cancelled",
+                    "已取消待确认指令，未执行任何操作。",
+                    voice=pending,
+                    pending_action=(pending.routed.action
+                                    if pending.routed else ""),
+                    pending_summary=_pending_summary(pending)))
+            if verdict in _CONFIRM_WORDS:
+                self._pending = None
+                self._set_state("listening", moment)
+                return self._record(VoiceSessionTurn(
+                    before, self.state, "confirmed_pending_external",
+                    "已记录语音确认意图；语音不构成授权，执行仍须"
+                    "人工审批/二次确认通道，未自动执行。",
+                    voice=pending,
+                    pending_action=(pending.routed.action
+                                    if pending.routed else ""),
+                    requires_external_approval=True,
+                    pending_summary=_pending_summary(pending)))
+            # 新指令顶替：丢弃待确认，按新指令重新判定。
+            self._pending = None
+            self._set_state("listening", moment)
+            prefix = "待确认指令已被新指令顶替并丢弃。"
+        elif verdict in _CONFIRM_WORDS or verdict in _CANCEL_WORDS:
+            # 非 awaiting 下的确认/取消词无对象：澄清，不当指令
+            # 派发、不误报已确认/已取消。
+            self._set_state("clarifying", moment)
+            return self._record(VoiceSessionTurn(
+                before, self.state, "clarification",
+                prefix + "当前没有待确认的指令，确认/取消无对象；"
+                "请直接说要做的事（例如：轩哥，巡检一下项目）。"))
+        voice = parse_voice_command(transcript)
+        if voice.clarification:
+            self._clarifications += 1
+            if self._clarifications > self.max_clarifications:
+                self._clarifications = 0
+                self._set_state("idle", moment)
+                return self._record(VoiceSessionTurn(
+                    before, self.state, "clarification_exhausted",
+                    prefix + "多次没听清，会话已暂停；"
+                    "重新 start() 后再说。", voice=voice))
+            self._set_state("clarifying", moment)
+            return self._record(VoiceSessionTurn(
+                before, self.state, "clarification",
+                prefix + voice.clarification, voice=voice))
+        self._clarifications = 0
+        routed = voice.routed
+        assert routed is not None
+        if voice.needs_confirmation:
+            self._pending = voice
+            self._set_state("awaiting_confirmation", moment)
+            return self._record(VoiceSessionTurn(
+                before, self.state, "needs_confirmation",
+                prefix + voice.confirmation_reason
+                + "。说「确认」只记录意图，说「取消」放弃。",
+                voice=voice, pending_action=routed.action,
+                requires_external_approval=True,
+                pending_summary=_pending_summary(voice)))
+        self._set_state("listening", moment)
+        outcome = "barge_in_ready" if before == "speaking" else "ready"
+        return self._record(VoiceSessionTurn(
+            before, self.state, outcome,
+            prefix + f"指令已就绪（{routed.action}），"
+            "会话本身不执行工具，交既有安全门派发。",
+            voice=voice,
+            dispatch_ready=_dispatch_whitelisted(routed)))
+
+    def snapshot(self) -> dict:
+        return copy.deepcopy({
+            "state": self.state,
+            "pending_action": (self._pending.routed.action
+                               if self._pending
+                               and self._pending.routed else ""),
+            "pending_summary": _pending_summary(self._pending),
+            "clarifications": self._clarifications,
+            "turns": self._turns,
+            "max_turns": self.max_turns,
+            "turns_scope": "per_activation",
+            "history": self.history,
+            "speech_queue": self.speech_queue.snapshot(),
+            "voice_is_authorization": False,
+            "execution": "never_in_session",
+        })
+
+
+# ------------------------------------------------------------ 截图流水线
+@dataclass(frozen=True)
+class ScreenshotStage:
+    name: str       # metadata | ocr | routing | gate
+    status: str
+    detail: str
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "status": self.status,
+                "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class ScreenshotPipelineResult:
+    action: str
+    gate: str       # metadata_only|blocked_write|needs_confirmation|
+                    # no_dispatch
+    needs_confirmation: bool
+    route: MultimodalRoute
+    stages: tuple = ()
+    speech: SpeechScript | None = None
+    # 流水线永不直接派发：execute 也须确认后由既有安全门执行。
+    dispatch_ready: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "action": self.action, "gate": self.gate,
+            "needs_confirmation": self.needs_confirmation,
+            "dispatch_ready": self.dispatch_ready,
+            "stages": [stage.to_dict() for stage in self.stages],
+            "route": self.route.to_dict(),
+            "speech": self.speech.to_dict() if self.speech else None,
+            "ocr_is_authorization": False,
+        }
+
+
+def run_screenshot_pipeline(image_data: bytes, *, question: str = "",
+                            ocr_config: OcrConfig | None = None,
+                            ocr_engine: OcrEngine | None = None,
+                            with_speech: bool = False,
+                            ocr_requested: bool = False) \
+        -> ScreenshotPipelineResult:
+    """截图任务理解流水线：元数据→OCR 骨架→路由→确认门。
+
+    OCR 默认禁用（引擎零调用）时只报 metadata_only，不臆测
+    内容；ocr_requested=True（如 CLI --ocr）时在 OCR 阶段
+    明示「已请求但默认禁用」，不静默忽略。启用也只接受注入
+    的本地引擎，Mock 文本标注演示。OCR 文本与用户问题同为
+    不可信输入：写意图拦截、交易意图 planned_only、execute
+    须二次确认，流水线本身从不派发工具（dispatch_ready 恒
+    False）。问题含写/交易意图或 OCR 截断（哪怕保留段为空）
+    时不因 metadata_only 而掩盖，gate 按确认门标注。
+    """
+    if type(with_speech) is not bool:
+        raise MultimodalError("with_speech must be a bool")
+    if type(ocr_requested) is not bool:
+        raise MultimodalError("ocr_requested must be a bool")
+    route = route_multimodal(
+        "image", text=question, image_data=image_data,
+        ocr_config=ocr_config, ocr_engine=ocr_engine)
+    assert route.image is not None and route.ocr is not None
+    metadata, ocr = route.image, route.ocr
+    if ocr.status == "ok":
+        ocr_detail = f"提取 {len(ocr.text)} 字"
+        if ocr.is_mock:
+            ocr_detail += "（演示 Mock OCR 文本，非真实识别）"
+        if ocr.truncated:
+            ocr_detail += "（已截断，尾部未判定）"
+    else:
+        ocr_detail = ocr.reason or "OCR 未提取到文字"
+        if ocr_requested and ocr.status == "disabled":
+            ocr_detail = ("已请求 OCR，但本地 OCR 默认禁用，"
+                          "未提取文字；" + ocr_detail)
+    stages = [
+        ScreenshotStage(
+            "metadata", "ok",
+            f"{metadata.format} {metadata.width}x{metadata.height}"
+            f" · {metadata.size_bytes} 字节"
+            + (" · 含 EXIF（不解析隐私字段）" if metadata.has_exif
+               else "")),
+        ScreenshotStage("ocr", ocr.status, ocr_detail),
+    ]
+    action = route.action
+    needs_confirmation = route.needs_confirmation
+    tool = route.routed.tool_id if route.routed else None
+    stages.append(ScreenshotStage(
+        "routing", action, f"工具 {tool or '无'}；{route.reason}"))
+    if action == "blocked_write":
+        gate = "blocked_write"
+        gate_detail = "写意图拦截：须提交写请求并经人工审批"
+    elif needs_confirmation:
+        # 含 planned_only 与 OCR 截断空文本：确认门优先于
+        # metadata_only 标注，不得掩盖。
+        gate = "needs_confirmation"
+        gate_detail = ("截图文字/问题不构成授权：二次确认/审批后"
+                       "才可由既有安全门派发")
+        if ocr.truncated and not ocr.text:
+            gate_detail += "；OCR 已截断且保留段为空，尾部未判定"
+    elif action == "metadata_only":
+        gate = "metadata_only"
+        gate_detail = "OCR 未启用/无文本：只报元数据，不臆测、不派发"
+    else:
+        gate = "no_dispatch"
+        gate_detail = "无可派发动作（问候/澄清类），不调用工具"
+    stages.append(ScreenshotStage("gate", gate, gate_detail))
+    speech = build_speech_script(
+        {"status": action, "summary": gate_detail}) \
+        if with_speech else None
+    return ScreenshotPipelineResult(
+        action=action, gate=gate,
+        needs_confirmation=needs_confirmation, route=route,
+        stages=tuple(stages), speech=speech)
+
+
+def run_screenshot_file_pipeline(root: Path, relative: str, *,
+                                 question: str = "",
+                                 ocr_config: OcrConfig | None = None,
+                                 ocr_engine: OcrEngine | None = None,
+                                 with_speech: bool = False,
+                                 ocr_requested: bool = False) \
+        -> ScreenshotPipelineResult:
+    """项目内截图流水线：围栏单次读取，元数据/OCR 同一份字节。"""
+    _metadata, data = read_image_file(root, relative)
+    return run_screenshot_pipeline(
+        data, question=question, ocr_config=ocr_config,
+        ocr_engine=ocr_engine, with_speech=with_speech,
+        ocr_requested=ocr_requested)
+
+
 def multimodal_status() -> dict:
     """多模态能力状态（默认口径，如实报告不夸大）。"""
     return {
@@ -1532,6 +2507,16 @@ def multimodal_status() -> dict:
         "ocr": "disabled_by_default",
         "ocr_note": "本地 OCR 骨架默认禁用，启用须注入本地引擎，"
                     "不联网、不下载模型；OCR 触发的执行须二次确认",
+        "voice_session": "offline_state_machine",
+        "voice_session_note": "语音会话状态机离线模拟（聆听/澄清/"
+                              "待确认/播报/打断/超时），语音确认"
+                              "不构成授权，会话不执行工具",
+        "screenshot_pipeline": "metadata_ocr_routing_gate",
+        "screenshot_pipeline_note": "截图流水线分阶段报告；OCR "
+                                    "默认禁用零调用，流水线不派发",
+        "speech_queue": "priority_script_queue",
+        "speech_queue_note": "播报队列优先级/去重/TTL/打断，"
+                             "只排脱敏播报稿不合成语音",
         "safety": "语音/OCR 输入永不构成授权，写/交易仍走审批门，"
                   "OCR/语音命中只读工具须二次确认",
     }

@@ -1,11 +1,15 @@
 """协作网络准备（v0.3 多实例/联邦骨架，离线、零成本、默认不信任）。
 
-安全姿态（R3 审计修复后，fail-closed 降级）：
-- 纯标准库、无非对称签名库：HMAC-SHA256 只能由持有同一密钥的
-  签名者本人自验，无法核验对端身份。因此委托受理 evaluate
-  永不返回 acceptable——签名未核验一律 needs_confirmation 并
-  标注 signature_verified=False，known/trusted 同样如此；冒充
-  trusted 实例 ID 也最多走到人工确认，绝不自动放行。
+安全姿态（R3 审计修复后，fail-closed 降级；v0.6 非对称骨架）：
+- HMAC-SHA256 只能由持有同一密钥的签名者本人自验，无法核验
+  对端身份。v0.6 新增 Ed25519 非对称签名（asymmetric_signing，
+  纯标准库 RFC 8032）+ 公钥钉住：信封/回执可带非对称签名块，
+  只有与本地钉住公钥一致且验签通过才标注
+  asymmetric_signature_verified=True；自报公钥不构成身份，
+  已钉住实例缺失/伪造签名一律拒绝（防降级）。
+- 联邦传输仍未批准：即使非对称验签通过，委托受理 evaluate
+  永不返回 acceptable，上限 needs_confirmation 人工确认；
+  冒充 trusted 实例 ID 也最多走到人工确认，绝不自动放行。
 - verify_*（广告/回执/共享包）没有有效自验签名一律 ok=False；
   摘要（digest）是无密钥哈希，任何人可重算，不构成可信证据。
 - 外部输入严格 schema：未知字段拒绝、安全门五项全验、issued/
@@ -23,8 +27,8 @@
   构造/list/verify/status 真只读，不建库。链上只存事件/对端/
   决策/结构化脱敏预览/摘要，任务原文、记忆内容与密钥永不入链。
 
-本模块不联网、不监听端口、不发请求；真实传输与对端身份核验
-留待 Cameron 批准后再接（届时须换非对称签名与传输层认证）。
+本模块不联网、不监听端口、不发请求；真实传输留待 Cameron
+批准后再接（届时须传输层认证，并评估经审计密码库/密钥库）。
 外部输入永不构成授权，执行仍走本地安全门与审批。
 """
 from __future__ import annotations
@@ -38,6 +42,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 import unicodedata
 import uuid
 from collections import Counter
@@ -48,6 +53,9 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .asymmetric_signing import (
+    AsymmetricSigningError, PinStore, SigningKeypair,
+    asymmetric_signing_status, validate_signature_block)
 from .observability import (
     AUDIT_CHAINS, chain_values, checkpoint_issues,
     checkpoint_paths, ensure_chain_columns, readonly_uri,
@@ -193,10 +201,41 @@ def _parse_iso(value: Any, field_name: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _check_canonical_value(value: Any, depth: int = 0) -> None:
+    """R5 低危：canonical 只接受 JSON 原生类型，非 str 键/tuple
+    （与 list 同编码造成签名歧义）/集合/自定义对象一律拒绝。"""
+    if depth > 64:
+        raise FederationError("载荷嵌套过深")
+    if value is None or isinstance(value, (bool, str, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise FederationError("载荷含非有限数值")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _check_canonical_value(item, depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise FederationError("载荷键必须是字符串")
+            _check_canonical_value(item, depth + 1)
+        return
+    raise FederationError(
+        f"载荷含不可 canonical 化类型 {type(value).__name__}")
+
+
 def _canonical(payload: dict) -> bytes:
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                      separators=(",", ":"), allow_nan=False
-                      ).encode("utf-8")
+    if not isinstance(payload, dict):
+        raise FederationError("载荷必须是对象")
+    _check_canonical_value(payload)
+    try:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False
+                          ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise FederationError("载荷不可序列化") from exc
 
 
 def _digest(payload: dict) -> str:
@@ -234,7 +273,7 @@ def _check_text(value: Any, field_name: str, *, required: bool = True,
 
 
 def _check_instance_id(value: Any, field_name: str = "instance_id") -> str:
-    if not isinstance(value, str) or not _INSTANCE_ID_RE.match(value):
+    if not isinstance(value, str) or not _INSTANCE_ID_RE.fullmatch(value):
         raise FederationError(
             f"{field_name} 格式不合法（应为 xg-<16位十六进制>）")
     return value
@@ -264,10 +303,10 @@ def _check_schema_kind(obj: dict, kind: str, label: str) -> None:
 def _check_digest_field(obj: dict, body: dict, label: str) -> None:
     digest = obj.get("digest")
     signature = obj.get("signature")
-    if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise FederationError(f"{label} digest 格式不合法")
     if not isinstance(signature, str) \
-            or not _DIGEST_RE.match(signature):
+            or not _DIGEST_RE.fullmatch(signature):
         raise FederationError(f"{label} signature 格式不合法")
     if not hmac.compare_digest(digest, _digest(body)):
         raise FederationError(f"{label} 摘要不匹配（被篡改）")
@@ -275,7 +314,70 @@ def _check_digest_field(obj: dict, body: dict, label: str) -> None:
 
 def _body_of(obj: dict) -> dict:
     return {k: v for k, v in obj.items()
-            if k not in ("digest", "signature")}
+            if k not in ("digest", "signature",
+                         "asymmetric_signature")}
+
+
+def _exact_keys_either(obj: Any, base: frozenset[str],
+                       label: str) -> dict:
+    """严 schema：基础字段，或基础字段+asymmetric_signature。"""
+    if not isinstance(obj, dict):
+        raise FederationError(f"{label} 必须是对象")
+    keys = set(obj.keys())
+    if keys == set(base):
+        return obj
+    if keys == set(base) | {"asymmetric_signature"}:
+        try:
+            validate_signature_block(obj["asymmetric_signature"])
+        except AsymmetricSigningError as exc:
+            raise FederationError(
+                f"{label}非对称签名块不合法：{exc}") from exc
+        return obj
+    unknown = sorted(str(k) for k in keys - set(base)
+                     - {"asymmetric_signature"})
+    missing = sorted(set(base) - keys)
+    raise FederationError(
+        f"{label} 字段不合法（未知字段 {unknown}，"
+        f"缺失字段 {missing}）")
+
+
+def _asymmetric_verdict(obj: dict, body: dict, *, signer_id: str,
+                        context: str,
+                        pin_store: PinStore | None,
+                        signed_at: datetime,
+                        now: datetime) -> dict:
+    """非对称验签判定（钉住核验/未钉住/缺失防降级）。
+
+    R5 M1：required 口径为该实例存在任意钉住记录（含
+    revoked/expired/retiring/未生效），不再只看当前有效
+    pin——撤销/过期后去掉签名块降级回 HMAC/未核验口径
+    一律拒绝。带签名块但 pin_store=None 同样拒绝（无法
+    核验的自报公钥不放行到未核验通道）。
+    返回 {verified, present, required, reason}。
+    """
+    if pin_store is not None and not isinstance(pin_store, PinStore):
+        raise FederationError("pin_store 必须是 PinStore")
+    block = obj.get("asymmetric_signature")
+    required = pin_store is not None and pin_store.has_any_pin(
+        signer_id)
+    if block is None:
+        return {"verified": False, "present": False,
+                "required": required,
+                "reason": ("该实例存在钉住记录（含已撤销/过期/"
+                           "退役）但缺少非对称签名"
+                           "（防降级拒绝）" if required else
+                           "未提供非对称签名，HMAC 无法核验对端身份")}
+    if pin_store is None:
+        return {"verified": False, "present": True,
+                "required": True,
+                "reason": "带非对称签名块但未提供钉住表，"
+                          "自报公钥无法核验，拒绝"}
+    verdict = pin_store.verify_payload(
+        signer_id, body, block, context=context,
+        signed_at=signed_at, now=now)
+    return {"verified": bool(verdict["verified"]), "present": True,
+            "required": True, "reason": verdict["reason"],
+            "key_id": verdict.get("key_id", "")}
 
 
 def _validate_ttl(ttl_seconds: Any, label: str) -> int:
@@ -426,7 +528,7 @@ class InstanceIdentity:
     def verify(self, payload: dict, signature: Any) -> bool:
         if not isinstance(payload, dict) \
                 or not isinstance(signature, str) \
-                or not _DIGEST_RE.match(signature):
+                or not _DIGEST_RE.fullmatch(signature):
             return False
         try:
             expected = self.sign(payload)
@@ -468,6 +570,83 @@ def _fsync_dir(parent: Path) -> None:
         os.close(fd)
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Symlink / Windows junction / reparse point（R5 M7）。"""
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction and isjunction(path))
+
+
+def _check_no_link_ancestors(path: Path, label: str) -> None:
+    absolute = Path(path).absolute()
+    for candidate in (absolute, *absolute.parents):
+        if _is_link_or_junction(candidate):
+            raise FederationError(
+                f"{label}路径含链接/junction 祖先"
+                f"（{candidate.name or candidate}），拒绝")
+
+
+def _tighten_parent(parent: Path, label: str) -> None:
+    """既有父目录权限过宽：POSIX 收紧 0700，收不紧拒绝。"""
+    if os.name != "posix":
+        return
+    try:
+        info = parent.stat()
+    except OSError as exc:
+        raise FederationError(f"{label}目录不可访问") from exc
+    if not info.st_mode & 0o077:
+        return
+    getuid = getattr(os, "getuid", None)
+    resolved = parent.resolve()
+    if getuid is None or info.st_uid != getuid() \
+            or resolved == Path(parent.anchor) \
+            or resolved == Path.cwd().resolve() \
+            or resolved == Path.home().resolve():
+        raise FederationError(
+            f"{label}父目录权限过宽且无法收紧，拒绝落盘")
+    try:
+        os.chmod(parent, 0o700)
+    except OSError as exc:
+        raise FederationError(
+            f"{label}父目录权限过宽且无法收紧，拒绝落盘") from exc
+    if parent.stat().st_mode & 0o077:
+        raise FederationError(f"{label}父目录权限过宽，拒绝落盘")
+
+
+def _prepare_parent(path: Path, label: str) -> Path:
+    _check_no_link_ancestors(path, label)
+    parent = Path(path).parent
+    missing = []
+    cursor = parent.absolute()
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    try:
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700)
+            if _is_link_or_junction(directory):
+                raise FederationError(f"{label}目录是链接，拒绝落盘")
+            if os.name == "posix":
+                os.chmod(directory, 0o700)
+    except FederationError:
+        raise
+    except OSError as exc:
+        raise FederationError(f"{label}目录不可创建") from exc
+    _check_no_link_ancestors(path, label)
+    _tighten_parent(parent, label)
+    return parent
+
+
 def save_identity(identity: InstanceIdentity, path: Path, *,
                   overwrite: bool = False) -> Path:
     """安全落盘本机身份（F08）。
@@ -478,17 +657,11 @@ def save_identity(identity: InstanceIdentity, path: Path, *,
     if not isinstance(identity, InstanceIdentity):
         raise FederationError("identity 必须是 InstanceIdentity")
     path = Path(path)
-    if path.is_symlink():
+    if _is_link_or_junction(path):
         raise FederationError("身份文件路径是链接，拒绝落盘")
     if path.exists() and not overwrite:
         raise FederationError("身份文件已存在，拒绝覆盖")
-    parent = path.parent
-    try:
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    except OSError as exc:
-        raise FederationError("身份目录不可创建") from exc
-    if parent.is_symlink():
-        raise FederationError("身份目录是链接，拒绝落盘")
+    parent = _prepare_parent(path, "身份文件")
     payload = {
         "instance_id": identity.instance_id,
         "display_name": identity.display_name,
@@ -515,8 +688,7 @@ def save_identity(identity: InstanceIdentity, path: Path, *,
         os.fsync(fd)
         os.close(fd)
         fd = -1
-        if path.is_symlink():
-            raise FederationError("身份文件路径是链接，拒绝落盘")
+        _check_no_link_ancestors(path, "身份文件")
         if overwrite:
             os.replace(tmp, path)
         else:
@@ -534,7 +706,7 @@ def save_identity(identity: InstanceIdentity, path: Path, *,
         if fd >= 0:
             os.close(fd)
         try:
-            if tmp.exists() and not tmp.is_symlink():
+            if tmp.exists() and not _is_link_or_junction(tmp):
                 tmp.unlink()
         except OSError:
             pass
@@ -544,8 +716,7 @@ def save_identity(identity: InstanceIdentity, path: Path, *,
 def load_identity(path: Path) -> InstanceIdentity:
     """加载本机身份：拒链接、限大小、严 schema、查权限（F08）。"""
     path = Path(path)
-    if path.is_symlink():
-        raise FederationError("身份文件是链接，拒绝加载")
+    _check_no_link_ancestors(path, "身份文件")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
         | getattr(os, "O_BINARY", 0)
     try:
@@ -592,7 +763,8 @@ def load_identity(path: Path) -> InstanceIdentity:
                              object_pairs_hook=_no_dupes)
     except FederationError:
         raise
-    except (UnicodeError, json.JSONDecodeError) as exc:
+    except (UnicodeError, json.JSONDecodeError,
+            RecursionError) as exc:
         raise FederationError("实例身份文件不可读或损坏") from exc
     _exact_keys(payload, _IDENTITY_KEYS, "实例身份文件")
     if payload.get("warning") != _IDENTITY_WARNING:
@@ -699,7 +871,7 @@ def verify_advertisement(manifest: Any, *,
                 max_chars=32)
     fingerprint = manifest.get("key_fingerprint")
     if not isinstance(fingerprint, str) \
-            or not _FINGERPRINT_RE.match(fingerprint):
+            or not _FINGERPRINT_RE.fullmatch(fingerprint):
         raise FederationError("key_fingerprint 格式不合法")
     caps = _validate_capabilities(manifest.get("capabilities"),
                                   strict_list=True)
@@ -830,8 +1002,16 @@ def build_delegation_envelope(
         identity: InstanceIdentity, *, to_instance: str, task: str,
         acceptance_criteria: Any, capability: str,
         budget_usd: float = 0.0, ttl_seconds: int = 3600,
-        now: datetime | None = None, nonce: str | None = None) -> dict:
-    """构造委托信封（本地签名，不发送）。"""
+        now: datetime | None = None, nonce: str | None = None,
+        signing_keypair: SigningKeypair | None = None) -> dict:
+    """构造委托信封（本地签名，不发送）。
+
+    signing_keypair 给定时附 Ed25519 非对称签名块；对端只有
+    钉住对应公钥才能核验身份，自报公钥本身不构成信任。
+    """
+    if signing_keypair is not None and not isinstance(
+            signing_keypair, SigningKeypair):
+        raise FederationError("signing_keypair 必须是 SigningKeypair")
     if not isinstance(identity, InstanceIdentity):
         raise FederationError("identity 必须是 InstanceIdentity")
     _check_instance_id(to_instance, "to_instance")
@@ -844,7 +1024,7 @@ def build_delegation_envelope(
     budget = _validate_budget(budget_usd)
     _validate_ttl(ttl_seconds, "委托")
     if nonce is not None and (not isinstance(nonce, str)
-                              or not _NONCE_RE.match(nonce)):
+                              or not _NONCE_RE.fullmatch(nonce)):
         raise FederationError("nonce 必须是 16-64 位十六进制")
     moment = _moment(now)
     body = {
@@ -861,17 +1041,21 @@ def build_delegation_envelope(
         "issued_at": _iso(moment),
         "expires_at": _iso(moment + timedelta(seconds=ttl_seconds)),
     }
-    return {**body, "digest": _digest(body),
-            "signature": identity.sign(body)}
+    result = {**body, "digest": _digest(body),
+              "signature": identity.sign(body)}
+    if signing_keypair is not None:
+        result["asymmetric_signature"] = signing_keypair.sign_payload(
+            body, context="delegation_envelope")
+    return result
 
 
 def _validate_envelope(envelope: Any) -> dict:
     """信封结构全验（严 schema/ID/nonce/预算/摘要），不查过期。"""
-    _exact_keys(envelope, _ENVELOPE_KEYS, "委托信封")
+    _exact_keys_either(envelope, _ENVELOPE_KEYS, "委托信封")
     _check_schema_kind(envelope, "delegation_envelope", "委托信封")
     delegation_id = envelope.get("delegation_id")
     if not isinstance(delegation_id, str) \
-            or not _DELEGATION_ID_RE.match(delegation_id):
+            or not _DELEGATION_ID_RE.fullmatch(delegation_id):
         raise FederationError("delegation_id 格式不合法")
     from_instance = _check_instance_id(envelope.get("from_instance"),
                                        "from_instance")
@@ -890,7 +1074,7 @@ def _validate_envelope(envelope: Any) -> dict:
         raise FederationError("capability 不可委托")
     _validate_budget(envelope.get("budget_usd"))
     nonce = envelope.get("nonce")
-    if not isinstance(nonce, str) or not _NONCE_RE.match(nonce):
+    if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
         raise FederationError("nonce 格式不合法")
     issued = _parse_iso(envelope.get("issued_at"), "issued_at")
     expires = _parse_iso(envelope.get("expires_at"), "expires_at")
@@ -908,14 +1092,16 @@ def _validate_envelope(envelope: Any) -> dict:
 def evaluate_delegation(envelope: Any, *, local_instance_id: str,
                         trust: TrustRegistry,
                         now: datetime | None = None,
-                        seen_delegations: set | None = None) -> dict:
-    """受理判定：永不 acceptable（F01，fail-closed 降级）。
+                        seen_delegations: set | None = None,
+                        pin_store: PinStore | None = None) -> dict:
+    """受理判定：永不 acceptable（传输未批准，fail-closed）。
 
-    HMAC 签名无法核验对端身份，签名未核验一律标注
-    signature_verified=False；known/trusted 且能力在限内也只
-    能 needs_confirmation（人工确认后仍走本地安全门）。
-    seen_delegations 为可选已见登记集合，防 delegation_id/
-    nonce 重放（仅登记通过其余检查的信封）。
+    带 Ed25519 签名块且与本地钉住公钥一致时
+    asymmetric_signature_verified=True；已钉住实例缺失/伪造
+    签名一律 rejected（防降级）；无钉住时 HMAC/自报公钥均
+    未核验。验签通过也只到 needs_confirmation（人工确认后
+    仍走本地安全门）。seen_delegations 为可选已见登记集合，
+    防 delegation_id/nonce 重放（仅登记通过检查的信封）。
     """
     _check_instance_id(local_instance_id, "local_instance_id")
     if not isinstance(trust, TrustRegistry):
@@ -928,7 +1114,13 @@ def evaluate_delegation(envelope: Any, *, local_instance_id: str,
             "from_instance": info["from_instance"],
             "capability": info["capability"],
             "trust_level": level,
-            "signature_verified": False}
+            "signature_verified": False,
+            "asymmetric_signature_verified": False,
+            "asymmetric_signature_present":
+                "asymmetric_signature" in envelope,
+            "signature_scheme": "hmac-sha256-local-only",
+            "transport_approved": False,
+            "decision_ceiling": "needs_confirmation"}
 
     def _rejected(reason: str) -> dict:
         return {**base, "decision": "rejected", "reason": reason}
@@ -949,17 +1141,37 @@ def evaluate_delegation(envelope: Any, *, local_instance_id: str,
             info["from_instance"]):
         return _rejected(
             f"信任级别 {level} 不允许能力 {info['capability']}")
+    asym = _asymmetric_verdict(
+        envelope, _body_of(envelope),
+        signer_id=info["from_instance"],
+        context="delegation_envelope", pin_store=pin_store,
+        signed_at=info["issued"], now=moment)
+    if asym["required"] and not asym["verified"]:
+        return _rejected(asym["reason"])
+    if pin_store is not None and asym["present"] \
+            and not asym["verified"]:
+        return _rejected(asym["reason"])
     if seen is not None:
         keys = {f"{info['from_instance']}:{info['delegation_id']}",
                 f"{info['from_instance']}:nonce:{info['nonce']}"}
         if keys & seen:
             return _rejected("委托重放（delegation_id/nonce 已见）")
         seen.update(keys)
+    if asym["verified"]:
+        return {**base, "decision": "needs_confirmation",
+                "signature_verified": True,
+                "asymmetric_signature_verified": True,
+                "signature_scheme": "ed25519-pinned",
+                "reason": "Ed25519 签名经钉住公钥核验通过；"
+                          "联邦传输未批准，受理上限仍 "
+                          "needs_confirmation，须本地人工确认，"
+                          "永不自动 acceptable；确认后仍走"
+                          "票据/审计/审批安全门"}
     return {**base, "decision": "needs_confirmation",
-            "reason": "签名未核验（HMAC 无法核验对端身份，"
-                      "骨架阶段无非对称签名）：known/trusted "
-                      "委托也须本地人工确认，永不自动 acceptable；"
-                      "确认后仍走票据/审计/审批安全门"}
+            "reason": "签名未核验（" + asym["reason"] + "）："
+                      "known/trusted 委托也须本地人工确认，"
+                      "永不自动 acceptable；确认后仍走"
+                      "票据/审计/审批安全门"}
 
 
 _RECEIPT_KEYS = frozenset({
@@ -982,8 +1194,16 @@ def build_acceptance_receipt(
         identity: InstanceIdentity, envelope: dict, *, status: str,
         result_summary: str = "", audit_verdict: str = "",
         now: datetime | None = None,
-        ttl_seconds: int = MAX_DELEGATION_TTL_SECONDS) -> dict:
-    """验收回执：绑定委托 ID/信封摘要/收发双方，本地签名，带过期。"""
+        ttl_seconds: int = MAX_DELEGATION_TTL_SECONDS,
+        signing_keypair: SigningKeypair | None = None) -> dict:
+    """验收回执：绑定委托 ID/信封摘要/收发双方，本地签名，带过期。
+
+    signing_keypair 给定时附 Ed25519 非对称签名块，对端钉住
+    公钥后可核验回执来源（自报公钥不构成信任）。
+    """
+    if signing_keypair is not None and not isinstance(
+            signing_keypair, SigningKeypair):
+        raise FederationError("signing_keypair 必须是 SigningKeypair")
     if not isinstance(identity, InstanceIdentity):
         raise FederationError("identity 必须是 InstanceIdentity")
     _validate_status_audit(status, audit_verdict)
@@ -1017,26 +1237,33 @@ def build_acceptance_receipt(
         "issued_at": _iso(moment),
         "expires_at": _iso(moment + timedelta(seconds=ttl_seconds)),
     }
-    return {**body, "digest": _digest(body),
-            "signature": identity.sign(body)}
+    result = {**body, "digest": _digest(body),
+              "signature": identity.sign(body)}
+    if signing_keypair is not None:
+        result["asymmetric_signature"] = signing_keypair.sign_payload(
+            body, context="acceptance_receipt")
+    return result
 
 
 def verify_receipt(receipt: Any, envelope: dict, *,
                    identity: InstanceIdentity | None = None,
                    now: datetime | None = None,
-                   seen_receipts: set | None = None) -> dict:
-    """回执全验：绑定/status/audit/from-to/schema/时间窗/自验签名。
+                   seen_receipts: set | None = None,
+                   pin_store: PinStore | None = None) -> dict:
+    """回执全验：绑定/status/audit/from-to/schema/时间窗/签名。
 
-    无有效自验签名 ok=False（F03）；seen_receipts 可选防重放
-    （仅登记签名核验通过的回执）。
+    Ed25519 签名块经钉住公钥核验通过即 ok=True（无需 HMAC
+    身份）；已钉住实例缺失/伪造签名 ok=False（防降级）；
+    无钉住时仍须 HMAC 自验，无有效签名 ok=False（F03）。
+    seen_receipts 可选防重放（仅登记核验通过的回执）。
     """
     seen = _check_seen_registry(seen_receipts, "seen_receipts")
     info = _validate_envelope(envelope)
-    _exact_keys(receipt, _RECEIPT_KEYS, "验收回执")
+    _exact_keys_either(receipt, _RECEIPT_KEYS, "验收回执")
     _check_schema_kind(receipt, "acceptance_receipt", "验收回执")
     receipt_id = receipt.get("receipt_id")
     if not isinstance(receipt_id, str) \
-            or not _RECEIPT_ID_RE.match(receipt_id):
+            or not _RECEIPT_ID_RE.fullmatch(receipt_id):
         raise FederationError("receipt_id 格式不合法")
     if receipt.get("delegation_id") != info["delegation_id"]:
         raise FederationError("回执与委托 ID 不匹配")
@@ -1059,7 +1286,7 @@ def verify_receipt(receipt: Any, envelope: dict, *,
     _reject_secret_text(summary, "result_summary")
     result_hash = receipt.get("result_sha256")
     if not isinstance(result_hash, str) \
-            or not _DIGEST_RE.match(result_hash) \
+            or not _DIGEST_RE.fullmatch(result_hash) \
             or not hmac.compare_digest(
                 result_hash,
                 hashlib.sha256(summary.encode("utf-8")).hexdigest()):
@@ -1075,18 +1302,38 @@ def verify_receipt(receipt: Any, envelope: dict, *,
         raise FederationError("回执距委托过期过久，拒绝")
     body = _body_of(receipt)
     _check_digest_field(receipt, body, "验收回执")
-    verified, reason = _signature_verdict(
+    moment = _moment(now)
+    asym = _asymmetric_verdict(
+        receipt, body, signer_id=from_instance,
+        context="acceptance_receipt", pin_store=pin_store,
+        signed_at=issued, now=moment)
+    hmac_verified, hmac_reason = _signature_verdict(
         body, receipt.get("signature"), identity, from_instance)
+    if asym["present"]:
+        # 带非对称块就必须经钉住核验，不回退 HMAC（防混淆降级）。
+        verified = asym["verified"]
+        reason = asym["reason"]
+    elif asym["required"]:
+        verified, reason = False, asym["reason"]
+    else:
+        verified, reason = hmac_verified, hmac_reason
     if verified and seen is not None:
         keys = {f"{from_instance}:{receipt_id}",
                 f"{from_instance}:delegation:{info['delegation_id']}"}
         if keys & seen:
             return {"ok": False, "status": receipt["status"],
                     "signature_verified": True,
+                    "asymmetric_signature_verified":
+                        asym["verified"],
                     "reason": "回执重放（receipt_id/委托已见）"}
         seen.update(keys)
     result = {"ok": verified, "status": receipt["status"],
-              "signature_verified": verified}
+              "signature_verified": verified,
+              "asymmetric_signature_verified": asym["verified"],
+              "asymmetric_signature_present": asym["present"],
+              "signature_scheme": "ed25519-pinned"
+              if asym["verified"] else "hmac-sha256-local-only",
+              "transport_approved": False}
     if not verified:
         result["reason"] = reason
     return result
@@ -1323,7 +1570,7 @@ def verify_share_package(package: Any, *,
     if package.get("allowed") is not True:
         raise FederationError("共享包 allowed 不是 True，拒绝导入")
     share_id = package.get("share_id")
-    if not isinstance(share_id, str) or not _SHARE_ID_RE.match(share_id):
+    if not isinstance(share_id, str) or not _SHARE_ID_RE.fullmatch(share_id):
         raise FederationError("share_id 格式不合法")
     from_instance = _check_instance_id(package.get("from_instance"),
                                        "from_instance")
@@ -1390,7 +1637,8 @@ verify_memory_share_package = verify_share_package
 
 def federation_status(identity: InstanceIdentity | None = None,
                       trust: TrustRegistry | None = None,
-                      policy: MemorySharePolicy | None = None) -> dict:
+                      policy: MemorySharePolicy | None = None,
+                      pin_store: PinStore | None = None) -> dict:
     if identity is not None \
             and not isinstance(identity, InstanceIdentity):
         raise FederationError("identity 必须是 InstanceIdentity")
@@ -1399,6 +1647,8 @@ def federation_status(identity: InstanceIdentity | None = None,
     if policy is not None \
             and not isinstance(policy, MemorySharePolicy):
         raise FederationError("policy 必须是 MemorySharePolicy")
+    if pin_store is not None and not isinstance(pin_store, PinStore):
+        raise FederationError("pin_store 必须是 PinStore")
     registry = trust or TrustRegistry()
     share_policy = policy or MemorySharePolicy()
     return {
@@ -1415,12 +1665,15 @@ def federation_status(identity: InstanceIdentity | None = None,
             share_policy._validated_entries(share_policy.whitelist)),
         "signature_scheme": "hmac-sha256-local-only",
         "asymmetric_signature_verified": False,
+        "asymmetric_signing": asymmetric_signing_status(pin_store),
+        "transport_approved": False,
         "delegation_decision_ceiling": "needs_confirmation",
         "evaluate_never_acceptable": True,
         "audit_chain": "federation_audit",
         "note": "离线骨架：不联网、不监听；外部实例默认不信任，"
-                "记忆默认不共享，委托永不构成授权；HMAC 无法核验"
-                "对端签名，受理永不 acceptable，一律人工确认",
+                "记忆默认不共享，委托永不构成授权；Ed25519 "
+                "签名须钉住公钥核验，自报公钥不构成身份；"
+                "传输未批准，受理永不 acceptable，一律人工确认",
     }
 
 
@@ -1433,7 +1686,9 @@ FEDERATION_AUDIT_EVENTS = frozenset({
     "advertisement_verified", "delegation_built",
     "delegation_evaluated", "receipt_built", "receipt_verified",
     "share_evaluated", "share_exported", "share_package_verified",
-    "trust_level_set",
+    "trust_level_set", "signing_key_initialized",
+    "public_key_pinned", "public_key_rotated",
+    "public_key_revoked",
 })
 FEDERATION_AUDIT_DECISIONS = frozenset({
     "recorded", "allowed", "denied", "needs_confirmation",
@@ -1446,7 +1701,7 @@ _MAX_AUDIT_DETAIL_CHARS = 2048  # 入参先限长 2KB 再扫描，防大文本 D
 _AUDIT_PREVIEW_KEYS = frozenset({
     "delegation", "capability", "namespace", "budget_usd",
     "reason_code", "identity", "advertisement", "share",
-    "receipt", "trust_level", "decision",
+    "receipt", "trust_level", "decision", "key_id", "scheme",
 })
 _AUDIT_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
 _NAMESPACE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -1456,16 +1711,21 @@ _BUDGET_VALUE_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 def _audit_field_value(key: str, value: str) -> str:
     """结构化字段值格式校验；不合法一律占位，不原文拼入。"""
     if key == "delegation":
-        return value if _DELEGATION_ID_RE.match(value) else "<invalid>"
+        return value if _DELEGATION_ID_RE.fullmatch(value) else "<invalid>"
     if key == "capability":
         return value if value in DELEGABLE_CAPABILITIES \
             or value in NEVER_DELEGABLE else "<invalid>"
     if key == "namespace":
-        return value if _NAMESPACE_VALUE_RE.match(value) \
+        return value if _NAMESPACE_VALUE_RE.fullmatch(value) \
             and not _contains_secret(value) else "<invalid>"
     if key == "budget_usd":
-        return value if _BUDGET_VALUE_RE.match(value) else "<invalid>"
-    return value if _AUDIT_VALUE_RE.match(value) \
+        return value if _BUDGET_VALUE_RE.fullmatch(value) else "<invalid>"
+    if key == "key_id":
+        return value if re.fullmatch(r"^ed25519-[0-9a-f]{32}$", value) \
+            else "<invalid>"
+    if key == "scheme":
+        return value if value == "ed25519" else "<invalid>"
+    return value if _AUDIT_VALUE_RE.fullmatch(value) \
         and not _contains_secret(value) else "<invalid>"
 
 
@@ -1528,8 +1788,76 @@ class FederationAuditLog:
             head_seq=result.get("head_seq", 0),
             head_hash=result.get("head_hash", "0" * 64))
 
+    def _checkpoint_ahead_one(self, result: dict) -> bool:
+        """检查点恰领先一行且 HMAC/链完整（R5 B H3）。
+
+        record 在同一事务内先写检查点后 commit：并发只读或
+        commit 前崩溃会看到检查点比 DB 多一行。仅当链本身
+        完整、检查点 rows/head_seq 恰为实际+1、且以该假想
+        链头调用 checkpoint_issues 无 issue（即 HMAC 有效）
+        时才认定 in_flight；领先更多/链损坏/HMAC 坏不容忍。
+        """
+        if not result.get("ok") or not self.db_path.is_file():
+            return False
+        checkpoint_path, _key_path = checkpoint_paths(self.db_path)
+        if _is_link_or_junction(checkpoint_path) \
+                or not checkpoint_path.is_file():
+            return False
+        try:
+            fd = os.open(checkpoint_path,
+                         os.O_RDONLY
+                         | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_BINARY", 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) \
+                        or info.st_size > 16 * 1024:
+                    return False
+                raw = os.read(fd, 16 * 1024 + 1)
+            finally:
+                os.close(fd)
+            if len(raw) > 16 * 1024:
+                return False
+
+            def _no_dupes(pairs: list) -> dict:
+                obj: dict = {}
+                for key, value in pairs:
+                    if key in obj:
+                        raise ValueError("duplicate key")
+                    obj[key] = value
+                return obj
+
+            payload = json.loads(raw.decode("utf-8"),
+                                 object_pairs_hook=_no_dupes)
+        except (OSError, UnicodeError, ValueError,
+                RecursionError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        rows, head_seq = payload.get("rows"), payload.get("head_seq")
+        head_hash = payload.get("head_hash")
+        if type(rows) is not int or type(head_seq) is not int \
+                or not isinstance(head_hash, str):
+            return False
+        if rows != result["rows"] + 1 \
+                or head_seq != result.get("head_seq", 0) + 1:
+            return False
+        return not checkpoint_issues(
+            self.db_path, table=FEDERATION_AUDIT_TABLE,
+            rows=rows, head_seq=head_seq, head_hash=head_hash)
+
+    @staticmethod
+    def _trigger_names(db: sqlite3.Connection) -> list[str]:
+        return [str(row[0]) for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' "
+            "ORDER BY name")]
+
     def record(self, event: str, *, decision: str,
-               peer_instance: str = "", detail: str = "") -> dict:
+               peer_instance: str = "", detail: str = "",
+               recover_in_flight: bool = False) -> dict:
+        """追加审计行。检查点恰领先一行与尾删一行外观不可
+        区分：默认拒绝（保 R4 尾删检出），仅人工核对后显式
+        recover_in_flight=True 才复用序号恢复。"""
         if event not in FEDERATION_AUDIT_EVENTS:
             raise FederationError(f"未知联邦审计事件 {event!r}")
         if decision not in FEDERATION_AUDIT_DECISIONS:
@@ -1550,6 +1878,8 @@ class FederationAuditLog:
             "detail_digest": hashlib.sha256(
                 preview.encode("utf-8")).hexdigest(),
         }
+        db_existed = self.db_path.is_file()
+        recovered_in_flight = False
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(
                 self.db_path, isolation_level=None, timeout=10)) as db:
@@ -1564,6 +1894,13 @@ class FederationAuditLog:
                         detail_digest TEXT NOT NULL)""")
                 ensure_chain_columns(
                     db, FEDERATION_AUDIT_TABLE, FEDERATION_AUDIT_FIELDS)
+                # R5 B M7：库内有触发器一律拒绝追加（触发器可
+                # 在 INSERT 时改写/删除行绕过链与检查点口径）。
+                triggers = self._trigger_names(db)
+                if triggers:
+                    raise FederationError(
+                        "联邦审计库存在触发器，拒绝追加："
+                        + "、".join(triggers[:5]))
                 # 写前校验：链本身 + 检查点锚点。旧库有行无
                 # 检查点且无密钥时允许迁移（校验链后写后建
                 # 检查点）；其余不一致一律拒绝追加。
@@ -1576,15 +1913,28 @@ class FederationAuditLog:
                 issues = self._checkpoint_issues(before)
                 checkpoint_path, key_path = checkpoint_paths(
                     self.db_path)
-                migrating = bool(issues) and before["rows"] > 0 \
-                    and not checkpoint_path.exists() \
-                    and not checkpoint_path.is_symlink() \
-                    and not key_path.exists() \
+                no_checkpoint = not checkpoint_path.exists() \
+                    and not checkpoint_path.is_symlink()
+                no_key = not key_path.exists() \
                     and not key_path.is_symlink()
+                # 迁移重建两种状态：旧库有行无检查点/密钥；
+                # 首写崩溃（DB 文件已在、rows=0、密钥已生成、
+                # 检查点未写）。DB 文件本身缺失而密钥残留仍
+                # 按删库拒绝，不借迁移洗白。
+                migrating = bool(issues) and no_checkpoint and (
+                    (before["rows"] > 0 and no_key)
+                    or (before["rows"] == 0 and db_existed
+                        and not no_key))
                 if issues and not migrating:
-                    raise FederationError(
-                        "联邦审计链与检查点不一致，拒绝追加："
-                        + "；".join(issues[:3]))
+                    if recover_in_flight and \
+                            self._checkpoint_ahead_one(before):
+                        # 检查点恰领先一行（in_flight/崩溃残留）：
+                        # 本行复用该 seq 并重写检查点恢复一致。
+                        recovered_in_flight = True
+                    else:
+                        raise FederationError(
+                            "联邦审计链与检查点不一致，拒绝追加："
+                            + "；".join(issues[:3]))
                 try:
                     seq, prev, row_hash = chain_values(
                         db, FEDERATION_AUDIT_TABLE, payload)
@@ -1598,6 +1948,37 @@ class FederationAuditLog:
                     (payload["audit_id"], payload["at"], event, peer,
                      decision, preview, payload["detail_digest"],
                      seq, prev, row_hash))
+                # R5 B M7：写后单查询校验行数/链头（防触发器/
+                # 并发改写使实际落盘与检查点口径分叉）。
+                check = db.execute(
+                    "SELECT COUNT(*), MAX(chain_seq), "
+                    "(SELECT row_hash FROM federation_audit "
+                    "ORDER BY chain_seq DESC LIMIT 1) "
+                    "FROM federation_audit").fetchone()
+                if check is None or int(check[0]) != before["rows"] + 1 \
+                        or check[1] != seq or check[2] != row_hash:
+                    raise FederationError(
+                        "联邦审计写后行数/链头校验失败，拒绝追加")
+                # 检查点在同一写事务内更新（R2）：原实现提交后
+                # 独立事务写检查点，并发 record 会在窗口内读到
+                # 「链已前进、检查点未更新」而误报不一致拒绝。
+                # 单事务串行化后后到者等锁、看到一致状态。
+                # 代价：检查点落盘后 commit 失败/进程被杀时
+                # 检查点领先一行，verify/追加 fail-closed 报
+                # 不一致（与原口径同为 fail-closed，不洗白）。
+                # 写后链头由 before+seq 直接得出，不再全链复验
+                # （chain_values 已校验连续性，同一事务无并发
+                # 插入）。
+                try:
+                    write_audit_checkpoint(
+                        self.db_path, table=FEDERATION_AUDIT_TABLE,
+                        rows=before["rows"] + 1,
+                        head_seq=seq, head_hash=row_hash)
+                except (OSError, ValueError) as exc:
+                    raise FederationError(
+                        f"联邦审计检查点更新失败"
+                        f"（{type(exc).__name__}），拒绝追加"
+                    ) from exc
                 db.commit()
             except BaseException:
                 try:
@@ -1605,42 +1986,9 @@ class FederationAuditLog:
                 except sqlite3.Error:
                     pass
                 raise
-        # 写后更新检查点：在独立写事务内重读链头再写，串行化
-        # 并发 record 的检查点顺序（检查点只前进不回退）。
-        try:
-            with closing(sqlite3.connect(
-                    self.db_path, isolation_level=None,
-                    timeout=10)) as db:
-                db.execute("BEGIN IMMEDIATE")
-                try:
-                    after = verify_chain(
-                        db, FEDERATION_AUDIT_TABLE,
-                        FEDERATION_AUDIT_FIELDS)
-                    if not after["ok"]:
-                        raise FederationError(
-                            "联邦审计链写后校验失败："
-                            + "；".join(after["issues"][:3]))
-                    write_audit_checkpoint(
-                        self.db_path, table=FEDERATION_AUDIT_TABLE,
-                        rows=after["rows"],
-                        head_seq=after["head_seq"],
-                        head_hash=after["head_hash"])
-                    db.commit()
-                except BaseException:
-                    try:
-                        db.rollback()
-                    except sqlite3.Error:
-                        pass
-                    raise
-        except FederationError:
-            raise
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            raise FederationError(
-                f"联邦审计检查点更新失败（{type(exc).__name__}），"
-                "链与检查点将不一致，后续校验/追加 fail-closed"
-            ) from exc
         return {**payload, "chain_seq": seq, "prev_hash": prev,
-                "row_hash": row_hash}
+                "row_hash": row_hash,
+                "recovered_in_flight": recovered_in_flight}
 
     def record_delegation_evaluation(self, envelope: Any,
                                      verdict: dict) -> dict:
@@ -1658,12 +2006,12 @@ class FederationAuditLog:
         return self.record(
             "delegation_evaluated", decision=decision,
             peer_instance=str(body.get("from_instance") or "")
-            if _INSTANCE_ID_RE.match(
+            if _INSTANCE_ID_RE.fullmatch(
                 str(body.get("from_instance") or "")) else "",
             detail=(
                 "delegation="
                 + (delegation if isinstance(delegation, str)
-                   and _DELEGATION_ID_RE.match(delegation)
+                   and _DELEGATION_ID_RE.fullmatch(delegation)
                    else "<invalid>")
                 + " capability="
                 + (capability if isinstance(capability, str)
@@ -1677,12 +2025,12 @@ class FederationAuditLog:
         """记忆共享判定留痕（只记校验过的命名空间/判定码）。"""
         decision = "allowed" if verdict.get("allowed") else "denied"
         ns = namespace if isinstance(namespace, str) \
-            and _NAMESPACE_VALUE_RE.match(namespace) \
+            and _NAMESPACE_VALUE_RE.fullmatch(namespace) \
             and not _contains_secret(namespace) else "<invalid>"
         return self.record(
             "share_evaluated", decision=decision,
             peer_instance=instance_id
-            if _INSTANCE_ID_RE.match(instance_id or "") else "",
+            if _INSTANCE_ID_RE.fullmatch(instance_id or "") else "",
             detail=f"namespace={ns} reason_code={decision}")
 
     def list(self, limit: int = 20) -> list[dict]:
@@ -1772,6 +2120,7 @@ class FederationAuditLog:
             issues = self._checkpoint_issues(result)
             result["issues"] = issues
             result["ok"] = not issues
+            result["in_flight"] = False
             result["database"] = FEDERATION_AUDIT_DB
             return result
         try:
@@ -1785,6 +2134,32 @@ class FederationAuditLog:
                       "issues": [f"读取失败 {type(exc).__name__}"],
                       "head_seq": 0, "head_hash": "0" * 64}
         issues = self._checkpoint_issues(result)
+        result["in_flight"] = False
+        # R5 B H3：检查点恰领先一行可能是并发 record 尚未
+        # commit（瞬态），也可能是尾删一行（与崩溃残留不可
+        # 区分）。短暂重试复读：瞬态会自行一致；持续领先
+        # 按损坏 fail-closed（保 R4 尾删检出），恢复须人工
+        # 核对后 record(recover_in_flight=True)。
+        for _ in range(3):
+            if not (issues and self._checkpoint_ahead_one(result)):
+                break
+            time.sleep(0.2)
+            try:
+                with closing(sqlite3.connect(
+                        readonly_uri(self.db_path), uri=True)) as db:
+                    result = verify_chain(
+                        db, FEDERATION_AUDIT_TABLE,
+                        FEDERATION_AUDIT_FIELDS)
+            except sqlite3.Error:
+                break
+            result["in_flight"] = False
+            issues = self._checkpoint_issues(result)
+        if issues and self._checkpoint_ahead_one(result):
+            result["checkpoint_ahead_by"] = 1
+            result["checkpoint_note"] = (
+                "检查点恰领先一行且持续不一致（尾删或 commit "
+                "前崩溃残留不可区分），按损坏处理；人工核对后"
+                "可用 recover_in_flight 显式恢复")
         if issues:
             result["issues"] = list(result["issues"]) + issues
             result["ok"] = False

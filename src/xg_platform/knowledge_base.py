@@ -205,6 +205,12 @@ class KnowledgeBase:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_source "
                 "ON knowledge_docs(source, source_type, is_current)")
+            # R2 索引：当前版列表/语义语料按 fetched_at 倒序
+            # 取最新 N（recent/list/semantic 共用口径）。
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_current_recent "
+                "ON knowledge_docs(is_current, fetched_at DESC, "
+                "doc_id DESC)")
             self.fts_available = self._ensure_fts(db)
             db.commit()
 
