@@ -46,6 +46,9 @@ def _make_root(base: Path) -> Path:
     (root / "config").mkdir(parents=True)
     (root / "skills").mkdir()
     (root / "data").mkdir()
+    # R8 H2: 工具读根绑定服务根，临时根须自洽（含 src/ 结构，
+    # 不再靠读真实根 listing 命中目标验收标记）。
+    (root / "src" / "xg_platform").mkdir(parents=True)
     for name in ("agents.json", "write_policy.json",
                  "web_fetch.json", "code_sandbox.json"):
         shutil.copyfile(ROOT / "config" / name, root / "config" / name)

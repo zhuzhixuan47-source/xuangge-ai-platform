@@ -6,6 +6,8 @@ CLI 子进程 encoding=utf-8。
 import hashlib
 import json
 import os
+import sqlite3
+from contextlib import closing
 import re
 import subprocess
 import sys
@@ -48,7 +50,45 @@ def _mini_project(root: Path) -> Path:
     _write(root / "docs/USER_MANUAL.md", "# 用户手册\n")
     _write(root / "docs/CREDENTIAL_STORE_DESIGN.md", "# 设计文档\n")
     _write(root / "docs/SECURITY_AUDIT_R4.md",
-           "# 安全审计 R4\n\n残余：非对称签名+公钥钉住。\n")
+           "# 安全审计 R4\n\n## 一、发现\n### A 路 中危 12\n"
+           "### B 路 高危 3 中危 10\n### C 路 高危 2 中危 6\n"
+           "## 二、残余风险\n非对称签名+公钥钉住。\n"
+           "## 三、行为变化\n见报告。\n## 四、验证\n1898 tests。\n")
+    _write(root / "docs/PRODUCTION_READINESS.md",
+           "# 生产就绪准备\n\n不构成上线批准；UNKNOWN 保持隔离；"
+           "脚本默认 dry-run。\n")
+    _write(root / "docs/PERFORMANCE_R2.md",
+           "# 性能与可靠性 R2\n\nLinux 全量 1943 tests，"
+           "零新增相关失败，故障 fail-closed。\n")
+    _write(root / "docs/SECURITY_AUDIT_R5.md",
+           "# 安全审计 R5\n\n## 一、发现\n### A 路 中危 8\n"
+           "### B 路 高危 3 中危 7\n### C 路 中危 6\n## 二、无问题\n"
+           "## 三、残余风险\nEd25519 非恒定时间。\n"
+           "## 四、回归\n共 86 例。\n")
+    _write(root / "docs/SECURITY_AUDIT_R6.md",
+           "# 安全审计 R6\n\n## 一、发现\n### A 路 中危 5\n"
+           "### B 路 高危 1 中危 7\n### C 路 中危 5\n## 二、无问题\n"
+           "## 三、残余风险\n离线清单无签名。\n"
+           "## 四、回归\n新增回归 70 例。\n")
+    _write(root / "docs/SECURITY_AUDIT_R7.md",
+           "# 安全审计 R7\n\n## 一、发现\n### A 路 中危 5\n"
+           "### B 路 高危 1 中危 8\n### C 路 高危 1 中危 6\n"
+           "## 二、无问题\n见报告。\n"
+           "## 三、残余风险\n播报脱敏模式匹配局限。\n"
+           "## 四、回归\n新增回归 77 例。\n")
+    _write(root / "docs/SECURITY_AUDIT_R8.md",
+           "# 安全审计 R8\n\n## 一、发现\n"
+           "### A 路 高危 2 中危 7\n"
+           "### B 路 高危 3 中危 8\n"
+           "### C 路 高危 2 中危 7\n"
+           "## 二、历轮残余状态\n见报告。\n"
+           "## 三、查过且无问题\n见报告。\n"
+           "## 四、残余风险\nWindows 实机未验。\n"
+           "## 五、回归\n新增回归 69 例。\n")
+    from xg_platform.integration_drill import (
+        render_v1_launch_checklist_markdown)
+    _write(root / "docs/V1_LAUNCH_CHECKLIST.md",
+           render_v1_launch_checklist_markdown())
     _write(root / "config/agents.json", json.dumps({
         "schema_version": 1,
         "agents": [{
@@ -67,7 +107,11 @@ def _mini_project(root: Path) -> Path:
     _write(root / "config/secret.json", '{"note": "x"}')
     _write(root / "config/leaked.json",
            '{"api_key": "sk-should-not-ship"}')
-    _write(root / "data/agent_state.sqlite3", "not-a-real-db")
+    # R5 M4: 损坏 DB 现在是 blocker，迷你夹具用合法空库
+    (root / "data").mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(
+            root / "data/agent_state.sqlite3")) as _db:
+        _db.execute("CREATE TABLE t (x INTEGER)")
     _write(root / "data/reports/platform_report.md", "# 运行报告\n")
     _write(root / "docs/.hidden.json", "{}")
     return root
@@ -77,7 +121,7 @@ class VersionConsistencyTests(unittest.TestCase):
     def test_version_unified_everywhere(self):
         version = xg_platform.__version__
         self.assertRegex(version, r"^\d+\.\d+\.\d+$")
-        self.assertEqual(version, "0.5.0")  # v0.5 收官
+        self.assertEqual(version, "1.0.0")  # v1.0 正式版
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn(f'version = "{version}"', pyproject)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -118,7 +162,15 @@ class DoctorTests(unittest.TestCase):
                          "量化组合模拟", "目标终身预算",
                          "技能风险门", "联邦审计链",
                          "知识文档版本", "检索评估与记忆衰减",
-                         "安全审计 R4"):
+                         "安全审计 R4", "生产就绪准备",
+                         "非对称签名与公钥钉住",
+                         "性能与可靠性 R2", "协作竞标与仲裁",
+                         "可视化报告", "安全审计 R5",
+                         "自动化日历与效果", "插件与技能市场",
+                         "自动化规则链", "安全审计 R6",
+                         "模拟盘实验室 paper_lab",
+                         "安全审计 R7", "全平台整合演练",
+                         "文档完整性", "安全审计 R8"):
             self.assertIn(expected, names)
         # 非 ok 项必须带修复建议
         for check in report["checks"]:
@@ -131,7 +183,15 @@ class DoctorTests(unittest.TestCase):
                      "量化组合模拟", "目标终身预算",
                      "技能风险门", "联邦审计链",
                      "知识文档版本", "检索评估与记忆衰减",
-                     "安全审计 R4"):
+                     "安全审计 R4", "生产就绪准备",
+                     "非对称签名与公钥钉住",
+                     "性能与可靠性 R2", "协作竞标与仲裁",
+                     "可视化报告", "安全审计 R5",
+                     "自动化日历与效果", "插件与技能市场",
+                     "自动化规则链", "安全审计 R6",
+                         "模拟盘实验室 paper_lab",
+                         "安全审计 R7", "全平台整合演练",
+                         "安全审计 R8"):
             self.assertEqual(by_name[name]["status"], "ok", by_name[name])
         text = format_doctor(report)
         self.assertIn("doctor 自检", text)

@@ -70,7 +70,7 @@ def _legacy_fuzzy_fix_segment(segment):
 
 class LedgerConcurrentOpenTests(unittest.TestCase):
     def _race(self, path: Path, workers: int = 10):
-        ctx = multiprocessing.get_context("spawn")
+        ctx = multiprocessing.get_context("spawn" if os.name == "nt" else "fork")
         queue = ctx.Queue()
         barrier = ctx.Barrier(workers)
         processes = [

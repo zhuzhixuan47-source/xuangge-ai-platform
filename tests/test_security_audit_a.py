@@ -29,7 +29,8 @@ from xg_platform import web_fetch as web_fetch_module  # noqa: E402
 from xg_platform import write_approval  # noqa: E402
 from xg_platform.agent_runtime import AgentRuntime, SafePlanningAgent  # noqa: E402
 from xg_platform.code_sandbox import (  # noqa: E402
-    _BOOTSTRAP, SandboxRejectedError, run_code_sandbox, validate_code,
+    _BOOTSTRAP, CodeSandboxConfig, SandboxRejectedError,
+    run_code_sandbox, validate_code,
 )
 from xg_platform.isolated_worker import HandlerRef  # noqa: E402
 from xg_platform.okx_readonly import (  # noqa: E402
@@ -632,9 +633,11 @@ class CodeSandboxHardeningTests(unittest.TestCase):
         validate_code("import math, json\nprint(math.sqrt(4))")
 
     def test_normal_execution_still_works(self):
+        # R8 M4: 默认禁用，显式开启才执行。
         result = run_code_sandbox(
             "import math, json, collections\n"
-            "print(math.sqrt(16), json.dumps({'a': 1}))")
+            "print(math.sqrt(16), json.dumps({'a': 1}))",
+            config=CodeSandboxConfig(enabled=True))
         self.assertEqual(result["status"], "ok", result)
         self.assertIn("4.0", result["stdout"])
 

@@ -22,6 +22,9 @@ from xg_platform.readonly_agent_loop import (  # noqa: E402
 )
 from xg_platform.tool_gateway import ToolSpec  # noqa: E402
 
+# R8 M4: run_* 默认禁用，执行类测试显式开启。
+ENABLED = CodeSandboxConfig(enabled=True)
+
 
 class StaticValidationTests(unittest.TestCase):
     def test_dangerous_code_rejected(self):
@@ -67,39 +70,43 @@ class SandboxExecutionTests(unittest.TestCase):
     def test_normal_execution(self):
         result = run_code_sandbox(
             "import math\nprint(math.sqrt(16))\n"
-            "print(sum(i * i for i in range(5)))")
+            "print(sum(i * i for i in range(5)))", config=ENABLED)
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["exit_code"], 0)
         self.assertIn("4.0", result["stdout"])
         self.assertIn("30", result["stdout"])
 
     def test_error_reported(self):
-        result = run_code_sandbox("raise ValueError('boom')")
+        result = run_code_sandbox("raise ValueError('boom')",
+                                  config=ENABLED)
         self.assertEqual(result["status"], "error")
         self.assertIn("ValueError: boom", result["stderr"])
 
     def test_timeout_killed(self):
         result = run_code_sandbox("while True:\n    pass",
-                                  timeout_seconds=2)
+                                  timeout_seconds=2, config=ENABLED)
         self.assertEqual(result["status"], "timeout")
         self.assertLess(result["duration_ms"], 8000)
 
     def test_output_truncated(self):
         result = run_code_sandbox(
-            "for i in range(100000):\n    print('x' * 100)")
+            "for i in range(100000):\n    print('x' * 100)",
+            config=ENABLED)
         self.assertTrue(result["truncated"])
         self.assertLess(len(result["stdout"]), 9000)
 
     def test_no_filesystem_or_network_access(self):
         # open/os/socket 静态即拒，不进执行。
         with self.assertRaises(SandboxRejectedError):
-            run_code_sandbox("print(open)")
+            run_code_sandbox("print(open)", config=ENABLED)
 
     def test_timeout_bounds_validated(self):
         with self.assertRaises(SandboxRejectedError):
-            run_code_sandbox("print(1)", timeout_seconds=11)
+            run_code_sandbox("print(1)", timeout_seconds=11,
+                             config=ENABLED)
         with self.assertRaises(SandboxRejectedError):
-            run_code_sandbox("print(1)", timeout_seconds=0)
+            run_code_sandbox("print(1)", timeout_seconds=0,
+                             config=ENABLED)
 
 
 class HandlerGateTests(unittest.TestCase):
@@ -138,7 +145,8 @@ class HandlerGateTests(unittest.TestCase):
 
 class TestRunTests(unittest.TestCase):
     def test_run_project_test_passes(self):
-        result = run_project_test("tests/test_skills.py")
+        result = run_project_test("tests/test_skills.py",
+                                  config=ENABLED)
         self.assertEqual(result["status"], "passed", result)
         self.assertIn("OK", result["summary"])
         self.assertEqual(result["failures"], [])

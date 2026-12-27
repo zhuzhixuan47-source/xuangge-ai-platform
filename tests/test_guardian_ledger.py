@@ -1,4 +1,5 @@
 import multiprocessing
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -175,7 +176,7 @@ class GuardianLedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.active_count(),3)
 
     def test_mult_process_capacity_race_never_exceeds_limit(self):
-        ctx=multiprocessing.get_context('spawn');queue=ctx.Queue();barrier=ctx.Barrier(10);ids=[f'{i:032x}' for i in range(10)]
+        ctx=multiprocessing.get_context('spawn' if os.name=='nt' else 'fork');queue=ctx.Queue();barrier=ctx.Barrier(10);ids=[f'{i:032x}' for i in range(10)]
         processes=[ctx.Process(target=_multi_prepare,args=(str(self.path),rid,queue,barrier)) for rid in ids]
         for p in processes:p.start()
         # Drain before join: a child cannot exit until its queue feeder
@@ -188,7 +189,7 @@ class GuardianLedgerTests(unittest.TestCase):
         self.assertEqual(GuardianLedger(self.path,max_active_requests=3).active_count(),3)
 
     def test_mult_process_same_request_id_has_one_reservation(self):
-        ctx=multiprocessing.get_context('spawn');queue=ctx.Queue();barrier=ctx.Barrier(8)
+        ctx=multiprocessing.get_context('spawn' if os.name=='nt' else 'fork');queue=ctx.Queue();barrier=ctx.Barrier(8)
         processes=[ctx.Process(target=_multi_prepare,args=(str(self.path),REQ,queue,barrier)) for _ in range(8)]
         for p in processes:p.start()
         outcomes=[queue.get(timeout=60) for _ in processes]

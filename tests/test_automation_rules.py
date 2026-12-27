@@ -225,7 +225,8 @@ class AutomationRulesTests(unittest.TestCase):
             params={}, now=NOW)
         results = self.engine.tick(now=NOW + timedelta(minutes=1))
         report = [r for r in results if r["name"] == "空闲报告"][0]
-        self.assertEqual(report["status"], "executed")
+        # R6：审批 pending 不是 executed，不计成功不传播链。
+        self.assertEqual(report["status"], "pending_approval")
         self.assertIn("pending", report["outcome"])
         self.assertFalse(
             (self.data / "reports" / "platform_report.md").exists())

@@ -231,7 +231,7 @@ class AuthorizationTests(unittest.TestCase):
 
     def test_concurrent_process_handshake_replay_has_exactly_one_winner(self):
         args=("9"*32,"e"*64,"f"*64,"8"*32)
-        ctx=multiprocessing.get_context("spawn")
+        ctx=multiprocessing.get_context("spawn" if os.name == "nt" else "fork")
         queue=ctx.Queue()
         processes=[ctx.Process(target=_multi_consume,args=(str(self.path),args,queue)) for _ in range(8)]
         for process in processes: process.start()
