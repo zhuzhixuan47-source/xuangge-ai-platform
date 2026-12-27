@@ -70,10 +70,10 @@ class UserManualTests(unittest.TestCase):
                               f"quickstart 命令未进手册：{tool}")
 
     def test_readme_current_status_and_quickstart(self):
-        self.assertIn("2353", self.readme)
+        self.assertIn("2427", self.readme)
         self.assertIn("Windows 全量复验", self.readme)
-        self.assertIn("42/42", self.readme)
-        self.assertIn("1.0.0", self.readme)
+        self.assertIn("45/45", self.readme)
+        self.assertIn("1.1.0", self.readme)
         self.assertIn("quickstart", self.readme)
         self.assertIn("USER_MANUAL", self.readme)
         self.assertIn("能力清单", self.readme)

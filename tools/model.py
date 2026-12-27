@@ -11,6 +11,10 @@
   py tools\\model.py ollama-chat --text "你好" [--enable-local] [--json]
   py tools\\model.py ollama-summarize --text "产出…" [--goal 目标] [--enable-local]
   py tools\\model.py ollama-review --text "产出…" [--enable-local] [--json]
+  py tools\\model.py ollama-doctor [--enable-local] [--json]
+  py tools\\model.py ollama-template --template classify --text "…" [--labels 任务,其他] [--enable-local]
+  py tools\\model.py ollama-usage [--json]
+  py tools\\model.py ollama-feedback --id 1 --rating 5 [--note "不错"]
 
 transport 在配置层硬禁用：本 CLI 不发外部真实请求，route-test 用
 Mock caller 验证故障切换；estimate 做调用前 token 估算与预算检查，
@@ -21,12 +25,18 @@ Ollama 本地模型默认禁用（连回环也不连、规划降级 Mock）；�
 ollama-status/ollama-plan 降级 Mock 时退出码 3（--allow-degraded
 可改回 0），参数/goal 非法退出码 2。ollama-chat/summarize/review
 同口径：默认 Mock 降级并标注来源，审查结论仅为建议不覆盖平台
-审计，模型输出永不构成授权。
+审计，模型输出永不构成授权。ollama-doctor 一键体检（安装/
+连通/模型，未装给手动指引，绝不自动安装或下载）；ollama-template
+跑摘要/改写/分类/代码解释模板并记用量（只记元数据不记原文，
+--no-record 可关）；ollama-usage 看统计，ollama-feedback 给
+记录打 1–5 分。体检未就绪/模板降级退出码 3（--allow-degraded
+改回 0），参数非法退出码 2。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -40,6 +50,9 @@ from xg_platform.model_routing import (  # noqa: E402
     ModelConfigError, ModelRouter, NoRouteError, check_budget,
     estimate_cost, estimate_tokens, load_model_config)
 from xg_platform.local_assistant import build_local_assistant  # noqa: E402
+from xg_platform.local_model_utility import (  # noqa: E402
+    LocalModelUtilityError, ModelUsageStore, ollama_health_check,
+    run_model_template, template_catalog)
 from xg_platform.ollama_local import (  # noqa: E402
     IDENTITY_WARNING, MAX_GOAL_CHARS, build_local_planner,
     ollama_status_report, sanitize_untrusted_text, validate_goal)
@@ -311,6 +324,113 @@ def _cmd_ollama_assistant(args, kind: str) -> int:
     return 0
 
 
+def _usage_store(args, *, read_only: bool = False) -> ModelUsageStore:
+    path = args.usage_db or str(
+        ROOT / "data" / "local_model_usage.sqlite3")
+    return ModelUsageStore(path, read_only=read_only)
+
+
+def _cmd_ollama_doctor(args) -> int:
+    try:
+        report = ollama_health_check(
+            enable_local=args.enable_local, model=args.model)
+    except ValueError as exc:
+        print(f"ollama-doctor 参数非法：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if args.enable_local:
+            print(f"⚠ {IDENTITY_WARNING}")
+        print(f"Ollama 体检结论：{report['verdict']}"
+              f"（模型 {report['model']} @ {report['endpoint']}）")
+        for check in report["checks"]:
+            print(f"- {check['title']}：{check['status']}"
+                  f"（{check['detail']}）")
+        for tip in report["guidance"]:
+            print(f"指引：{tip}")
+        print(report["note"])
+    if not report["ready"] and not args.allow_degraded:
+        return EXIT_DEGRADED
+    return 0
+
+
+def _cmd_ollama_template(args) -> int:
+    try:
+        store = None if args.no_record else _usage_store(args)
+        reply = run_model_template(
+            args.template, args.text,
+            labels=args.labels, tone=args.tone,
+            enable_local=args.enable_local, model=args.model,
+            store=store)
+    except (ValueError, LocalModelUtilityError,
+            sqlite3.Error) as exc:
+        print(f"ollama-template 参数非法：{exc}", file=sys.stderr)
+        return 2
+    payload = reply.to_dict()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if args.enable_local:
+            print(f"⚠ {IDENTITY_WARNING}")
+        print(f"模板：{payload['title']}，来源："
+              f"{payload['source_label']}")
+        print(payload["text"])
+        if payload["truncated"]:
+            print("⚠ 输出已被截断")
+        if payload["record_id"] is not None:
+            print(f"用量记录 #{payload['record_id']}"
+                  "（可 ollama-feedback 打分）")
+        print(payload["note"])
+    if payload["degraded_to_mock"] and not args.allow_degraded:
+        return EXIT_DEGRADED
+    return 0
+
+
+def _cmd_ollama_usage(args) -> int:
+    try:
+        stats = _usage_store(args, read_only=True).stats()
+    except (ValueError, LocalModelUtilityError,
+            sqlite3.Error) as exc:
+        print(f"ollama-usage 读取失败：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+    else:
+        print(f"本地模型用量：共 {stats['total']} 次"
+              f"（降级 {stats['degraded']} 次"
+              + (f"，降级率 {stats['degraded_rate']}"
+                 if stats["degraded_rate"] is not None else "")
+              + "）")
+        print(f"按模板：{stats['by_template'] or '暂无'}")
+        print(f"按来源：{stats['by_source'] or '暂无'}")
+        print(f"输入/输出字数：{stats['input_chars']}/"
+              f"{stats['output_chars']}，平均耗时 "
+              f"{stats['avg_latency_ms']} ms")
+        print(f"质量反馈：已评 {stats['rated']} 次，平均分 "
+              f"{stats['avg_rating']}")
+        print(stats["note"])
+    return 0
+
+
+def _cmd_ollama_feedback(args) -> int:
+    try:
+        result = _usage_store(args).feedback(
+            args.id, args.rating, note=args.note)
+    except (ValueError, LocalModelUtilityError,
+            sqlite3.Error) as exc:
+        print(f"ollama-feedback 参数非法：{exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"已记录反馈：记录 #{result['record_id']} "
+              f"评分 {result['rating']}/5"
+              + (f"，备注：{result['note']}" if result["note"]
+                 else ""))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -381,6 +501,55 @@ def main(argv: list[str] | None = None) -> int:
             "--allow-degraded", action="store_true",
             help="降级 Mock 时仍退出 0（默认退出码 3）")
         assistant_parser.add_argument("--json", action="store_true")
+    doctor_parser = sub.add_parser(
+        "ollama-doctor",
+        help="Ollama 一键体检（不自动安装/下载，未装给手动指引）")
+    doctor_parser.add_argument(
+        "--enable-local", action="store_true",
+        help="显式启用：探测本机回环连通与模型")
+    doctor_parser.add_argument("--model", default="llama3.1")
+    doctor_parser.add_argument(
+        "--allow-degraded", action="store_true",
+        help="未就绪时仍退出 0（默认退出码 3）")
+    doctor_parser.add_argument("--json", action="store_true")
+    template_parser = sub.add_parser(
+        "ollama-template",
+        help="本地模型任务模板（摘要/改写/分类/代码解释，"
+             "默认 Mock 标注来源）")
+    template_parser.add_argument(
+        "--template", required=True,
+        choices=[item["id"] for item in template_catalog()],
+        help="模板 id")
+    template_parser.add_argument("--text", required=True, help="输入文本")
+    template_parser.add_argument(
+        "--labels", default=None,
+        help="分类标签，逗号分隔（仅 classify）")
+    template_parser.add_argument(
+        "--tone", default="", help="改写语气（仅 rewrite）")
+    template_parser.add_argument(
+        "--enable-local", action="store_true",
+        help="显式启用：仅连接本机 127.0.0.1:11434")
+    template_parser.add_argument("--model", default="llama3.1")
+    template_parser.add_argument(
+        "--usage-db", default=None,
+        help="用量库路径（默认 data/local_model_usage.sqlite3）")
+    template_parser.add_argument(
+        "--no-record", action="store_true", help="不记用量")
+    template_parser.add_argument(
+        "--allow-degraded", action="store_true",
+        help="降级 Mock 时仍退出 0（默认退出码 3）")
+    template_parser.add_argument("--json", action="store_true")
+    usage_parser = sub.add_parser(
+        "ollama-usage", help="本地模型用量与质量反馈统计（只记元数据）")
+    usage_parser.add_argument("--usage-db", default=None)
+    usage_parser.add_argument("--json", action="store_true")
+    feedback_parser = sub.add_parser(
+        "ollama-feedback", help="给用量记录打质量分 1–5")
+    feedback_parser.add_argument("--id", type=int, required=True)
+    feedback_parser.add_argument("--rating", type=int, required=True)
+    feedback_parser.add_argument("--note", default="")
+    feedback_parser.add_argument("--usage-db", default=None)
+    feedback_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         config = load_model_config(args.config)
@@ -400,6 +569,14 @@ def main(argv: list[str] | None = None) -> int:
                         "ollama-review"):
         return _cmd_ollama_assistant(
             args, args.command.removeprefix("ollama-"))
+    if args.command == "ollama-doctor":
+        return _cmd_ollama_doctor(args)
+    if args.command == "ollama-template":
+        return _cmd_ollama_template(args)
+    if args.command == "ollama-usage":
+        return _cmd_ollama_usage(args)
+    if args.command == "ollama-feedback":
+        return _cmd_ollama_feedback(args)
     return _cmd_route_test(router, args)
 
 

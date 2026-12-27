@@ -539,7 +539,7 @@ class AcceptanceProbeTests(unittest.TestCase):
 
     def test_production_step_contains_drill_probe(self):
         report = run_acceptance(ROOT, isolated=True)
-        self.assertEqual(len(report["steps"]), 42)
+        self.assertEqual(len(report["steps"]), 45)
         step = next(s for s in report["steps"]
                     if s["name"].startswith("生产就绪准备"))
         self.assertEqual(step["status"], "PASS", step)

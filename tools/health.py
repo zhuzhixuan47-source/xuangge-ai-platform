@@ -49,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
         data = collect_alerts(data_dir)
         if args.json:
             print(json.dumps(data, ensure_ascii=False, indent=2))
+        elif data.get("state") == "unavailable":
+            print("告警中心：数据不可读（unavailable），不编造数字。")
         elif not data["alerts"]:
             print("告警中心：暂无告警。✅")
         else:
