@@ -119,7 +119,8 @@ def _audit_summary(audit_db: str | None) -> dict:
             continue
         try:
             with closing(sqlite3.connect(
-                    f"file:{path}?mode=ro", uri=True)) as db:
+                    Path(path).expanduser().resolve()
+                        .as_uri() + "?mode=ro", uri=True)) as db:
                 rows = db.execute(
                     "SELECT at, agent_id, tool_id, status FROM tool_audit "
                     "ORDER BY at DESC LIMIT 5").fetchall()

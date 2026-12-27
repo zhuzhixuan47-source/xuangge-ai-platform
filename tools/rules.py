@@ -11,9 +11,17 @@
         --threshold 80 --action generate_report
     py tools\\rules.py enable|disable|remove <rule_id或名称>
     py tools\\rules.py tick [--json]     单步评估（挂计划任务周期跑）
+    py tools\\rules.py add --name 备份后报告 --event rule_executed \\
+        --source-rule 每日备份 --action generate_report
+    py tools\\rules.py chains [--json]   规则链静态分析（环/最长链）
+    py tools\\rules.py calendar [--days 7] [--json]
+                                        定时任务+定时规则日历投影
+    py tools\\rules.py effectiveness [--days 30] [--json]
+                                        触发/成功/节省时间估算
 
 事件：alert_raised/task_failed/health_below/schedule/queue_idle/
-scheduler_stale。
+scheduler_stale/rule_executed（规则链，上游执行触发下游，
+同链防重复+深度上限有界防环）。
 动作白名单：enqueue_task/generate_report/create_backup/
 notify_alert（只读/受控，不绕审批门/能力边界）。
 条件/参数也可用 --condition/--params 传 JSON 对象。
@@ -30,6 +38,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from xg_platform.automation_deepening import (  # noqa: E402
+    build_schedule_calendar, collect_rule_chains,
+    evaluate_automation_effectiveness, format_effectiveness,
+    format_rule_chains, format_schedule_calendar)
 from xg_platform.automation_rules import (  # noqa: E402
     RuleEngine, RuleError, collect_rules, format_rules)
 
@@ -42,15 +54,40 @@ def _utf8_stdio() -> None:
             pass
 
 
+_MAX_JSON_ARG_CHARS = 16384
+_MAX_JSON_DEPTH = 8
+_MAX_JSON_NODES = 256
+
+
 def _json_arg(raw: str | None, label: str) -> dict:
+    """CLI JSON 参数：限长后解析、限深/限节点，损坏转 RuleError。
+
+    深嵌套 JSON 会让 json.loads 抛 RecursionError，必须捕获
+    转退出码 2，不能让 CLI 崩溃抛栈。
+    """
     if not raw:
         return {}
+    if len(raw) > _MAX_JSON_ARG_CHARS:
+        raise RuleError(
+            f"{label} 超 {_MAX_JSON_ARG_CHARS} 字符上限")
     try:
         value = json.loads(raw)
-    except ValueError as exc:
-        raise RuleError(f"{label} 不是合法 JSON：{exc}")
+    except (ValueError, RecursionError) as exc:
+        raise RuleError(f"{label} 不是合法 JSON：{exc}") from None
     if not isinstance(value, dict):
         raise RuleError(f"{label} 须为 JSON 对象")
+    # 迭代校验深度/节点数（不递归，防深结构拖垮后续校验）。
+    stack = [(value, 0)]
+    nodes = 0
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if nodes > _MAX_JSON_NODES or depth > _MAX_JSON_DEPTH:
+            raise RuleError(f"{label} 嵌套过深或节点过多")
+        if isinstance(item, dict):
+            stack.extend((v, depth + 1) for v in item.values())
+        elif isinstance(item, list):
+            stack.extend((v, depth + 1) for v in item)
     return value
 
 
@@ -71,7 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--name", required=True)
     add.add_argument("--event", required=True,
                      help="alert_raised/task_failed/health_below/"
-                          "schedule/queue_idle/scheduler_stale")
+                          "schedule/queue_idle/scheduler_stale/"
+                          "rule_executed")
     add.add_argument("--action", required=True,
                      help="enqueue_task/generate_report/"
                           "create_backup/notify_alert")
@@ -84,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--category", default=None, help="告警类别过滤")
     add.add_argument("--threshold", type=int, default=None,
                      help="health_below 健康分阈值")
+    add.add_argument("--source-rule", default=None,
+                     help="rule_executed 上游规则名/id（省略=任意）")
+    add.add_argument("--chain-status", default=None,
+                     help="rule_executed 上游状态 executed/failed")
     add.add_argument("--stale-seconds", type=int, default=None,
                      help="scheduler_stale 未 tick 阈值秒（默认 1800）")
     add.add_argument("--interval", type=int, default=None,
@@ -112,12 +154,48 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("rule")
     sub.add_parser("tick", help="单步评估全部启用规则",
                    parents=[json_parent])
+    sub.add_parser("chains", help="规则链静态分析（只读）",
+                   parents=[json_parent])
+    calendar = sub.add_parser(
+        "calendar", help="定时任务+定时规则日历投影（只读）",
+        parents=[json_parent])
+    calendar.add_argument("--days", type=int, default=7,
+                          help="投影天数 1..31（默认 7）")
+    effectiveness = sub.add_parser(
+        "effectiveness", help="自动化效果评估（只读）",
+        parents=[json_parent])
+    effectiveness.add_argument("--days", type=int, default=30,
+                               help="评估窗口天数 1..365（默认 30）")
     args = parser.parse_args(argv)
     root = Path(args.root) if args.root else ROOT
     data_dir = Path(args.data_dir) if args.data_dir else root / "data"
+    command = args.command or "list"
+    # 只读分析命令不建库：数据不存在时如实报空，不产生副作用。
+    if command in ("chains", "calendar", "effectiveness"):
+        try:
+            if command == "chains":
+                data = collect_rule_chains(data_dir)
+                text = format_rule_chains(data)
+            elif command == "calendar":
+                data = build_schedule_calendar(
+                    data_dir, days=args.days)
+                text = format_schedule_calendar(data)
+            else:
+                data = evaluate_automation_effectiveness(
+                    data_dir, days=args.days)
+                text = format_effectiveness(data)
+        except (ValueError, RecursionError, OverflowError) as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            return 2
+        try:
+            print(json.dumps(data, ensure_ascii=False, indent=2)
+                  if args.json else text)
+        except (ValueError, RecursionError, OverflowError) as exc:
+            print(f"❌ 输出序列化失败：{exc}", file=sys.stderr)
+            return 2
+        return 0
     engine = RuleEngine(data_dir / "agent_state.sqlite3",
                         root=root, data_dir=data_dir)
-    command = args.command or "list"
 
     try:
         if command == "list":
@@ -141,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
             elif args.event == "scheduler_stale" \
                     and args.stale_seconds is not None:
                 condition["stale_after_seconds"] = args.stale_seconds
+            elif args.event == "rule_executed":
+                if args.source_rule:
+                    condition["source_rule"] = args.source_rule
+                if args.chain_status:
+                    condition["status"] = args.chain_status
             elif args.event == "schedule":
                 if args.interval is not None:
                     condition["interval_seconds"] = args.interval
@@ -205,11 +288,16 @@ def main(argv: list[str] | None = None) -> int:
                           f"{item['event_type']} → "
                           f"{item['action_type']}："
                           f"{item.get('outcome') or item['detail']}")
-            return 1 if any(r["status"] in ("failed",
-                                            "rejected_invalid")
-                            for r in results) else 0
+            return 1 if any(r["status"] in (
+                    "failed", "rejected_invalid", "detect_failed",
+                    "unknown") for r in results) else 0
     except RuleError as exc:
         print(f"❌ {exc}", file=sys.stderr)
+        return 2
+    except (RecursionError, OverflowError) as exc:
+        # 损坏库深嵌套/极端数值等不得让 CLI 抛栈崩溃。
+        print(f"❌ 输入或库数据损坏：{type(exc).__name__}",
+              file=sys.stderr)
         return 2
     return 2
 

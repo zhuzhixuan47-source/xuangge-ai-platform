@@ -8,6 +8,7 @@
 只做本地检查与一轮只读演示任务（走对话入口既有安全门：ticket/审计/
 审批门不变）；不启动 Listener/SCM，不发网络请求，不读凭据值。
 演示任务会在 data/ 下留下任务历史与审计记录，属正常运行痕迹。
+退出码：环境必需项缺失或平台健康 critical 时非零（1），其余 0。
 完整说明见 docs/USER_MANUAL.md。
 """
 from __future__ import annotations
@@ -38,6 +39,7 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\agent_chat.py", "对话入口（交互模式，自然语言下任务）"),
         ("py tools\\console.py", "本地 Web 控制台（仅 127.0.0.1，带 token 地址）"),
         ("py tools\\dashboard.py", "生成科技感仪表盘 data\\dashboard.html"),
+        ("py tools\\report_export.py both", "导出仪表盘报告 HTML+PDF 到 data\\reports\\"),
     )),
     ("日常使用", (
         ("py tools\\agent_chat.py 查看项目结构", "一次性自然语言任务"),
@@ -45,7 +47,11 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\goals.py list", "自主目标列表"),
         ("py tools\\queue.py list", "任务队列（排队/优先级/结果）"),
         ("py tools\\rules.py list", "自动化规则（事件→受控动作）"),
+        ("py tools\\rules.py calendar --days 7",
+         "定时日历投影+规则链分析+效果评估（chains/effectiveness）"),
         ("py tools\\plugins.py list", "插件列表（默认禁用，显式启用）"),
+        ("py tools\\marketplace.py check-updates",
+         "技能/插件离线更新检查+依赖求解+本地推荐（不自动更新）"),
         ("py tools\\knowledge.py list", "知识库条目（当前版/历史版）"),
         ("py tools\\knowledge.py eval --sample",
          "检索质量基准（Recall@K/MRR，合成语料）"),
@@ -56,10 +62,18 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\documents.py parse README.md", "解析文档结构"),
         ("py tools\\multimodal.py status",
          "语音/多模态状态（转写解析/播报稿/OCR 默认禁用）"),
+        ("py tools\\multimodal.py session \"轩哥巡检一下项目\"",
+         "语音会话状态机离线模拟（语音确认不构成授权）"),
+        ("py tools\\multimodal.py speech-queue --item critical:告警",
+         "播报队列优先级演示（只排脱敏播报稿）"),
         ("py tools\\federation.py status",
          "协作网络骨架（离线、外部实例默认不信任、记忆默认不共享）"),
         ("py tools\\federation.py audit-verify",
          "联邦决策审计哈希链校验（委托/共享留痕）"),
+        ("py tools\\federation.py signing-key",
+         "本机 Ed25519 签名密钥（--init 生成，种子只存本机）"),
+        ("py tools\\federation.py pin-list",
+         "钉住的对端公钥（自报公钥不构成身份）"),
         ("py tools\\evaluate.py", "智能体能力评估与复盘"),
     )),
     ("安全与运维", (
@@ -73,7 +87,13 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("py tools\\platform_status.py", "平台状态自检"),
         ("py tools\\model.py status", "模型 provider/路由/预算状态（不发请求）"),
         ("py tools\\doctor.py", "一键自检：环境/配置/数据/安全门（只读）"),
+        ("py tools\\production_readiness.py readiness",
+         "生产就绪聚合：上线清单/演练脚本/UNKNOWN 存量（只读，不启动生产）"),
         ("py tools\\acceptance.py", "全平台整合验收（隔离沙箱逐项 PASS/FAIL）"),
+        ("py tools\\integration_drill.py all",
+         "v1.0 全平台整合演练（端到端+故障恢复+上线清单草案，隔离离线）"),
+        ("py tools\\docs_check.py check",
+         "文档完整性校验（手册示例/链接/架构/API/迁移，离线只读）"),
         ("py tools\\export_package.py", "导出可移植包（不含数据/密钥）"),
         ("py tools\\benchmark.py --quick", "性能基准（隔离数据）"),
         ("py tools\\quant_research.py portfolio --sample",
@@ -82,6 +102,12 @@ COMMAND_CATALOG: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
          "趋势+均值回归多周期组合（模拟，非实盘）"),
         ("py tools\\quant_research.py decay --sample",
          "策略失效检测（模拟监控，只告警）"),
+        ("py tools\\strategy_lab.py dashboard --sample",
+         "模拟盘离线回放仪表（帧快照/告警，非实时行情）"),
+        ("py tools\\strategy_lab.py robustness --sample",
+         "参数邻域稳健性扫描（模拟，禁止据此挑参上实盘）"),
+        ("py tools\\strategy_lab.py drill",
+         "风控熔断演练（合成路径，纸面账户）"),
     )),
 )
 
@@ -193,6 +219,9 @@ def format_quickstart(data: dict) -> str:
     if health["issues"]:
         lines.append("处理：py tools\\health.py 看详情，"
                      "py tools\\health.py alerts 看告警。")
+    if health.get("status") == "critical":
+        lines.append("⛔ 健康 critical：本工具退出码非零，"
+                     "先按上处理再继续。")
     demo = data.get("demo")
     lines += ["", "【3】演示一轮只读任务"]
     if demo is None:
@@ -239,7 +268,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(format_quickstart(data))
-    return 0 if data["env_ok"] else 1
+    # 健康 critical 不得洗成成功退出：脚本/计划任务须能感知
+    health_critical = data["health"].get("status") == "critical"
+    return 0 if data["env_ok"] and not health_critical else 1
 
 
 if __name__ == "__main__":
