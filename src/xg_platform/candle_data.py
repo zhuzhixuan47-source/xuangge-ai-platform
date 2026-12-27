@@ -13,8 +13,10 @@ instrument/bar against allowlists before building any URL.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import stat as stat_module
 import time
 import urllib.parse
 import urllib.request
@@ -22,7 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from xg_platform.paper_trading import Candle
+from xg_platform.paper_trading import (
+    MAX_CANDLE_PRICE, MIN_CANDLE_PRICE, Candle)
 
 _ROOT = Path(__file__).resolve().parents[2]
 CANDLE_DIR = _ROOT / "data" / "candles"
@@ -43,6 +46,112 @@ class CandleDataError(RuntimeError):
     pass
 
 
+def _is_reparse_point(info: os.stat_result) -> bool:
+    # Same口径 as project_readonly_handlers: symlink or any Windows
+    # reparse point (junction etc.) via st_file_attributes.
+    attrs = getattr(info, "st_file_attributes", 0)
+    return stat_module.S_ISLNK(info.st_mode) or bool(
+        attrs & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT",
+                        0x400))
+
+
+def _read_candle_file(path: str | Path) -> bytes:
+    """Single fenced read: refuse symlink/reparse/non-regular files
+    (FIFO/device), fstat + bounded read on the same fd.  O_NONBLOCK
+    keeps a FIFO open from hanging before the fstat rejection;
+    Windows lacks O_NOFOLLOW/O_NONBLOCK, so the lstat reparse
+    pre-check carries there (residual race noted in prior audits)."""
+    target = Path(path)
+    try:
+        before = target.lstat()
+    except OSError as exc:
+        raise CandleDataError(
+            f"candle file unreadable: {target.name}") from exc
+    if _is_reparse_point(before) \
+            or not stat_module.S_ISREG(before.st_mode):
+        raise CandleDataError(
+            f"candle file refused (link or not a file): {target.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise CandleDataError(
+            f"candle file unreadable: {target.name}") from exc
+    try:
+        info = os.fstat(fd)
+        if _is_reparse_point(info) \
+                or not stat_module.S_ISREG(info.st_mode):
+            raise CandleDataError(
+                f"candle file refused (link or not a file): "
+                f"{target.name}")
+        if info.st_size > MAX_CANDLE_FILE_BYTES:
+            raise CandleDataError(f"candle file too large: {target.name}")
+        chunks: list[bytes] = []
+        remaining = MAX_CANDLE_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except CandleDataError:
+        raise
+    except OSError as exc:
+        raise CandleDataError(
+            f"candle file unreadable: {target.name}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_CANDLE_FILE_BYTES:
+        raise CandleDataError(f"candle file too large: {target.name}")
+    return raw
+
+
+def _row_price(value: Any) -> float:
+    if isinstance(value, bool):
+        raise CandleDataError("malformed candle row")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise CandleDataError("non-numeric candle row") from None
+    if not math.isfinite(number) \
+            or not MIN_CANDLE_PRICE <= number <= MAX_CANDLE_PRICE:
+        raise CandleDataError("candle price magnitude out of range")
+    return number
+
+
+def _row_ts(value: Any) -> int:
+    if isinstance(value, bool):
+        raise CandleDataError("malformed candle row")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise CandleDataError("malformed candle timestamp")
+        value = int(value)
+    try:
+        ts = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise CandleDataError("malformed candle timestamp") from None
+    if isinstance(value, str) and str(ts) != value.strip().lstrip("+"):
+        raise CandleDataError("malformed candle timestamp")
+    if abs(ts) > 10**15:
+        raise CandleDataError("candle timestamp out of range")
+    return ts
+
+
+def _row_to_candle(row: Any) -> Candle:
+    if not isinstance(row, (list, tuple)) or len(row) < 5:
+        raise CandleDataError("malformed candle row")
+    candle = Candle(_row_ts(row[0]), _row_price(row[1]),
+                    _row_price(row[2]), _row_price(row[3]),
+                    _row_price(row[4]))
+    if candle.high < max(candle.open, candle.close) \
+            or candle.low > min(candle.open, candle.close) \
+            or candle.high < candle.low:
+        raise CandleDataError("candle OHLC values are inconsistent")
+    return candle
+
+
 def _urllib_transport(url: str, timeout: float) -> tuple[int, str]:
     request = urllib.request.Request(
         url, headers={"User-Agent": "xg-platform-candle-import/1.0"})
@@ -56,11 +165,13 @@ def _urllib_transport(url: str, timeout: float) -> tuple[int, str]:
 
 def build_candles_url(inst_id: str, bar: str, *, limit: int = MAX_LIMIT,
                       after: int | None = None) -> str:
-    if not _INSTRUMENT.match(inst_id or ""):
-        raise CandleDataError(f"instrument not allowlisted: {inst_id!r}")
+    if not isinstance(inst_id, str) or not _INSTRUMENT.match(inst_id):
+        raise CandleDataError(
+            f"instrument not allowlisted: {inst_id!r:.64}")
     if bar not in ALLOWED_BARS:
-        raise CandleDataError(f"bar not allowlisted: {bar!r}")
-    if not 1 <= limit <= MAX_LIMIT:
+        raise CandleDataError(f"bar not allowlisted: {bar!r:.64}")
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= MAX_LIMIT:
         raise CandleDataError(f"limit must be 1..{MAX_LIMIT}")
     params: dict[str, str] = {"instId": inst_id, "bar": bar,
                               "limit": str(limit)}
@@ -91,15 +202,7 @@ def parse_candle_rows(payload: Any) -> list[Candle]:
                 raise CandleDataError("malformed candle confirm flag")
             if str(row[8]) != "1":
                 continue  # unconfirmed bar
-        try:
-            ts, open_, high, low, close = (int(row[0]), float(row[1]),
-                                           float(row[2]), float(row[3]),
-                                           float(row[4]))
-        except (TypeError, ValueError):
-            raise CandleDataError("non-numeric candle row") from None
-        if min(open_, high, low, close) <= 0 or high < low:
-            raise CandleDataError("invalid candle prices")
-        candles.append(Candle(ts, open_, high, low, close))
+        candles.append(_row_to_candle(row))
     candles.sort(key=lambda c: c.ts)
     return candles
 
@@ -111,8 +214,14 @@ def fetch_candles(inst_id: str = "BTC-USDT-SWAP", bar: str = "1H", *,
                   timeout: float = 15.0) -> list[Candle]:
     """Fetch up to ``pages`` * 300 candles, newest page first, paginating
     backwards with OKX's ``after`` cursor. Returns ascending, deduped."""
-    if not 1 <= pages <= 50:
+    if isinstance(pages, bool) or not isinstance(pages, int) \
+            or not 1 <= pages <= 50:
         raise CandleDataError("pages must be 1..50")
+    for value, name in ((rate_limit_seconds, "rate_limit_seconds"),
+                        (timeout, "timeout")):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(float(value)) or float(value) < 0:
+            raise CandleDataError(f"{name} must be finite and >= 0")
     send = transport or _urllib_transport
     by_ts: dict[int, Candle] = {}
     after: int | None = None
@@ -123,9 +232,13 @@ def fetch_candles(inst_id: str = "BTC-USDT-SWAP", bar: str = "1H", *,
         status, body = send(url, timeout)
         if status != 200:
             raise CandleDataError(f"HTTP {status} from public candles")
+        if not isinstance(body, str) \
+                or len(body.encode("utf-8", "ignore")) \
+                > MAX_CANDLE_FILE_BYTES:
+            raise CandleDataError("candles response too large")
         try:
             payload = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise CandleDataError("non-JSON candles response") from None
         batch = parse_candle_rows(payload)
         if not batch:
@@ -143,7 +256,8 @@ def fetch_candles(inst_id: str = "BTC-USDT-SWAP", bar: str = "1H", *,
 
 def candle_file(inst_id: str, bar: str,
                 directory: str | Path | None = None) -> Path:
-    if not _INSTRUMENT.match(inst_id or "") or bar not in ALLOWED_BARS:
+    if not isinstance(inst_id, str) or not _INSTRUMENT.match(inst_id) \
+            or bar not in ALLOWED_BARS:
         raise CandleDataError("instrument/bar not allowlisted")
     return Path(directory or CANDLE_DIR) / f"{inst_id}_{bar}.json"
 
@@ -151,9 +265,24 @@ def candle_file(inst_id: str, bar: str,
 def save_candles(candles: list[Candle], inst_id: str, bar: str, *,
                  directory: str | Path | None = None,
                  fetched_at: str | None = None) -> Path:
+    if isinstance(candles, (str, bytes)) or candles is None:
+        raise CandleDataError("candles must be a sequence of Candle")
+    try:
+        candles = [_row_to_candle(
+            [c.ts, c.open, c.high, c.low, c.close])
+            if isinstance(c, Candle) else _row_to_candle(c)
+            for c in candles]
+    except (TypeError, AttributeError):
+        raise CandleDataError(
+            "candles must be a sequence of Candle") from None
     if len(candles) > MAX_CANDLE_ROWS:
         raise CandleDataError(
             f"candle count exceeds {MAX_CANDLE_ROWS}")
+    if fetched_at is not None and (
+            not isinstance(fetched_at, str) or len(fetched_at) > 64
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+                   for ch in fetched_at)):
+        raise CandleDataError("fetched_at must be a short clean string")
     path = candle_file(inst_id, bar, directory)
     path.parent.mkdir(parents=True, exist_ok=True)
     document = {
@@ -178,19 +307,37 @@ def save_candles(candles: list[Candle], inst_id: str, bar: str, *,
 
 
 def load_candles(path: str | Path) -> tuple[dict[str, Any], list[Candle]]:
-    # 大小上限围栏：限长读，超限拒绝不全量载入。
-    with open(path, "rb") as stream:
-        raw = stream.read(MAX_CANDLE_FILE_BYTES + 1)
-    if len(raw) > MAX_CANDLE_FILE_BYTES:
-        raise CandleDataError(f"candle file too large: {path}")
-    document = json.loads(raw.decode("utf-8"))
+    """Load a local candle file behind the fenced read.
+
+    Every malformed shape (bad JSON/UTF-8, non-list rows, short or
+    non-numeric rows, inconsistent OHLC, duplicate timestamps, a
+    non-allowlisted inst_id/bar) is normalized to CandleDataError so
+    CLI callers can refuse with rc2 instead of a traceback.  The
+    inst_id whitelist is what keeps a hostile file from injecting a
+    terminal-escape "symbol" into downstream rendering.
+    """
+    raw = _read_candle_file(path)
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise CandleDataError(
+            f"not a candle file: {Path(path).name}") from None
     if not isinstance(document, dict) \
             or not isinstance(document.get("candles"), list) \
             or len(document["candles"]) > MAX_CANDLE_ROWS:
-        raise CandleDataError(f"not a candle file: {path}")
-    candles = [Candle(int(r[0]), float(r[1]), float(r[2]), float(r[3]),
-                      float(r[4])) for r in document["candles"]]
+        raise CandleDataError(f"not a candle file: {Path(path).name}")
+    inst_id = document.get("inst_id")
+    if inst_id is not None and (
+            not isinstance(inst_id, str)
+            or not _INSTRUMENT.match(inst_id)):
+        raise CandleDataError("candle file inst_id not allowlisted")
+    bar = document.get("bar")
+    if bar is not None and bar not in ALLOWED_BARS:
+        raise CandleDataError("candle file bar not allowlisted")
+    candles = [_row_to_candle(row) for row in document["candles"]]
     candles.sort(key=lambda c: c.ts)
+    if any(b.ts == a.ts for a, b in zip(candles, candles[1:])):
+        raise CandleDataError("candle file has duplicate timestamps")
     meta = {k: document.get(k) for k in
             ("source", "inst_id", "bar", "fetched_at", "count",
              "first_ts", "last_ts")}

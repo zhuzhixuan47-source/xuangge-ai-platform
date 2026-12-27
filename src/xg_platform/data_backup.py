@@ -54,6 +54,7 @@ import stat as _stat
 import tempfile
 import uuid
 import zipfile
+import zlib
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -80,7 +81,8 @@ _MAX_PASSPHRASE_CHARS = 1024
 _SECRET_NAME = re.compile(
     r"(\.env($|\.)|secret|token|credential|passwd|password|"
     r"api[_-]?key|apikey|auth|bearer|session|cookie|"
-    r"id_(rsa|ed25519|ecdsa)|private[_-]?key|"
+    r"id_(rsa|ed25519|ecdsa)|private[_-]?key|signing[_-]?key|"
+    r"(^|[_-])seed([_-]|$|\.)|seed[_-]?phrase|"
     r"\.key$|\.pem$|\.p12$|\.pfx$|^\.local_token$)",
     re.IGNORECASE)
 # JSON 密钥扫描上限（R4 M12）：超限无法全量核验，fail-closed 排除，
@@ -93,7 +95,7 @@ _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 _SECRET_KEY_COMPONENTS = frozenset({
     "secret", "secrets", "token", "password", "passwd", "pwd",
     "pass", "passphrase", "credential", "credentials", "bearer",
-    "apikey", "auth"})
+    "apikey", "auth", "seed", "seedphrase"})
 _SECRET_KEY_JOINED = ("apikey", "privatekey", "accesskey",
                       "secretkey", "sessionkey", "signingkey")
 
@@ -695,7 +697,8 @@ def _sqlite_snapshot(source: Path, target: Path) -> None:
 def _sqlite_integrity(path: Path) -> str:
     try:
         with closing(sqlite3.connect(
-                f"file:{path}?mode=ro", uri=True, timeout=10)) as db:
+                Path(path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
             row = db.execute("PRAGMA integrity_check").fetchone()
     except sqlite3.Error as exc:
         raise BackupError(
@@ -1153,8 +1156,11 @@ def verify_backup(zip_path: Path, *, root: Path | None = None,
                     issues.append(
                         f"{_safe_echo(entry['arcname'])} sha256 不匹配")
     except (zipfile.BadZipFile, BackupError, OSError,
-            RuntimeError) as exc:
-        return {**base, "ok": False, "issues": [str(exc)]}
+            RuntimeError, zlib.error, EOFError) as exc:
+        # 篡改压缩流可抛 zlib.error（非 OSError）：一律
+        # fail-closed 报 ok=False，不把异常抛给调用方。
+        return {**base, "ok": False,
+                "issues": [f"备份损坏/篡改，拒绝：{exc}"]}
     finally:
         if tmp_dir is not None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1220,6 +1226,9 @@ def _extract_verified(zip_path: Path, target: Path, *,
         _decrypt_file(Path(zip_path), plain_path, passphrase)
     try:
         return _extract_zip_entries(plain_path, target, report)
+    except (zlib.error, EOFError, zipfile.BadZipFile) as exc:
+        raise BackupError(
+            f"备份压缩流损坏/篡改，拒绝解压：{exc}") from exc
     finally:
         if tmp_dir is not None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1601,7 +1610,8 @@ def _db_rows(db_path: Path, query: str, params: tuple = ()) -> list:
         return []
     try:
         with closing(sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True, timeout=10)) as db:
+                Path(db_path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
             db.row_factory = sqlite3.Row
             return db.execute(query, params).fetchall()
     except sqlite3.Error:

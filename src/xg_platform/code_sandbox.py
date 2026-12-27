@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -283,56 +284,217 @@ def _truncate(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit] + "\n[truncated]", True
 
 
+# 子进程输出硬上限（字节）：流式读、超限 kill，不再
+# capture_output 无界缓冲后截断（R8 M5）。code.run 的 stdout
+# 由 bootstrap 按字符限长，字节上限留足 UTF-8 余量；stderr
+# （异常文本可被构造得极大）单独封顶。test.run 保留头+尾
+# 供摘要解析，单流超 1MiB 即 kill。
+_STDERR_HARD_CAP = 64 * 1024
+_STDERR_KEEP = 8 * 1024
+_TEST_STREAM_HARD_CAP = 1024 * 1024
+_TEST_STREAM_KEEP = 256 * 1024
+
+
+class _StreamBuffer:
+    """Bounded stream sink: counts all bytes, keeps head (+tail)."""
+
+    def __init__(self, keep: int, *, tail: bool = False):
+        self.keep = keep
+        self.tail = tail
+        self.total = 0
+        self._head = bytearray()
+        self._tail = bytearray()
+
+    def add(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        if self.tail:
+            head_keep = self.keep // 2
+            tail_keep = self.keep - head_keep
+            if len(self._head) < head_keep:
+                self._head.extend(chunk[:head_keep - len(self._head)])
+            self._tail.extend(chunk)
+            if len(self._tail) > tail_keep:
+                del self._tail[:len(self._tail) - tail_keep]
+        elif len(self._head) < self.keep:
+            self._head.extend(chunk[:self.keep - len(self._head)])
+
+    def data(self) -> bytes:
+        if self.tail and self.total > self.keep:
+            return bytes(self._head) + b"\n[...output omitted...]\n" \
+                + bytes(self._tail)
+        if self.tail:
+            # 未超限时 _tail 持有尾段、_head 头段，合并去重：
+            # total<=keep 时 head+tail 重叠，取 tail 的后段补齐。
+            head = bytes(self._head)
+            tail = bytes(self._tail)
+            if len(head) + len(tail) <= self.total:
+                return head + tail
+            return head + tail[len(head) + len(tail) - self.total:]
+        return bytes(self._head)
+
+
+def _run_bounded(argv: list[str], *, input_bytes: bytes | None,
+                 timeout: int, cwd: str, env: dict[str, str],
+                 stdout_keep: int, stdout_hard_cap: int,
+                 stderr_keep: int, stderr_hard_cap: int,
+                 keep_tail: bool = False) -> dict:
+    """Run a child streaming both pipes with hard output caps.
+
+    Either stream exceeding its hard cap, or the wall-clock
+    timeout, kills the child. Memory stays bounded by the keep
+    sizes regardless of how much the child writes.
+    """
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, cwd=cwd, env=env)
+    buffers = {
+        "stdout": _StreamBuffer(stdout_keep, tail=keep_tail),
+        "stderr": _StreamBuffer(stderr_keep, tail=keep_tail),
+    }
+    caps = {"stdout": stdout_hard_cap, "stderr": stderr_hard_cap}
+    exceeded: list[str] = []
+
+    def reader(name: str, stream) -> None:
+        buffer = buffers[name]
+        try:
+            while True:
+                chunk = stream.read1(65536) \
+                    if hasattr(stream, "read1") else stream.read(65536)
+                if not chunk:
+                    break
+                buffer.add(chunk)
+                if buffer.total > caps[name]:
+                    if name not in exceeded:
+                        exceeded.append(name)
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    # 继续排空至 EOF（子进程已 kill，管道将关闭），
+                    # 但只计数不保留，内存仍有界。
+        except (OSError, ValueError):
+            pass
+
+    def writer() -> None:
+        try:
+            if input_bytes:
+                proc.stdin.write(input_bytes)
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    threads = [
+        threading.Thread(target=reader, args=("stdout", proc.stdout),
+                         daemon=True),
+        threading.Thread(target=reader, args=("stderr", proc.stderr),
+                         daemon=True),
+        threading.Thread(target=writer, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+    for thread in threads:
+        thread.join(timeout=5)
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+    return {
+        "returncode": proc.returncode,
+        "stdout": buffers["stdout"].data(),
+        "stderr": buffers["stderr"].data(),
+        "stdout_total": buffers["stdout"].total,
+        "stderr_total": buffers["stderr"].total,
+        "timed_out": timed_out,
+        "output_exceeded": tuple(exceeded),
+    }
+
+
+def _disabled_result(tool: str) -> dict:
+    return {
+        "status": "not_enabled", "tool": tool, "exit_code": None,
+        "detail": "code sandbox is disabled by default; nothing was "
+                  f"executed. Enable explicitly via {ENABLE_ENV}=1 or "
+                  "config/code_sandbox.json, or pass "
+                  "CodeSandboxConfig(enabled=True).",
+    }
+
+
 def run_code_sandbox(code: str, *, timeout_seconds: int | None = None,
                      config: CodeSandboxConfig | None = None) -> dict:
     """校验后在隔离子进程执行代码片段，返回结构化结果。
 
-    调用方负责 enabled 门控（handler 层）；本函数只做静态校验与
-    隔离执行，供 handler 与测试复用。
+    默认禁用（R8 M4）：config 缺省或 enabled 不为 True 时，
+    静态校验后返回 not_enabled、绝不执行；不再靠调用方门控。
     """
-    config = config or CodeSandboxConfig(enabled=True)
+    config = config if config is not None else CodeSandboxConfig()
     validate_code(code)
     timeout = config.timeout_seconds if timeout_seconds is None \
         else timeout_seconds
     if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
         raise SandboxRejectedError(
             f"timeout_seconds must be 1..{MAX_TIMEOUT_SECONDS}")
+    if config.enabled is not True:
+        result = _disabled_result("code.run")
+        result.update({"stdout": "", "stderr": "",
+                       "truncated": False, "duration_ms": 0})
+        return result
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="xg-sandbox-") as sandbox_dir:
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", _BOOTSTRAP,
-                 str(config.max_output_chars), str(timeout + 1)],
-                input=code.encode("utf-8"), capture_output=True,
-                timeout=timeout, cwd=sandbox_dir, env=_minimal_env())
-        except subprocess.TimeoutExpired as exc:
-            stdout, _ = _truncate(
-                (exc.stdout or b"").decode("utf-8", "replace"),
-                config.max_output_chars)
-            return {
-                "status": "timeout", "exit_code": None,
-                "stdout": stdout, "stderr": "",
-                "duration_ms": int((time.monotonic() - started) * 1000),
-                "detail": f"exceeded {timeout}s timeout; process killed",
-            }
+        proc = _run_bounded(
+            [sys.executable, "-I", "-B", "-c", _BOOTSTRAP,
+             str(config.max_output_chars), str(timeout + 1)],
+            input_bytes=code.encode("utf-8"), timeout=timeout,
+            cwd=sandbox_dir, env=_minimal_env(),
+            stdout_keep=config.max_output_chars * 4 + 1024,
+            stdout_hard_cap=config.max_output_chars * 4 + 16384,
+            stderr_keep=_STDERR_KEEP,
+            stderr_hard_cap=_STDERR_HARD_CAP)
     stdout, out_truncated = _truncate(
-        proc.stdout.decode("utf-8", "replace"), config.max_output_chars)
+        proc["stdout"].decode("utf-8", "replace"),
+        config.max_output_chars)
     stderr, err_truncated = _truncate(
-        proc.stderr.decode("utf-8", "replace"), 2000)
+        proc["stderr"].decode("utf-8", "replace"), 2000)
+    duration = int((time.monotonic() - started) * 1000)
+    if proc["timed_out"]:
+        return {
+            "status": "timeout", "exit_code": None,
+            "stdout": stdout, "stderr": "",
+            "truncated": out_truncated,
+            "duration_ms": duration,
+            "detail": f"exceeded {timeout}s timeout; process killed",
+        }
+    exceeded = bool(proc["output_exceeded"])
     return {
-        "status": "ok" if proc.returncode == 0 else "error",
-        "exit_code": proc.returncode,
+        "status": "ok" if proc["returncode"] == 0 and not exceeded
+        else "error",
+        "exit_code": proc["returncode"],
         "stdout": stdout, "stderr": stderr,
-        "truncated": out_truncated or err_truncated
+        "truncated": out_truncated or err_truncated or exceeded
         or "[output truncated]" in stdout,
-        "duration_ms": int((time.monotonic() - started) * 1000),
+        "output_limit_exceeded": exceeded,
+        "duration_ms": duration,
     }
 
 
 def run_project_test(path: str, *, timeout_seconds: int | None = None,
                      config: CodeSandboxConfig | None = None) -> dict:
-    """跑 tests/ 白名单内单个测试文件，返回结果摘要。"""
-    config = config or CodeSandboxConfig(enabled=True)
+    """跑 tests/ 白名单内单个测试文件，返回结果摘要。
+
+    默认禁用（R8 M4）：config 缺省或 enabled 不为 True 时
+    返回 not_enabled、绝不执行。
+    """
+    config = config if config is not None else CodeSandboxConfig()
     validate_test_path(path)
     timeout = config.test_timeout_seconds if timeout_seconds is None \
         else timeout_seconds
@@ -340,24 +502,35 @@ def run_project_test(path: str, *, timeout_seconds: int | None = None,
             or not 1 <= timeout <= MAX_TEST_TIMEOUT_SECONDS:
         raise SandboxRejectedError(
             f"timeout_seconds must be 1..{MAX_TEST_TIMEOUT_SECONDS}")
+    if config.enabled is not True:
+        result = _disabled_result("test.run")
+        result.update({"test_file": path, "summary": result["detail"],
+                       "failures": [], "output_tail": "",
+                       "duration_ms": 0})
+        return result
     module = path[:-3].replace("/", ".")
     env = _minimal_env()
     env["PYTHONPATH"] = str(ROOT / "src")
     started = time.monotonic()
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-B", "-m", "unittest", module],
-            capture_output=True, timeout=timeout, cwd=str(ROOT), env=env)
-    except subprocess.TimeoutExpired as exc:
-        tail, _ = _truncate(
-            (exc.stderr or b"").decode("utf-8", "replace")[-2000:], 2000)
+    proc = _run_bounded(
+        [sys.executable, "-B", "-m", "unittest", module],
+        input_bytes=None, timeout=timeout, cwd=str(ROOT), env=env,
+        stdout_keep=_TEST_STREAM_KEEP,
+        stdout_hard_cap=_TEST_STREAM_HARD_CAP,
+        stderr_keep=_TEST_STREAM_KEEP,
+        stderr_hard_cap=_TEST_STREAM_HARD_CAP,
+        keep_tail=True)
+    duration = int((time.monotonic() - started) * 1000)
+    combined = (proc["stdout"] + proc["stderr"]).decode(
+        "utf-8", "replace")
+    if proc["timed_out"]:
+        tail, _ = _truncate(combined[-2000:], 2000)
         return {
             "status": "timeout", "test_file": path, "exit_code": None,
             "summary": f"exceeded {timeout}s timeout; process killed",
             "output_tail": tail,
-            "duration_ms": int((time.monotonic() - started) * 1000),
+            "duration_ms": duration,
         }
-    combined = (proc.stdout + proc.stderr).decode("utf-8", "replace")
     ran = re.search(r"Ran (\d+) tests? in ([\d.]+)s", combined)
     verdict = "OK" if re.search(r"^OK\b", combined, re.M) else (
         "FAILED" if "FAILED" in combined else "UNKNOWN")
@@ -365,14 +538,19 @@ def run_project_test(path: str, *, timeout_seconds: int | None = None,
                if ran else "no test summary found")
     failures = re.findall(r"^(?:FAIL|ERROR): (\S+)", combined, re.M)
     tail, _ = _truncate(combined[-2000:], 2000)
+    exceeded = bool(proc["output_exceeded"])
+    if exceeded:
+        summary = "output limit exceeded; process killed"
+        verdict = "FAILED"
     return {
-        "status": "passed" if proc.returncode == 0 and verdict == "OK"
-        else "failed",
-        "test_file": path, "exit_code": proc.returncode,
+        "status": "passed" if proc["returncode"] == 0
+        and verdict == "OK" and not exceeded else "failed",
+        "test_file": path, "exit_code": proc["returncode"],
         "summary": f"{summary} · {verdict}",
         "failures": failures[:20],
         "output_tail": tail,
-        "duration_ms": int((time.monotonic() - started) * 1000),
+        "output_limit_exceeded": exceeded,
+        "duration_ms": duration,
     }
 
 

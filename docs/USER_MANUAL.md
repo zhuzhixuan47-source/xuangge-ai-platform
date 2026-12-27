@@ -39,6 +39,8 @@ py tools\console.py               # 本地 Web 控制台，浏览器打开打印
 `/evaluate` 能力评估、`/backup` 备份、`/rules` 自动化规则、
 `/context` 对话上下文、`/new` 新会话、`/exit` 退出。
 
+一键引导退出码：环境必需项缺失或平台健康 critical 时非零，脚本/计划任务可据此感知失败，不要把 critical 当成功。
+
 一次性任务不用进交互：`py tools\agent_chat.py 查看项目结构`。
 加 `--json` 输出机器可读结果；`--session <名字>` 区分不同会话上下文。
 
@@ -86,7 +88,7 @@ py tools\console.py               # 随机端口；也可 --port 8766 指定
 
 ## 4. 仪表盘（dashboard）
 
-「数据图表 CHARTS」区看近 14 天按日完成量柱状、任务成功率环形、工具调用分布、近 7 天×24 小时活动热力、记忆增长曲线；控制台工作台有同样的图表卡，手机端首页运行状态下有近 14 天每日完成迷你趋势。数据全部真实聚合，某个数据源缺失时对应图表自动降级为空。
+「数据图表 CHARTS」区看近 14 天按日完成量柱状、任务成功率环形、工具调用分布、近 7 天×24 小时活动热力、记忆增长曲线、协作（智能体任务量与审计裁决）、绩效（每日成功率）、预算（目标终身预算利用率）与趋势异常标注（中位数/MAD 稳健口径，只标注不处置）；控制台工作台有同样的图表卡，手机端首页运行状态下有近 14 天每日完成迷你趋势。数据全部真实聚合，某个数据源缺失时对应图表自动降级为空。报告可离线导出：`py tools\report_export.py both` 生成自包含 HTML（可打印）+ PDF 指标摘要骨架到 `data\reports\`。
 
 ```powershell
 py tools\dashboard.py             # 生成 data\dashboard.html
@@ -139,7 +141,16 @@ py tools\collaboration.py roles                # 团队名册/专长/记忆区
 py tools\collaboration.py route 分析 BTC 行情   # 派单预览（不执行）
 py tools\collaboration.py pipeline 查看项目结构 # 研究→执行→审计流水线
 py tools\collaboration.py memory               # 各角色记忆区统计
+py tools\collaboration.py bid 查看项目结构      # 专家竞标模拟（适配/负载/成功率评分）
+py tools\collaboration.py assign-batch --sample # 批量竞标负载均衡模拟
+py tools\collaboration.py arbitrate --sample    # 冲突仲裁模拟（审计员裁决）
+py tools\collaboration.py performance --sample  # 团队绩效评估与角色优化建议
 ```
+
+竞标/仲裁/绩效均为离线模拟：中标不构成执行授权，未启用角色只能
+plan-only 中标，满载任务排队不超载派单；仲裁安全优先（写/交易
+主张否决并升级 Cameron），平局升级人工不强行裁决；绩效建议只供
+决策，不自动启用角色或改权限。
 
 对话里 `/roles` 看团队、`/collab <任务>` 走三段流水线。各角色有独立
 记忆区（经验互不串入），共享区全员可召回。
@@ -203,9 +214,26 @@ py tools\rules.py add --name 告警巡检 --event alert_raised --severity critic
 py tools\rules.py list
 py tools\rules.py tick            # 单步评估全部启用规则
 py tools\rules.py disable <id或名称>
+py tools\rules.py add --name 备份后报告 --event rule_executed --source-rule 每日备份 --action generate_report
+py tools\rules.py chains          # 规则链静态分析（边/环/最长链）
+py tools\rules.py calendar --days 7        # 定时任务+定时规则日历投影
+py tools\rules.py effectiveness --days 30  # 触发/成功/节省时间估算
 ```
 
-- 事件：告警产生、任务失败、健康分低于阈值、定时、队列空闲。
+- 事件：告警产生、任务失败、健康分低于阈值、定时、队列空闲、
+  调度停滞、规则执行（规则链：`--source-rule <上游名/id>` 指定
+  上游，省略为任意其他规则，`--chain-status failed` 可在上游
+  失败时触发）。
+- 规则链有界防环：链以 chain_id 传播、同链同一规则只执行一次、
+  链深上限 5，成环/超深跳过并留痕（`skipped_chain_cycle/depth`）；
+  链中每条规则仍过冷却/每日上限/动作白名单，链不构成授权。
+  `chains` 只读分析边/环/最长链/通配与缺失上游警告。
+- `calendar` 把定时任务与定时规则投影成未来 1..31 天按日分组
+  的日历数据（禁用项标明、超限截断明示、只读不建库）；实际
+  执行仍取决于 tick 是否被周期调用。
+- `effectiveness` 汇总近 1..365 天规则触发/成功率/跳过/链统计
+  与定时任务运行，节省时间为透明假设估算（每类动作人工耗时
+  分钟表、失败扣处理耗时），不是实测。
 - 动作白名单：入队任务、生成报告（走审批门）、一键备份、发通知告警。
   写文件/交易/shell 等越权动作添加时就被拒绝。
 - 有冷却（默认 1 小时）和每日上限防风暴；规则自己产生的告警/失败
@@ -246,6 +274,30 @@ py tools\plugins.py disable text_tools
   清单不能声明任意代码路径——插件扩展工具定义，不扩代码执行面。
 - 启用后执行仍走票据 + 审计哈希链 + 隔离子进程。
 
+### 插件与技能市场（marketplace，本地离线）
+
+```powershell
+py tools\marketplace.py inventory                    # 已装 12 包版本/启用状态
+py tools\marketplace.py check-updates                # 对离线清单查更新（不自动更新）
+py tools\marketplace.py check-updates --manifest <离线清单.json>
+py tools\marketplace.py matrix                       # 依赖/平台兼容性矩阵
+py tools\marketplace.py resolve text_analysis>=1.0.0,<2.0.0   # 依赖版本求解
+py tools\marketplace.py usage                        # 插件/技能本地使用统计
+py tools\marketplace.py recommend --query 文本       # 本地推荐（不自动启用）
+```
+
+离线更新清单默认读 `data\marketplace_updates.json`（本地 JSON，
+严格校验：未知字段/重复/超限拒绝；不存在时按已装同版本样本
+口径）。`check-updates` 逐包判定可更新（patch/minor/major，
+major 标破坏性）/已最新/清单未收录/平台不兼容/依赖冲突，
+并给出依赖计划；**永不自动下载、安装或启用**，手动取得新包
+后技能须重新 `enable`（内容哈希绑定）。`resolve` 对版本区间
+约束（`>=min,<max`）回溯求解选最高可行版本，无解给出冲突
+原因（退出码 1）；`matrix` 逐格标注依赖满足/缺失/过旧/过新
+与平台兼容。`usage` 聚合插件用量与技能运行成功率（待优化
+标记）；`recommend` 按评分/常用分类/未启用/可用更新/同类替代
+确定性打分并说明理由，只推荐。
+
 ## 10. 健康、告警与评估
 
 ```powershell
@@ -260,20 +312,40 @@ py tools\doctor.py                # 一键自检：环境/配置/数据/安全�
 py tools\export_package.py        # 导出可移植包到 data\releases\
 py tools\benchmark.py --quick     # 性能基准（隔离数据）
 py tools\acceptance.py            # 全平台整合验收（隔离沙箱，逐项 PASS/FAIL）
+py tools\integration_drill.py all # v1.0 全平台整合演练（端到端+故障恢复+清单草案）
+py tools\docs_check.py check       # 文档完整性校验（手册示例/链接/架构/API/迁移）
+py tools\docs_check.py generate-api # 由源码重新生成 API 参考
 ```
 
 健康检查覆盖磁盘、配置、数据库完整性、审计哈希链、记忆/知识库、
 未确认告警；问题自动入告警中心。审计记录带哈希链，事后篡改会被发现。
 
-`doctor` 是一键全检（严格只读，不改任何东西）：版本号一致、配置
+`doctor` 是一键全检（只读：不写数据库内容、不改配置；唯一例外是
+SQLite 以只读方式打开 WAL 模式库时可能新建并遗留 `-wal`/`-shm`
+sidecar 文件，doctor 会检测报告本次自检期间新出现的 sidecar，
+但不会删除——手动删 sidecar 可能丢未 checkpoint 数据或干扰并发
+进程，停掉平台进程后由 SQLite 正常关闭处理）：版本号一致、配置
 可解析、数据库完整性、安全门状态（网页抓取/沙箱/模型传输是否
 禁用、Ollama 本地模型默认禁用、多模态 OCR 默认禁用、
 联邦骨架离线默认不信任、本地模型对话默认 Mock 降级、
 备份签名与加密默认关、控制台手机端体验零外部资源、
 量化组合纯模拟、目标终身预算硬顶、技能风险门高风险默认禁用、
 联邦审计链检查点、知识文档版本、检索评估与记忆衰减、
-安全审计 R4 残余口径、写策略范围、凭据只报存在与否），
-每项警告/失败都带修复建议。
+安全审计 R4 残余口径、生产就绪准备、非对称签名与公钥钉住、
+性能与可靠性 R2、协作竞标与仲裁离线模拟、可视化报告内存渲染、
+安全审计 R5 残余口径、自动化日历与效果只读复验、
+插件与技能市场本地离线、自动化规则链有界防环、
+安全审计 R4/R5/R6/R7/R8 报告记录（doctor 只核报告结构、未重跑审计）、
+全平台整合演练清单草案（全部 pending、不构成上线批准）、
+文档完整性（手册示例/链接/架构/API 新鲜度/迁移只读校验）、
+多模态深化（语音确认不授权/确认超时丢弃、截图 OCR 禁用零调用、
+播报队列脱敏）、模拟盘实验室 paper_lab（回放 seek/帧上限、
+robustness 工作量、drill 五场景，合成纸面账户），
+每项警告/失败都带修复建议。以下状态会记 warn 并列明（只报存在
+不报值）：写策略偏离基线（单文件 >64KB、>20 次/小时或
+denied 为空且已启用）、真实凭据环境变量已设置、高风险技能
+已启用、插件已启用——确认是你的显式决定即可，不用时按修复
+建议关闭。
 `--json` 机器可读，`--strict` 警告也算失败。
 
 发布打包：`py tools\export_package.py` 把核心代码打成可移植 zip
@@ -284,12 +356,41 @@ sha256 清单），`py tools\export_package.py verify <zip>` 校验；
 队列/规则/报告/备份/健康/控制台聚合/doctor/文档一致性，
 另含 v0.3 的 Ollama 默认禁用/多模态安全口径/联邦默认不信任、
 v0.4 的本地模型对话默认 Mock 降级/备份签名与加密口径/
-控制台手机端体验/量化组合纯模拟，以及 v0.5 的目标终身预算/
+控制台手机端体验/量化组合纯模拟、v0.5 的目标终身预算/
 技能风险门/联邦审计链/知识文档版本溯源/检索评估与记忆衰减/
-安全审计 R4 口径只读检查，共 26 项），默认在隔离
-沙箱运行不污染真实 `data/`，逐项 PASS/FAIL；`--json` 机器可读，
+安全审计 R4 口径、v0.6 的生产就绪准备（不启动生产）/
+非对称签名与公钥钉住/性能与可靠性 R2，以及 v0.7 的
+协作竞标与仲裁（离线模拟）/可视化报告（离线渲染）/
+安全审计 R5 口径，以及 v0.8 的插件与技能市场（本地离线）/
+自动化规则链（有界防环）/安全审计 R6 口径，以及 v0.9 的
+量化模拟实验室（paper_lab 回放 seek 精确/帧上限、robustness
+工作量拒绝、drill 五场景）、多模态深化（语音确认不授权/
+确认超时丢弃、截图 OCR 禁用零调用且不派发、播报队列脱敏）、
+安全审计 R7 口径，以及 v1.0 的全平台整合演练（隔离离线
+端到端+故障恢复真实演练、清单草案不构成上线批准）、文档完整性
+（只读校验）、安全审计 R8 口径只读检查。审计步只核报告结构
+记录、未重跑审计。共 42 项），
+默认在隔离
+沙箱运行不污染真实 `data/`，逐项 PASS/FAIL；隔离模式下
+`--data-dir` 会被忽略并在报告中明示。宿主磁盘空间 fail 属
+运行环境豁免：不计入判定，但结论降为 `PASS_WITH_WARNINGS`
+且 JSON `caveats` 与终行逐项披露豁免项，绝不静默豁免。
+`--json` 机器可读，
 `--in-place` 才在真实根运行（留下正常运行痕迹）。
 智能体每次任务自动复盘，同类任务老失败会自动加验证步骤、允许重试。
+
+v1.0 整合演练：`py tools\integration_drill.py all` 在隔离沙箱
+离线跑端到端场景（对话→自主目标→多智能体协作→报告→签名备份→
+健康/审计链/控制台聚合，写意图拦截与未启用角色只规划照常验证）
+与故障恢复演练（队列/目标崩溃回收绝不自动重放、备份篡改与审计链
+篡改检出、损坏数据库 fail-closed、篡改备份拒绝恢复、签名备份
+回滚至原哈希），并校验 v1.0 上线清单草案
+`docs/V1_LAUNCH_CHECKLIST.md`（`checklist` 子命令，`--markdown`
+输出草案全文）。清单只是草案、不构成上线批准：全部条目 pending、
+永不自动执行，生产 Listener/SCM、真实远程模型、联邦互联、OKX
+实盘各自仍须单独批准。演练不污染真实 `data/`，不启动
+Listener/SCM，不发网络请求；`e2e|fault` 可单跑，`--json` 机器可读，
+FAIL 退出码 1。
 
 ## 11. 审批与写文件（approvals）
 
@@ -432,11 +533,18 @@ py tools\multimodal.py status     # 语音/多模态状态（OCR 默认禁用）
 py tools\multimodal.py voice "轩哥，巡检一下项目"  # 语音转写解析
 py tools\multimodal.py speak --status completed --summary "巡检完成"
 py tools\multimodal.py image data\imports\shot.png  # 图片元数据
+py tools\multimodal.py session "轩哥巡检一下项目" "轩哥把文件删掉" "取消"  # 语音会话模拟
+py tools\multimodal.py screenshot data\imports\shot.png  # 截图流水线（OCR 默认禁用）
+py tools\multimodal.py speech-queue --item low:周报好了 --item critical:磁盘告警  # 播报队列
 py tools\federation.py status     # 协作网络骨架状态（离线、默认不信任）
 py tools\federation.py identity --init  # 生成本机实例身份（密钥只存本机）
 py tools\federation.py advertise  # 本地签名能力广告（不发送）
 py tools\federation.py audit-list    # 联邦决策审计链记录
 py tools\federation.py audit-verify  # 校验联邦审计哈希链
+py tools\federation.py signing-key --init  # 生成本机 Ed25519 密钥
+py tools\federation.py pin-list      # 查看钉住的对端公钥
+py tools\federation.py pin-add --instance xg-... --public-key <hex>
+py tools\federation.py delegate --to xg-... --task "巡检" --accept 报告 --asymmetric
 ```
 
 - 真实模型接入已备好多 provider 配置、任务路由、故障切换、成本预估与
@@ -471,26 +579,46 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
   （`audit-list` 查看、`audit-verify` 校验，任务原文/记忆内容/
   密钥永不入链；链头检查点 `federation_audit.checkpoint.json`
   + 密钥文件与库同在 `data/`，备份须一并保管，尾删/删库/重算
-  可检出）。不启动网络服务、不发请求，真实互联须你单独批准。
+  可检出）。非对称签名骨架（v0.6）：Ed25519 纯标准库实现，
+  `signing-key --init` 生成本机密钥（种子只存本机、切勿外发，
+  公钥可给对端）；对端公钥须 `pin-add` 本地显式钉住才核验
+  身份，自报公钥不构成信任，已钉住实例缺失/伪造签名一律
+  拒绝（防降级）；轮换须旧钥+新钥双签证明（`rotation-proof`
+  + `pin-rotate`，旧钥 retiring 过渡），`pin-revoke` 立即
+  撤销。验签通过受理上限仍为人工确认——不启动网络服务、
+  不发请求，真实互联须你单独批准。
 - OKX 只读连接器与纸面交易/回测是骨架与模拟：无真实 key、无实盘，
   策略未经实盘验证。路径：只读 → 模拟 → 小额实盘（需你明确批准、
   风险限额、熔断开关，永不开启提币权限）。
 - 策略实验室（模拟）：`py tools\strategy_lab.py grid --sample`
   做参数网格与样本内/样本外过拟合检测；`replay --sample --save`
   逐根回放并把持仓/权益曲线落表，仪表盘 STRATEGY LAB 区可看；
-  `risk --sample` 看最大回撤归因、连亏分析与只降不升的模拟仓位建议。
+  `risk --sample` 看最大回撤归因、连亏分析与只降不升的模拟仓位建议；
+  `py tools\strategy_lab.py dashboard --sample --frame-every 25` 离线数据逐根回放仪表
+  （帧快照、权益/价格曲线、回撤/日亏/保证金告警，非实时行情）；
+  `py tools\strategy_lab.py robustness --sample` 参数邻域稳健性扫描（逐参数 ±10%/±20% 扰动
+  + 费用滑点成本压力，判 plateau 还是尖峰，禁止据此挑参上实盘）；
+  `py tools\strategy_lab.py drill` 风控熔断演练（合成价格路径验证日亏熔断/kill switch/
+  挂单拦截/次日重置/强平保护，逐场景 PASS/FAIL，不碰真实账户）。
   样本外最高参数仅供探索，不能据此选参；全部非投资建议。
+- 历史 K 线与回测报告（模拟）：`py tools\fetch_candles.py --inst BTC-USDT-SWAP --bar 1H --pages 4`
+  从 OKX 公开行情接口拉历史 K 线到 `data/candles/`（无 key、
+  不碰账户，但会发网络请求，须你显式运行）；离线对比用
+  `py tools\backtest_report.py --sample`（合成数据）或
+  `py tools\backtest_report.py --file data\candles\BTC-USDT-SWAP_1H.json`
+  做 MA/RSI/突破与买入持有对比及参数敏感性，全部模拟、
+  非投资建议。
 - 量化研究（模拟）：`py tools\quant_research.py portfolio --sample`
   做 BTC+ETH 多品种组合回测（等权/风险平价、波动率目标仓位、
   凯利上限、回撤熔断、月度收益/滚动夏普/相关性矩阵）；
   `resample --sample` 多周期重采样（1H→4H/1D）；
   `sizing` 算波动率目标与凯利仓位上限；
-  `combo --sample` 多周期策略组合回测（4H 趋势袖套+1H 均值回归
+  `py tools\quant_research.py combo --sample` 多周期策略组合回测（4H 趋势袖套+1H 均值回归
   袖套，权重和 ≤1、余量现金，完整桶才生效防重绘，含袖套贡献与
   失效检测）；`risk-budget --equity 10000 --allocations
   trend:0.6:0.5,meanrev:0.4:0.3 --target-vol 0.2` 风险预算与
   仓位建议（风险贡献、日亏/回撤预算拆分，建议只降不升）；
-  `decay --sample` 策略失效检测（滚动夏普/收益衰减/回撤告警，
+  `py tools\quant_research.py decay --sample` 策略失效检测（滚动夏普/收益衰减/回撤告警，
   只告警供人工复核、不自动动作）。全部本地模拟、非实盘、
   非投资建议。
 
@@ -502,12 +630,14 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
 | 对话下任务 | `py tools\agent_chat.py [任务]` |
 | Web 控制台 | `py tools\console.py` |
 | 仪表盘 | `py tools\dashboard.py` → 打开 `data\dashboard.html` |
+| 仪表盘报告导出 | `py tools\report_export.py both` → `data\reports\`（HTML+PDF） |
 | 技能 | `py tools\skills.py list\|show\|run\|catalog\|search\|install-local\|enable\|disable` |
-| 多智能体协作 | `py tools\collaboration.py roles\|route\|pipeline\|memory` |
+| 多智能体协作 | `py tools\collaboration.py roles\|route\|pipeline\|memory\|bid\|assign-batch\|arbitrate\|performance` |
 | 自主目标 | `py tools\goals.py create\|list\|run\|status\|recover\|plan\|templates` |
 | 任务队列 | `py tools\queue.py submit\|list\|status\|cancel\|tick` |
-| 自动化规则 | `py tools\rules.py list\|add\|enable\|disable\|remove\|tick` |
+| 自动化规则 | `py tools\rules.py list\|add\|enable\|disable\|remove\|tick\|chains\|calendar\|effectiveness` |
 | 插件 | `py tools\plugins.py list\|catalog\|search\|usage\|show\|enable\|disable` |
+| 市场 | `py tools\marketplace.py inventory\|check-updates\|matrix\|resolve\|usage\|recommend` |
 | 健康/告警 | `py tools\health.py [alerts\|ack <id>\|verify-chains]` |
 | 审批 | `py tools\approvals.py list\|show\|approve\|reject\|policy` |
 | 备份 | `py tools\backup.py create\|list\|verify\|drill\|restore\|cleanup` |
@@ -518,15 +648,21 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
 | 数据管道 | `py tools\data_pipeline.py quality\|run\|templates` |
 | 评估/复盘 | `py tools\evaluate.py [--reviews]` |
 | 平台状态 | `py tools\platform_status.py` |
-| 一键自检 | `py tools\doctor.py [--json\|--strict]` |
+| 一键自检 | `py tools\doctor.py [--json\|--strict\|--production-readiness]` |
+| 生产就绪准备 | `py tools\production_readiness.py checklist\|scripts\|unknown-scan\|unknown-validate\|readiness`（只生成/只读，不启动生产） |
 | 导出发布包 | `py tools\export_package.py [verify <zip>]` |
 | 模型状态 | `py tools\model.py status\|estimate\|route-test\|ollama-status\|ollama-plan\|ollama-chat\|ollama-summarize\|ollama-review` |
-| 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image` |
-| 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check\|audit-list\|audit-verify` |
-| 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk --sample` |
+| 语音/多模态 | `py tools\multimodal.py status\|voice\|speak\|image\|session\|screenshot\|speech-queue` |
+| 协作网络 | `py tools\federation.py status\|identity\|advertise\|delegate\|share-check\|audit-list\|audit-verify\|signing-key\|pin-list\|pin-add\|pin-revoke\|rotation-proof\|pin-rotate` |
+| 策略实验室 | `py tools\strategy_lab.py grid\|replay\|risk\|dashboard\|robustness --sample`；`drill` 熔断演练 |
 | 量化研究 | `py tools\quant_research.py portfolio\|resample\|sizing\|combo\|risk-budget\|decay --sample` |
 | 性能基准 | `py tools\benchmark.py --quick` |
 | 整合验收 | `py tools\acceptance.py [--json\|--in-place]` |
+| 整合演练 | `py tools\integration_drill.py all\|e2e\|fault\|checklist [--json]`（隔离离线，清单为草案） |
+| 文档校验 | `py tools\docs_check.py check\|generate-api [--json]` |
+| 历史 K 线 | `py tools\fetch_candles.py [--inst BTC-USDT-SWAP --bar 1H --pages 4]`（公开行情，显式运行才联网） |
+| 回测报告 | `py tools\backtest_report.py --sample\|--file <K线.json>`（模拟） |
+| H2-D 验收探针 | `py tools\h2d_acceptance.py`（隔离资源，不装服务；见下） |
 | 跑全部测试 | `set PYTHONPATH=src&& py -m unittest discover -s tests` |
 
 ## 17. 安全边界（铁律）
@@ -534,6 +670,10 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
 - **默认零成本离线**：Mock 模型，不发真实请求、不产生 API 费用。
 - **不启动生产服务**：Guardian Listener / Windows SCM 服务未启动，
   启动需你单独明确批准；本地控制台只是手动运行的本机页面。
+  上线准备（清单/演练脚本/UNKNOWN 处置/就绪聚合）见
+  `docs/PRODUCTION_READINESS.md` 与
+  `py tools\production_readiness.py readiness`，只生成/只读，
+  安装脚本默认 dry-run。
 - **模型输出不构成授权**：再聪明的回复也不能绕过能力边界、审批门、
   票据与审计；审计员只读复核，不能当执行器。
 - **写文件走审批门**：始终允许仅限项目内小文本（见第 11 节），
@@ -544,7 +684,7 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
   永不开启提币权限；回测结果不构成投资建议。
 - **未知不重放**：进程崩溃/结果未知时标记待审计，绝不自动重跑，
   防止重复执行造成二次伤害。
-- 已知残余风险见 `docs/SECURITY_AUDIT_R1.md`，接真实模型/开启沙箱/
+- 已知残余风险见最新审计报告 `docs/SECURITY_AUDIT_R8.md`（上一轮 `docs/SECURITY_AUDIT_R7.md`，更早轮次 R1–R6 同目录），接真实模型/开启沙箱/
   网页抓取/实盘前须处理对应项。
 
 ## 18. 常见问题
@@ -560,3 +700,21 @@ py tools\federation.py audit-verify  # 校验联邦审计哈希链
   `py tools\approvals.py policy off`、插件 `disable`，都是即时生效。
 - **数据在哪？** 全部在项目 `data\` 目录（SQLite + JSON），
   备份在 `data\backups\`，报告在 `data\reports\`。
+
+## 19. 架构、API 与迁移文档
+
+- 架构总览：`docs/ARCHITECTURE.md`（分层、安全门、数据流、模块地图）。
+- API 参考：`docs/API_REFERENCE.md` 由源码自动生成，
+  `py tools\docs_check.py generate-api` 重新生成；
+  `py tools\docs_check.py check` 校验手册每条命令示例的工具/
+  子命令/选项真实存在、文档链接、架构口径、API 新鲜度与
+  迁移指南覆盖，发布前应跑一遍。
+- 迁移/升级：`docs/MIGRATION_GUIDE.md` 说明 0.2→0.9 逐版
+  数据兼容与行为变化（备份签名、技能重新 enable、终身预算、
+  联邦检查点、知识版本等）及回滚流程；升级前先备份并另行
+  保管签名密钥/检查点/口令，保留 `data/`，升级后跑
+  doctor + acceptance + docs_check 验证。
+- H2-D 隔离验收探针：`py tools\h2d_acceptance.py` 只用随机命名
+  的临时管道/目录做真实 Windows 隔离验收，不注册/启动服务、
+  不碰生产管道与数据；非 Windows 环境相关项报 NOT TESTED。
+  它是验收探针而非日常工具，生产 Listener/SCM 仍须单独批准。

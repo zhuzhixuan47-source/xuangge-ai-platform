@@ -323,7 +323,8 @@ def _ro_rows(db_path: Path, query: str) -> list[dict] | None:
         return None
     try:
         with closing(sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True)) as db:
+                Path(db_path).expanduser().resolve()
+                    .as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             return [dict(r) for r in db.execute(query)]
     except sqlite3.Error:

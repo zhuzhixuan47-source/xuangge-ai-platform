@@ -186,6 +186,17 @@ class AgentMemoryStore:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_agent_memories_namespace "
                 "ON agent_memories(namespace)")
+            # R2 索引：命名空间召回按 created_at 倒序取最新 2000、
+            # purge_expired 按 expires_at 删除（部分索引只含带
+            # 过期时间的行，常驻无过期记忆不占索引）。
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_agent_memories_ns_created ON agent_memories"
+                "(namespace, created_at DESC)")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_agent_memories_expires ON agent_memories"
+                "(expires_at) WHERE expires_at IS NOT NULL")
             db.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -246,6 +257,44 @@ class AgentMemoryStore:
         self._semantic_cache = None
         return record
 
+    # 召回候选行：私有/共享分别限额再合并（共享区洪泛不挤占
+    # 私有区名额，反之亦然）；过期过滤下推 SQL 后再 LIMIT，
+    # 过期行不挤占限额（read_only 同样过滤、只是不 purge）。
+    # julianday 比较保时区/分数秒语义；非 ISO 坏 expires_at
+    # 不在 SQL 误杀，留给 Python _row_expired 精确判定。
+    _RECALL_CANDIDATE_LIMIT = 2000
+    _UNEXPIRED_SQL = (
+        "(expires_at IS NULL "
+        "OR expires_at NOT GLOB "
+        "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' "
+        "OR julianday(expires_at) IS NULL "
+        "OR julianday(expires_at) > julianday(?))")
+
+    def _recall_rows(self, db, *, namespace, include_shared,
+                     moment) -> list:
+        stamp = moment.isoformat()
+        limit = self._RECALL_CANDIDATE_LIMIT
+        if namespace is None:
+            return db.execute(
+                "SELECT * FROM agent_memories WHERE "
+                + self._UNEXPIRED_SQL
+                + " ORDER BY created_at DESC LIMIT ?",
+                (stamp, limit)).fetchall()
+        namespaces = [namespace]
+        if include_shared and namespace != SHARED_MEMORY_NAMESPACE:
+            namespaces.append(SHARED_MEMORY_NAMESPACE)
+        merged: dict[str, object] = {}
+        for name in namespaces:
+            for row in db.execute(
+                    "SELECT * FROM agent_memories "
+                    "WHERE namespace=? AND " + self._UNEXPIRED_SQL
+                    + " ORDER BY created_at DESC LIMIT ?",
+                    (name, stamp, limit)).fetchall():
+                merged.setdefault(row["id"], row)
+        return sorted(merged.values(),
+                      key=lambda r: str(r["created_at"]),
+                      reverse=True)
+
     def recall(self, query: str, *, tags: list[str] | None = None,
                limit: int = 5, now: datetime | None = None,
                min_score: float = 0.0,
@@ -283,20 +332,9 @@ class AgentMemoryStore:
         query_tokens = _tokens(query or "")
         wanted_tags = {t.casefold() for t in (tags or [])}
         with closing(self._connect()) as db:
-            if namespace is None:
-                rows = db.execute(
-                    "SELECT * FROM agent_memories ORDER BY created_at DESC "
-                    "LIMIT 2000").fetchall()
-            elif include_shared and \
-                    namespace != SHARED_MEMORY_NAMESPACE:
-                rows = db.execute(
-                    "SELECT * FROM agent_memories WHERE namespace IN "
-                    "(?,?)", (namespace, SHARED_MEMORY_NAMESPACE)
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM agent_memories WHERE namespace=?",
-                    (namespace,)).fetchall()
+            rows = self._recall_rows(
+                db, namespace=namespace,
+                include_shared=include_shared, moment=moment)
             scored: list[MemoryRecord] = []
             for row in rows:
                 if _row_expired(row, moment):
@@ -361,21 +399,9 @@ class AgentMemoryStore:
         if not read_only:
             self.purge_expired(now=moment)
         with closing(self._connect()) as db:
-            if namespace is None:
-                rows = db.execute(
-                    "SELECT * FROM agent_memories "
-                    "ORDER BY created_at DESC LIMIT 2000").fetchall()
-            elif include_shared and \
-                    namespace != SHARED_MEMORY_NAMESPACE:
-                rows = db.execute(
-                    "SELECT * FROM agent_memories WHERE namespace IN "
-                    "(?,?) ORDER BY created_at DESC LIMIT 2000",
-                    (namespace, SHARED_MEMORY_NAMESPACE)).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM agent_memories WHERE namespace=? "
-                    "ORDER BY created_at DESC LIMIT 2000",
-                    (namespace,)).fetchall()
+            rows = self._recall_rows(
+                db, namespace=namespace,
+                include_shared=include_shared, moment=moment)
             healthy: list[tuple[Any, tuple[str, ...]]] = []
             for row in rows:
                 if _row_expired(row, moment):

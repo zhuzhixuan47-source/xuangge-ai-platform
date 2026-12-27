@@ -404,7 +404,8 @@ def pending_approvals(data_dir: Path) -> dict:
         return {"queue_exists": False, "pending": 0, "requests": []}
     try:
         with closing(sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True)) as db:
+                db_path.expanduser().resolve().as_uri() + "?mode=ro",
+                uri=True)) as db:
             db.row_factory = sqlite3.Row
             columns = {r[1] for r in db.execute(
                 "PRAGMA table_info(write_requests)")}
@@ -555,6 +556,9 @@ class AgentChatService:
         gateway = create_offline_readonly_tool_gateway(
             audit_database=self.data_dir / "tool_audit.sqlite3",
             agents=self.runtime.agents,
+            # R8 H2: 工具读根绑定服务根（沙箱验收/演练时只读
+            # 沙箱，正常运行 root=真实根行为不变）。
+            project_root=self.root,
             enable_web_fetch=self.enable_web_fetch,
             enable_code_sandbox=self.enable_code_sandbox,
             plugin_tools=self.plugin_tools)
